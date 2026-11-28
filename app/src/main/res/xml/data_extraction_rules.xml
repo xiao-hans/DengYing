@@ -8,9 +8,15 @@
     <cloud-backup>
         <include domain="sharedpref" path="." />
         <include domain="file" path="." />
+        <exclude domain="file" path="downloads" />
+        <exclude domain="file" path="playback.log" />
+        <exclude domain="file" path="sharepage.html" />
     </cloud-backup>
     <device-transfer>
         <include domain="sharedpref" path="." />
         <include domain="file" path="." />
+        <exclude domain="file" path="downloads" />
+        <exclude domain="file" path="playback.log" />
+        <exclude domain="file" path="sharepage.html" />
     </device-transfer>
 </data-extraction-rules>

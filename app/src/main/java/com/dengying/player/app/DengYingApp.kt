@@ -146,6 +146,11 @@ class DengYingApp : Application(), UiDeps {
         com.dengying.player.ui.prefs.PlaybackPrefs.init(kv)
         com.dengying.player.data.download.DownloadCenter.init(kv)
         sources = SourceRepository()
+        com.dengying.player.data.download.DownloadCenter.setUrlResolver(
+            com.dengying.player.data.download.DownloadUrlResolver.create(sources),
+        )
+        com.dengying.player.download.AndroidDownloadNotifier.createChannel(this)
+        com.dengying.player.download.DownloadServiceController.init(this)
         // 分页缓存与用户资产**共用同一个 preferences 文件**但独立键：
         // 这样"清空用户资产"不会误删缓存，反之亦然
         pageCache = com.dengying.player.data.cache.PageCache(kv)

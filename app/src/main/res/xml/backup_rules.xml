@@ -14,4 +14,7 @@
 <full-backup-content>
     <include domain="sharedpref" path="." />
     <include domain="file" path="." />
+    <exclude domain="file" path="downloads" />
+    <exclude domain="file" path="playback.log" />
+    <exclude domain="file" path="sharepage.html" />
 </full-backup-content>

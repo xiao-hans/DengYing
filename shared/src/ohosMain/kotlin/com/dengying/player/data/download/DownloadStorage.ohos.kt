@@ -114,6 +114,21 @@ actual object DownloadStorage {
         return appendAll(path, bytes)
     }
 
+    actual fun readHead(relPath: String, maxBytes: Int): ByteArray? = memScoped {
+        if (maxBytes <= 0) return@memScoped ByteArray(0)
+        val path = pathOf(relPath) ?: return@memScoped null
+        val fd = open(path, O_RDONLY)
+        if (fd < 0) return@memScoped null
+        try {
+            val buf = allocArray<ByteVar>(maxBytes)
+            val n = read(fd, buf, maxBytes.convert<ULong>()).convert<Int>()
+            if (n <= 0) return@memScoped ByteArray(0)
+            return@memScoped ByteArray(n) { buf[it] }
+        } finally {
+            close(fd)
+        }
+    }
+
     actual fun sizeOf(relPath: String): Long {
         val path = pathOf(relPath) ?: return -1L
         val fd = open(path, O_RDONLY)

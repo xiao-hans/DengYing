@@ -1,5 +1,6 @@
 package com.dengying.player.data.download
 
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 
@@ -42,6 +43,26 @@ actual object DownloadStorage {
             true
         } catch (e: Exception) {
             false
+        }
+    }
+    actual fun readHead(relPath: String, maxBytes: Int): ByteArray? {
+        val f = fileOf(relPath)?.takeIf { it.isFile } ?: return null
+        if (maxBytes <= 0) return ByteArray(0)
+        return try {
+            val out = ByteArrayOutputStream()
+            f.inputStream().use { input ->
+                val buf = ByteArray(minOf(maxBytes, 8192))
+                var remaining = maxBytes
+                while (remaining > 0) {
+                    val read = input.read(buf, 0, minOf(remaining, buf.size))
+                    if (read <= 0) break
+                    out.write(buf, 0, read)
+                    remaining -= read
+                }
+            }
+            out.toByteArray()
+        } catch (e: Exception) {
+            null
         }
     }
     actual fun sizeOf(relPath: String): Long =

@@ -1,5 +1,11 @@
 package com.dengying.player.data.net
 
+/** 流式响应在读取 body 前的处理决策。 */
+enum class StreamDisposition { PROCEED, ABORT }
+
+/** 流式回调主动中止：传输层必须原样透传，不能折叠为 status = 0。 */
+class StreamAbortException(message: String) : Exception(message)
+
 /**
  * 一次原始 HTTP 往返的结果（**不含**耗时与闸门信息）
  *
@@ -124,6 +130,21 @@ expect object HttpTransport {
         headers: Map<String, String>,
         connectMs: Int,
         readMs: Int,
+        onChunk: (ByteArray) -> Unit,
+    ): RawResponse
+
+    /**
+     * 两阶段流式 GET：拿到状态码和响应头后先调用 [onResponse]，
+     * 仅 2xx 且其返回 [StreamDisposition.PROCEED] 时才读取 body。
+     *
+     * 平台不支持时返回 `status = -1`，[HttpClient] 会回退整段请求。
+     */
+    suspend fun streamGet(
+        url: String,
+        headers: Map<String, String>,
+        connectMs: Int,
+        readMs: Int,
+        onResponse: (status: Int, headers: Map<String, String>) -> StreamDisposition,
         onChunk: (ByteArray) -> Unit,
     ): RawResponse
 }

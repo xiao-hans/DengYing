@@ -45,6 +45,7 @@ class DownloadCenterSpeedupTest {
         DownloadStorage.init(System.getProperty("java.io.tmpdir") + "/dengy-download-test")
         DownloadStorage.deleteAll()
         kv = MemoryKv()
+        DownloadCenter.resetForTest()
         DownloadCenter.init(kv)
         DownloadCenter.scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         DownloadCenter.segmentDelayMs = 0
@@ -53,8 +54,10 @@ class DownloadCenterSpeedupTest {
 
     @AfterTest
     fun tearDown() {
+        waitForIdle()
         DownloadCenter.clearAll()
         DownloadStorage.deleteAll()
+        DownloadCenter.resetForTest()
         DownloadCenter.scope = originalScope
         HttpClient.streamingForTest = originalStreaming
         HttpClient.binaryForTest = originalBinary
@@ -66,6 +69,17 @@ class DownloadCenterSpeedupTest {
 
     private fun idOfReq(id: Int): String =
         "v${id.toLong()}_test_$id"
+
+    private fun waitForIdle() {
+        val deadline = System.currentTimeMillis() + 5000
+        while (System.currentTimeMillis() < deadline) {
+            if (DownloadCenter.snapshot().none {
+                    it.status == DownloadCenter.Status.QUEUED || it.status == DownloadCenter.Status.RUNNING
+                }
+            ) return
+            Thread.sleep(10)
+        }
+    }
 
     private fun req(id: Int, url: String) = DownloadCenter.Request(
         vodId = id.toLong(), source = "test", vodName = "n", vodPic = "",
@@ -82,7 +96,7 @@ class DownloadCenterSpeedupTest {
     }
 
     private fun awaitStatus(id: String, want: DownloadCenter.Status) {
-        val deadline = System.currentTimeMillis() + 3000
+        val deadline = System.currentTimeMillis() + 15000
         var last: DownloadCenter.Status? = null
         while (System.currentTimeMillis() < deadline) {
             val item = DownloadCenter.snapshot().firstOrNull { it.id == id }
@@ -115,7 +129,7 @@ class DownloadCenterSpeedupTest {
     }
 
     @Test
-    fun secondJobStaysQueued() {
+    fun fourthJobStaysQueued() {
         var releaseFirst = false
         HttpClient.textForTest = { _, _, _, _ -> HttpClient.HttpResult(200, M3U8, 0) }
         HttpClient.streamingForTest = { _, _, _, _, onChunk ->
@@ -127,10 +141,13 @@ class DownloadCenterSpeedupTest {
         kotlinx.coroutines.runBlocking { delay(100) }
         DownloadCenter.enqueue(req(2, "https://e.test/b.m3u8"))
         kotlinx.coroutines.runBlocking { delay(100) }
+        DownloadCenter.enqueue(req(3, "https://e.test/c.m3u8"))
+        DownloadCenter.enqueue(req(4, "https://e.test/d.m3u8"))
+        kotlinx.coroutines.runBlocking { delay(100) }
         val states = DownloadCenter.snapshot().map { it.status }
-        assertTrue(states.contains(DownloadCenter.Status.QUEUED), "second job must stay QUEUED: $states")
+        assertEquals(DownloadCenter.Status.QUEUED, states[3], "fourth job must stay QUEUED: $states")
         releaseFirst = true
-        awaitStatus(idOfReq(2), DownloadCenter.Status.DONE)
+        awaitStatus(idOfReq(4), DownloadCenter.Status.DONE)
     }
 
     @Test

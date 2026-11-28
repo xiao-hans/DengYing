@@ -20,6 +20,8 @@ expect object DownloadStorage {
     fun writeBytes(relPath: String, bytes: ByteArray): Boolean
     /** 追加写入一块字节；不支持返回 false，上层回退整段写入 */
     fun appendBytes(relPath: String, bytes: ByteArray): Boolean
+    /** 读取文件开头最多 [maxBytes] 字节；文件不存在时返回 null */
+    fun readHead(relPath: String, maxBytes: Int): ByteArray?
 
     fun exists(relPath: String): Boolean
 

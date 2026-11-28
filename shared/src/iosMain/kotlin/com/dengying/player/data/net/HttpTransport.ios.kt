@@ -155,4 +155,13 @@ actual object HttpTransport {
         readMs: Int,
         onChunk: (ByteArray) -> Unit,
     ): RawResponse = RawResponse(-1, "", ByteArray(0))
+
+    actual suspend fun streamGet(
+        url: String,
+        headers: Map<String, String>,
+        connectMs: Int,
+        readMs: Int,
+        onResponse: (status: Int, headers: Map<String, String>) -> StreamDisposition,
+        onChunk: (ByteArray) -> Unit,
+    ): RawResponse = RawResponse(-1, "", ByteArray(0))
 }

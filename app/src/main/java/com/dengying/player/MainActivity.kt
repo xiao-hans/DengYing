@@ -15,6 +15,7 @@ import androidx.lifecycle.LifecycleOwner
 import com.dengying.player.playback.ForegroundResumePlan
 import com.dengying.player.playback.PlaybackEngineHolder
 import com.dengying.player.playback.planForegroundResume
+import com.dengying.player.download.DownloadServiceController
 import com.dengying.player.player.PlaybackProbe
 import com.dengying.player.ui.navigation.DengYingNavHost
 import com.dengying.player.ui.theme.DengYingTheme
@@ -49,10 +50,13 @@ class MainActivity : ComponentActivity() {
     companion object {
         const val ACTION_DEBUG_ROUTE = "com.dengying.player.DEBUG_ROUTE"
         const val EXTRA_DEBUG_ROUTE = "debug_route"
+        const val ACTION_OPEN_ROUTE = "com.dengying.player.OPEN_ROUTE"
+        const val EXTRA_OPEN_ROUTE = "open_route"
     }
 
     /** 待消费的调试路由；由 `onCreate`/`onNewIntent` 写入，Composable 读后清空 */
     private val pendingDebugRoute = mutableStateOf<String?>(null)
+    private val pendingOpenRoute = mutableStateOf<String?>(null)
 
     /**
      * 退后台那一刻各引擎是否在播（且仍有播放表面）。
@@ -65,6 +69,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         consumeDebugIntent(intent)
+        consumeOpenRouteIntent(intent)
         // 【退后台必须停声】发现页预览/详情内嵌这类「组合仍活着」的播放位，
         // Home/切走时不会触发组合销毁，引擎没人 pause（真机实测：退到桌面
         // 声音继续）。组合层管不到生命周期，唯一的收口点是 Activity 的
@@ -99,6 +104,7 @@ class MainActivity : ComponentActivity() {
             }
 
             override fun onStart(owner: LifecycleOwner) {
+                DownloadServiceController.check(this@MainActivity)
                 // 只有退后台时确实在播、且播放表面仍在，才恢复；
                 // 无会话/已暂停/离开播放位一律不动引擎。
                 val wanted = resumeAfterStop
@@ -143,6 +149,8 @@ class MainActivity : ComponentActivity() {
                 DengYingNavHost(
                     debugRoute = pendingDebugRoute.value,
                     onDebugRouteConsumed = { pendingDebugRoute.value = null },
+                    openRoute = pendingOpenRoute.value,
+                    onOpenRouteConsumed = { pendingOpenRoute.value = null },
                     // 只有进程级冷启动（onCreate 没有恢复状态）才自动查更新；
                     // 转屏/重建/从后台回来的组合重建都不该再弹一次
                     coldStartAutoCheck = savedInstanceState == null,
@@ -154,11 +162,18 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         consumeDebugIntent(intent)
+        consumeOpenRouteIntent(intent)
     }
 
     private fun consumeDebugIntent(intent: Intent?) {
         if (intent?.action == ACTION_DEBUG_ROUTE) {
             pendingDebugRoute.value = intent.getStringExtra(EXTRA_DEBUG_ROUTE)
+        }
+    }
+
+    private fun consumeOpenRouteIntent(intent: Intent?) {
+        if (intent?.action == ACTION_OPEN_ROUTE) {
+            pendingOpenRoute.value = intent.getStringExtra(EXTRA_OPEN_ROUTE)
         }
     }
 }

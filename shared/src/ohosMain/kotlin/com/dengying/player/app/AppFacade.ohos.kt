@@ -7,6 +7,7 @@ import com.dengying.player.core.VideoItem
 import com.dengying.player.core.capsOf
 import com.dengying.player.data.cache.PageCache
 import com.dengying.player.data.download.DownloadCenter
+import com.dengying.player.data.download.DownloadUrlResolver
 import com.dengying.player.data.download.DownloadStorage
 import com.dengying.player.data.source.SourceRepository
 import com.dengying.player.data.source.adapters.BttwoAuth
@@ -102,6 +103,7 @@ object OhosApp {
             // 对齐 Android DengYingApp.onCreate:99：必须先于首次组合与任何聚合。
             BttwoAuth.init(kvStore)
             sources = SourceRepository()
+            DownloadCenter.setUrlResolver(DownloadUrlResolver.create(sources))
             pageCache = PageCache(kvStore)
             pageCache.pruneExpired()
             sources.classCacheReader = {

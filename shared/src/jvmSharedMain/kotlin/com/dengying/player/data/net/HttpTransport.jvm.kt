@@ -3,6 +3,7 @@ package com.dengying.player.data.net
 import com.dengying.player.platform.Log
 import com.dengying.player.platform.Clock
 import com.dengying.player.player.PlaybackProbe
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -151,6 +152,17 @@ actual object HttpTransport {
         readMs: Int,
         onChunk: (ByteArray) -> Unit,
     ): RawResponse = withContext(Dispatchers.IO) {
+        streamGet(url, headers, connectMs, readMs, { _, _ -> StreamDisposition.PROCEED }, onChunk)
+    }
+
+    actual suspend fun streamGet(
+        url: String,
+        headers: Map<String, String>,
+        connectMs: Int,
+        readMs: Int,
+        onResponse: (status: Int, headers: Map<String, String>) -> StreamDisposition,
+        onChunk: (ByteArray) -> Unit,
+    ): RawResponse = withContext(Dispatchers.IO) {
         var conn: HttpURLConnection? = null
         var status = 0
         var respHeaders: Map<String, String> = emptyMap()
@@ -172,8 +184,9 @@ actual object HttpTransport {
             } catch (e: Exception) {
                 emptyMap()
             }
-            val stream = if (status in 200..299) conn.inputStream else conn.errorStream
-            if (stream != null) {
+            val proceed = status in 200..299 && onResponse(status, respHeaders) == StreamDisposition.PROCEED
+            if (proceed) {
+                val stream = conn.inputStream
                 val buffer = ByteArray(IO_BUFFER)
                 stream.use { input ->
                     while (true) {
@@ -185,6 +198,10 @@ actual object HttpTransport {
                     }
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: StreamAbortException) {
+            throw e
         } catch (e: Exception) {
             status = 0
             logNetFail("STREAM", url, e)

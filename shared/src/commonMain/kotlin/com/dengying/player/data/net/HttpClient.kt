@@ -64,6 +64,15 @@ object HttpClient {
         readMs: Int,
         onChunk: (ByteArray) -> Unit,
     ) -> HttpBinaryResult)? = null
+    /** 仅测试注入：两阶段流式请求，生产恒为 null */
+    internal var streamingWithHeadersForTest: (suspend (
+        url: String,
+        headers: Map<String, String>,
+        connectMs: Int,
+        readMs: Int,
+        onResponse: (status: Int, headers: Map<String, String>) -> StreamDisposition,
+        onChunk: (ByteArray) -> Unit,
+    ) -> HttpBinaryResult)? = null
 
     /** 系统 UA（默认） */
     const val UA_SYSTEM: String = "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36"
@@ -86,6 +95,8 @@ object HttpClient {
         val elapsedMs: Long,
         /** 响应头里的 content-length；未知时为 -1（按分片估算进度的兜底） */
         val contentLength: Long = -1L,
+        /** 完整响应头（头名小写）；默认空，兼容现有构造点 */
+        val headers: Map<String, String> = emptyMap(),
     ) {
         // data class 里含 ByteArray 必须手写 equals/hashCode，否则是引用比较。
         override fun equals(other: Any?): Boolean {
@@ -231,8 +242,36 @@ object HttpClient {
         readMs: Int = 30000,
         onChunk: (ByteArray) -> Unit,
     ): HttpBinaryResult {
+        return sendStreamingWithHeaders(
+            url, headers, connectMs, readMs,
+            onResponse = { _, _ -> StreamDisposition.PROCEED },
+            onChunk = onChunk,
+        )
+    }
+
+    /**
+     * 两阶段流式 GET：读完状态头后先由 [onResponse] 判定是否继续读取响应体。
+     *
+     * 非 2xx 和 [StreamDisposition.ABORT] 都只回传状态/头，绝不把错误体塞给
+     * [onChunk]。平台不支持流式时回退整段请求，回退路径同样遵守这两条约束。
+     * 本函数绝吞掉网络异常（仍按项目契约折叠为 `status = 0`），
+     * 但 [CancellationException] 与 [StreamAbortException] 必须原样透传给调用方。
+     */
+    suspend fun sendStreamingWithHeaders(
+        url: String,
+        headers: Map<String, String>? = null,
+        connectMs: Int = 8000,
+        readMs: Int = 30000,
+        onResponse: (status: Int, headers: Map<String, String>) -> StreamDisposition,
+        onChunk: (ByteArray) -> Unit,
+    ): HttpBinaryResult {
         streamingForTest?.let {
-            return it(url, mergeHeaders(headers), connectMs, readMs, onChunk)
+            val disposition = onResponse(200, emptyMap())
+            if (disposition == StreamDisposition.PROCEED) it(url, mergeHeaders(headers), connectMs, readMs, onChunk)
+            return HttpBinaryResult(200, ByteArray(0), 0)
+        }
+        streamingWithHeadersForTest?.let {
+            return it(url, mergeHeaders(headers), connectMs, readMs, onResponse, onChunk)
         }
         // 测试缝设了但没有自定义流：走真实 sendStreaming 需要平台 actual，
         // jvmTest 没有可注入的传输，故此路径保持原契约，由测试使用 hook 提供数据。
@@ -240,19 +279,21 @@ object HttpClient {
         val isBg = currentCoroutineContext()[NetPriority]?.background == true
         val merged = mergeHeaders(headers)
         val pair = ConcurrencyGate.outbound.run(background = isBg) {
-            val raw = HttpTransport.streamGet(url, merged, connectMs, readMs, onChunk)
+            val raw = HttpTransport.streamGet(url, merged, connectMs, readMs, onResponse, onChunk)
             raw to (Clock.elapsedMs() - t0)
         } ?: return HttpBinaryResult(0, ByteArray(0), 0)
         val raw = pair.first
         if (raw.status != -1) {
-            return HttpBinaryResult(raw.status, ByteArray(0), pair.second, contentLengthOf(raw.headers))
+            return HttpBinaryResult(raw.status, ByteArray(0), pair.second, contentLengthOf(raw.headers), raw.headers)
         }
         // 平台无流式：回退整段下载。注意回退发生在同一个闸门空位内，
         // 不额外占一个槽；回调拿到的是整个 ByteArray，调用方按一块写盘即可。
         val bytes = HttpTransport.send("GET", url, null, merged, connectMs, readMs, true)
-        if (bytes.status != 0) onChunk(bytes.bytes)
+        if (bytes.status in 200..299 && onResponse(bytes.status, bytes.headers) == StreamDisposition.PROCEED) {
+            onChunk(bytes.bytes)
+        }
         return HttpBinaryResult(
-            bytes.status, ByteArray(0), Clock.elapsedMs() - t0, contentLengthOf(bytes.headers),
+            bytes.status, ByteArray(0), Clock.elapsedMs() - t0, contentLengthOf(bytes.headers), bytes.headers,
         )
     }
 
