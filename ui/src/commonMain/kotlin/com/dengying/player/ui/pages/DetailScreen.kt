@@ -72,6 +72,7 @@ import com.dengying.player.ui.components.glassPageBackdrop
 import com.dengying.player.ui.platform.ConsumePortraitOrientation
 import com.dengying.player.ui.platform.FullscreenState
 import com.dengying.player.ui.platform.PlatformBackHandler
+import com.dengying.player.ui.platform.rememberDownloadPermissionGate
 import com.dengying.player.ui.platform.rememberFullscreenState
 import com.dengying.player.ui.theme.Palette
 import com.dengying.player.ui.theme.Glass
@@ -166,6 +167,8 @@ fun DetailScreen(
         )
     }
     val s = vm.state
+
+    val downloadGate = rememberDownloadPermissionGate()
 
     // 【FR-711 方向收敛】详情页是竖屏形态的宿主：组合期间显式保证竖屏方向。
     // 全屏页把方向设为横屏，返回详情页后 `requestedOrientation` 残留横屏值，
@@ -804,6 +807,7 @@ private fun DetailSecondaryBlock(
     columns: Int,
     cellHeight: Dp,
 ) {
+    val downloadGate = rememberDownloadPermissionGate()
     if (s.altLoading || s.altSources.isNotEmpty()) {
         AltSourceBlock(
             alts = s.altSources,
@@ -825,7 +829,7 @@ private fun DetailSecondaryBlock(
         // 跳全屏播放页的入口改为内嵌位的全屏键。
         onPlayEpisode = { vm.playInline(it) },
         downloadOf = { s.downloads[it] },
-        onDownloadEpisode = { vm.downloadEpisode(it) },
+        onDownloadEpisode = { real -> downloadGate { vm.downloadEpisode(real) } },
         columns = columns,
         cellHeight = cellHeight,
     )

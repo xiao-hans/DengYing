@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
@@ -24,17 +25,20 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.snapshots.SnapshotStateList
+import androidx.compose.runtime.toMutableStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.dengying.player.data.download.DownloadCenter
+import com.dengying.player.data.download.DownloadGroup
+import com.dengying.player.data.download.groupDownloads
 import com.dengying.player.ui.components.EmptyView
 import com.dengying.player.ui.components.GlassBackButton
 import com.dengying.player.ui.components.GlassChip
@@ -45,25 +49,17 @@ import com.dengying.player.ui.components.Poster
 import com.dengying.player.ui.components.formatBytesText
 import com.dengying.player.ui.layout.LocalAdaptiveSpec
 import com.dengying.player.ui.theme.Palette
-import kotlinx.coroutines.delay
 
-/** 我的下载：离线任务列表。完成项可直接用本地文件起播。 */
+/** 我的下载：按影片聚合的离线任务列表。完成项可直接用本地文件起播。 */
 @Composable
 fun DownloadsScreen(
     onBack: () -> Unit,
     onOpenPlayer: (DownloadCenter.Item) -> Unit,
 ) {
-    var items by remember { mutableStateOf<List<DownloadCenter.Item>>(emptyList()) }
-
-    LaunchedEffect(Unit) {
-        while (true) {
-            val next = DownloadCenter.snapshot()
-            if (next != items) items = next
-            delay(1000)
-        }
-    }
-
-    val used = items.sumOf { it.bytes }
+    val items by DownloadCenter.itemsFlow.collectAsState()
+    val groups = groupDownloads(items)
+    val collapsed =
+        rememberSaveable(saver = DownloadCollapsedSaver) { mutableStateListOf<String>() }
     val spec = LocalAdaptiveSpec.current
     val contentWidth = if (spec.contentMaxDp.isInfinite()) {
         Dp.Infinity
@@ -81,9 +77,10 @@ fun DownloadsScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Spacer(Modifier.height(56.dp))
-                if (items.isEmpty()) {
+                if (groups.isEmpty()) {
                     EmptyView("还没有下载。进入影片详情，点「下载」后选集即可离线保存")
                 } else {
+                    val used = items.sumOf { maxOf(0L, it.bytes) }
                     Text(
                         text = "${items.size} 个任务 · ${formatBytesText(used)}",
                         style = MaterialTheme.typography.labelSmall,
@@ -100,11 +97,21 @@ fun DownloadsScreen(
                         ),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        items(items, key = { it.id }) { item ->
-                            DownloadRow(
-                                item = item,
-                                onPlay = { onOpenPlayer(item) },
-                                onRemove = { DownloadCenter.remove(item.id) },
+                        items(groups, key = { it.key.storageKey() }) { group ->
+                            DownloadGroupCard(
+                                group = group,
+                                collapsed = group.key.storageKey() in collapsed,
+                                onToggle = {
+                                    val key = group.key.storageKey()
+                                    if (key in collapsed) collapsed.remove(key)
+                                    else collapsed.add(key)
+                                },
+                                onOpenPlayer = onOpenPlayer,
+                                onRetry = { item -> DownloadCenter.retry(item.id) },
+                                onRemove = { item -> DownloadCenter.remove(item.id) },
+                                onRemoveGroup = {
+                                    DownloadCenter.removeGroup(group.key.source, group.key.vodId)
+                                },
                             )
                         }
                     }
@@ -140,132 +147,182 @@ fun DownloadsScreen(
 }
 
 @Composable
-private fun DownloadRow(
-    item: DownloadCenter.Item,
-    onPlay: () -> Unit,
-    onRemove: () -> Unit,
+private fun DownloadGroupCard(
+    group: DownloadGroup,
+    collapsed: Boolean,
+    onToggle: () -> Unit,
+    onOpenPlayer: (DownloadCenter.Item) -> Unit,
+    onRetry: (DownloadCenter.Item) -> Unit,
+    onRemove: (DownloadCenter.Item) -> Unit,
+    onRemoveGroup: () -> Unit,
 ) {
     GlassSurface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 2.dp)
-            .clickable(enabled = item.canPlay, onClick = onPlay),
-        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
         elevation = 6.dp,
         liquid = false,
     ) {
-        Row(modifier = Modifier.padding(10.dp)) {
-            Poster(
-                url = item.vodPic,
-                title = item.vodName,
-                modifier = Modifier
-                    .width(70.dp)
-                    .height(96.dp),
-                cornerRadius = 6,
-            )
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .height(96.dp)
-                    .padding(start = 10.dp),
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(
+                modifier = Modifier.clickable(
+                    interactionSource = MutableInteractionSource(),
+                    indication = null,
+                    onClick = onToggle,
+                ),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = item.vodName.ifEmpty { "未命名影片" },
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = Palette.TextPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                Poster(
+                    url = group.vodPic,
+                    title = group.vodName,
+                    modifier = Modifier.width(64.dp).height(88.dp),
+                    cornerRadius = 6,
                 )
-                Text(
-                    text = item.episodeName.ifEmpty { "第 ${item.episodeIndex + 1} 集" },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Palette.TextSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-
-                Spacer(Modifier.weight(1f))
-                when (item.status) {
-                    DownloadCenter.Status.RUNNING -> {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(4.dp)
-                                .background(Palette.SearchBg, RoundedCornerShape(2.dp)),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth(item.progress.coerceIn(0f, 1f))
-                                    .height(4.dp)
-                                    .background(Palette.Brand, RoundedCornerShape(2.dp)),
-                            )
-                        }
-                        Text(
-                            text = "下载中 ${(item.progress * 100).toInt()}% · ${formatBytesText(item.bytes)}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Palette.Brand,
-                            modifier = Modifier.padding(top = 3.dp),
-                        )
-                    }
-
-                    DownloadCenter.Status.QUEUED -> {
-                        Text(
-                            text = "排队中",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Palette.TextSecondary,
-                        )
-                    }
-
-                    DownloadCenter.Status.DONE -> {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = "已下载 · ${formatBytesText(item.bytes)}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Palette.Brand,
-                                modifier = Modifier.weight(1f),
-                            )
-                            GlassChip(
-                                text = "播放",
-                                selected = true,
-                                compact = true,
-                                onClick = onPlay,
-                            )
-                        }
-                    }
-
-                    DownloadCenter.Status.FAILED -> {
-                        Text(
-                            text = item.error.ifEmpty { "下载中断，请重新下载" },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Palette.Danger,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-
-                // 删除按钮：原来只有 labelSmall 文字 + 默认点击波纹，热区不到 30dp。
-                // 现在给足 40dp 热区、去掉默认 indication 与灰色底（用户明确不要
-                // 灰色点击反馈），视觉上只保留红色文字。
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.End)
-                        .height(40.dp)
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = onRemove,
-                        )
-                        .padding(horizontal = 16.dp),
-                    contentAlignment = Alignment.Center,
+                Column(
+                    modifier = Modifier.weight(1f).padding(start = 10.dp),
                 ) {
                     Text(
-                        text = "删除",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = Palette.Danger,
+                        text = group.vodName.ifEmpty { "未命名影片" },
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = Palette.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "已下载 ${group.doneCount}/${group.totalCount} · ${formatBytesText(group.totalBytes)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Palette.TextSecondary,
+                        maxLines = 1,
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 6.dp)
+                            .height(4.dp)
+                            .background(Palette.SearchBg, RoundedCornerShape(2.dp)),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(group.progress.coerceIn(0f, 1f))
+                                .height(4.dp)
+                                .background(Palette.Brand, RoundedCornerShape(2.dp)),
+                        )
+                    }
+                    Text(
+                        text = if (collapsed) "展开 ${group.totalCount} 个任务" else groupStatusText(group),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (group.failedCount > 0) Palette.Danger else Palette.TextSecondary,
+                    )
+                }
+                Text(
+                    text = if (collapsed) "▾" else "▴",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Palette.TextSecondary,
+                    modifier = Modifier.padding(start = 6.dp),
+                )
+            }
+            if (!collapsed) {
+                Spacer(Modifier.height(8.dp))
+                group.items.forEach { item ->
+                    DownloadItemRow(
+                        item = item,
+                        onPlay = { onOpenPlayer(item) },
+                        onRetry = { onRetry(item) },
+                        onRemove = { onRemove(item) },
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    GlassChip(
+                        text = "删除本影片全部任务",
+                        compact = true,
+                        onClick = onRemoveGroup,
                     )
                 }
             }
         }
     }
 }
+
+@Composable
+private fun DownloadItemRow(
+    item: DownloadCenter.Item,
+    onPlay: () -> Unit,
+    onRetry: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = item.episodeName.ifEmpty { "第 ${item.episodeIndex + 1} 集" },
+                style = MaterialTheme.typography.bodyMedium,
+                color = Palette.TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = itemStatusText(item),
+                style = MaterialTheme.typography.labelSmall,
+                color = if (item.status == DownloadCenter.Status.FAILED) {
+                    Palette.Danger
+                } else {
+                    Palette.TextSecondary
+                },
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (item.status == DownloadCenter.Status.FAILED) {
+            GlassChip(text = "重试", compact = true, onClick = onRetry)
+        }
+        if (item.canPlay) {
+            GlassChip(text = "播放", compact = true, selected = true, onClick = onPlay)
+        }
+        Box(
+            modifier = Modifier
+                .height(40.dp)
+                .clickable(
+                    interactionSource = MutableInteractionSource(),
+                    indication = null,
+                    onClick = onRemove,
+                )
+                .padding(horizontal = 12.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = "删除",
+                style = MaterialTheme.typography.labelMedium,
+                color = Palette.Danger,
+            )
+        }
+    }
+}
+
+private fun groupStatusText(group: DownloadGroup): String = when (group.status) {
+    DownloadCenter.Status.RUNNING -> "下载中 ${(group.progress * 100).toInt()}%"
+    DownloadCenter.Status.QUEUED -> "排队中"
+    DownloadCenter.Status.FAILED -> "有 ${group.failedCount} 个任务失败"
+    DownloadCenter.Status.DONE -> "全部完成"
+}
+
+private fun itemStatusText(item: DownloadCenter.Item): String = when (item.status) {
+    DownloadCenter.Status.RUNNING ->
+        "下载中 ${(item.progress * 100).toInt()}% · ${formatBytesText(item.bytes)}"
+    DownloadCenter.Status.QUEUED -> "排队中"
+    DownloadCenter.Status.DONE -> "已下载 · ${formatBytesText(item.bytes)}"
+    DownloadCenter.Status.FAILED ->
+        item.error.ifEmpty { "下载失败，请重试" }
+}
+
+private val DownloadCollapsedSaver =
+    androidx.compose.runtime.saveable.Saver<SnapshotStateList<String>, ArrayList<String>>(
+        save = { ArrayList(it) },
+        restore = { it.toMutableStateList() },
+    )

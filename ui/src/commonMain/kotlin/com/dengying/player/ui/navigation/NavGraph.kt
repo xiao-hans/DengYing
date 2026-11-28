@@ -70,6 +70,8 @@ import com.dengying.player.ui.viewmodel.PlayerViewModel
 fun DengYingNavHost(
     debugRoute: String? = null,
     onDebugRouteConsumed: () -> Unit = {},
+    openRoute: String? = null,
+    onOpenRouteConsumed: () -> Unit = {},
     /** 进程级冷启动（非重建/非转屏）才自动查更新；壳按 savedInstanceState 判定 */
     coldStartAutoCheck: Boolean = false,
 ) {
@@ -80,6 +82,15 @@ fun DengYingNavHost(
         if (!debugRoute.isNullOrEmpty()) {
             onDebugRouteConsumed()
             nav.navigate(debugRoute)
+        }
+    }
+
+    LaunchedEffect(openRoute) {
+        if (!openRoute.isNullOrEmpty()) {
+            onOpenRouteConsumed()
+            nav.navigate(openRoute) {
+                launchSingleTop = true
+            }
         }
     }
 

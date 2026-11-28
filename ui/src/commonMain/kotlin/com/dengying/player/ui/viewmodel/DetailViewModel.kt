@@ -1446,6 +1446,13 @@ class DetailViewModel(
             state = state.copy(downloadMsg = "该集正在下载")
             return
         }
+        if (existing?.status == DownloadCenter.Status.FAILED) {
+            val retried = DownloadCenter.retry(existing.id)
+            state = state.copy(
+                downloadMsg = if (retried) "已重新加入下载，可在「我的下载」查看" else "重试失败，请稍后再试",
+            )
+            return
+        }
 
         val ep = eps[realIdx]
         val vodName = item.vod_name
@@ -1474,6 +1481,7 @@ class DetailViewModel(
                         episodeName = ep.name,
                         url = resolved.first,
                         headers = parseHeaders(resolved.second),
+                        rawEpisodeUrl = ep.url,
                     ),
                 )
             state =

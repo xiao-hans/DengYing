@@ -174,6 +174,9 @@ class IosAppDeps : UiDeps {
         com.dengying.player.ui.prefs.PlaybackPrefs.init(kv)
         com.dengying.player.data.download.DownloadCenter.init(kv)
         sources = SourceRepository()
+        com.dengying.player.data.download.DownloadCenter.setUrlResolver(
+            com.dengying.player.data.download.DownloadUrlResolver.create(sources),
+        )
         // 分页缓存与用户资产**共用同一个域**但独立键：这样「清空用户资产」
         // 不会误删缓存，反之亦然（与 Android 侧同口径）。
         pageCache = PageCache(kv)

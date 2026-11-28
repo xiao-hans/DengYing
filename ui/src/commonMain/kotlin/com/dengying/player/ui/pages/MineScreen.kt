@@ -38,6 +38,7 @@ import androidx.compose.ui.unit.dp
 import com.dengying.player.ui.UiDepsHolder
 import com.dengying.player.ui.account.AhAuth
 import com.dengying.player.data.download.DownloadCenter
+import com.dengying.player.data.download.groupDownloads
 import com.dengying.player.ui.components.DyIcon
 import com.dengying.player.ui.components.DyIcons
 import com.dengying.player.ui.components.GlassChip
@@ -325,10 +326,14 @@ fun MineScreen(
                         color = Palette.TextPrimary,
                     )
                     Text(
-                        text = if (downloadCount == 0) {
-                            "离线保存的剧集会出现在这里"
-                        } else {
-                            "$downloadCount 个任务 · ${formatBytesText(downloadBytes)}"
+                        text = run {
+                            val items = DownloadCenter.snapshot()
+                            val groupCount = groupDownloads(items).size
+                            if (downloadCount == 0) {
+                                "离线保存的剧集会出现在这里"
+                            } else {
+                                "$groupCount 部影片 · $downloadCount 个任务 · ${formatBytesText(downloadBytes)}"
+                            }
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = Palette.TextSecondary,
