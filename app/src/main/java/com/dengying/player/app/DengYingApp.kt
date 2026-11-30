@@ -63,16 +63,25 @@ class DengYingApp : Application(), UiDeps {
     /**
      * [UiDeps] 契约实现：投屏通道（FR-418..423）。
      *
-     * `GmsCastController` 构造时会取 `CastContext.getSharedInstance()`，
-     * 依赖 Manifest 里已登记的 `DengYingCastOptionsProvider`。用 `lazy`
-     * 而不是 `onCreate` 里立即建：CastContext 初始化要等 Application 完全就绪，
-     * 且并非每次启动都会点投屏，懒建省一次 GMS 绑定。
+     * 两路合并在 [CompositeCastController] 里完成：
+     *  - `DlnaCastController`：SSDP + UPnP AVTransport，覆盖国内客厅里的电视/投影/机顶盒；
+     *  - `GmsCastController`：Google Cast，覆盖 Chromecast / Google TV 这类认证接收端。
      *
-     * 拿不到 Play 服务时 `GmsCastController` 自己降级为 `isAvailable() == false`，
-     * 不会让启动崩溃。
+     * 为什么两路都要：Cast 认证设备在海外常见，国内电视几乎都不带，只留 GMS 会表现为
+     * 「投屏按钮能点、一台设备都搜不到」；反过来只留 DLNA 又会丢掉已有的 Cast 能力。
+     *
+     * `GmsCastController` 构造时会取 `CastContext.getSharedInstance()`，
+     * 依赖 Manifest 里已登记的 `DengYingCastOptionsProvider`；拿不到 Play 服务时
+     * 它自己降级为 `isAvailable() == false`，不会让启动崩溃。用 `lazy` 而不是
+     * `onCreate` 里立即建：并非每次启动都会点投屏，懒建省一次 GMS 绑定。
      */
     override val castController: com.dengying.player.playback.cast.CastController by lazy {
-        com.dengying.player.playback.cast.GmsCastController(this)
+        com.dengying.player.playback.cast.CompositeCastController(
+            linkedMapOf(
+                "dlna" to com.dengying.player.playback.cast.dlna.DlnaCastController(this),
+                "gms" to com.dengying.player.playback.cast.GmsCastController(this),
+            ),
+        )
     }
 
     /**

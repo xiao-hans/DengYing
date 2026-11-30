@@ -2070,12 +2070,34 @@ class DetailViewModel(
         val s =
             com.dengying.player.playback.PlaybackSession
                 .currentState()
-        if (!s.hasSession) return
-        if (s.vodId != curVodId || s.source != curSource) {
+        val sameItem = s.hasSession &&
+            s.vodId == curVodId &&
+            s.source == curSource &&
+            s.episodeIndex == inlineEpisodeIndex
+        if (!sameItem) {
+            // 【真机 2026-11-30】会话被别的条目占着（历史里点过别片）、或干脆没有会话时，
+            // 旧实现直接 return —— 详情页内嵌全屏的「投屏」变成静默空转：
+            // 点了没任何反馈，用户只会得出"投屏坏了"。这里改用内嵌播放器自己已解析的
+            // 地址升级到播放页，投屏键在详情态也始终有出口。
+            if (inlineUrl.isEmpty()) {
+                PlaybackProbe.note(
+                    "fullscreen-cast-escalate",
+                    "skipped no-inline-url vod=$curVodId",
+                )
+                return
+            }
+            val pos = if (inlineLastSavedPositionMs >= 0) inlineLastSavedPositionMs else 0L
             PlaybackProbe.note(
                 "fullscreen-cast-escalate",
-                "skipped vodId=${s.vodId}/$curVodId source=${s.source}/$curSource",
+                "fallback-inline pos=$pos urlLen=${inlineUrl.length}",
             )
+            playEpisode(
+                realIdx = inlineEpisodeIndex,
+                startAtMs = pos,
+                overrideUrl = inlineUrl,
+                overrideHeaders = inlineHeaders,
+            )
+            exitScreenFullscreen()
             return
         }
         PlaybackProbe.note(

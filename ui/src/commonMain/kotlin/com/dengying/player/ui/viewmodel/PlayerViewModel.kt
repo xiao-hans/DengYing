@@ -1718,7 +1718,7 @@ class PlayerViewModel(
             castEnabled = sourceEnabled && channelAvailable,
             castBlockReason = when {
                 !sourceEnabled -> CastUtil.castBlockText(c.reason)
-                !channelAvailable -> "当前设备不支持投屏，请检查 Google Play 服务"
+                !channelAvailable -> "投屏不可用：请确认手机与电视连接在同一 Wi-Fi"
                 else -> ""
             },
             castLink = c.kind,
@@ -1733,6 +1733,17 @@ class PlayerViewModel(
      * 避免从其它路径（如恢复状态）触发点击后静默无反应。
      */
     fun onCastClick() {
+        // 点击时重算一次可投性：castEnabled 只在解析链路的关键节点刷新，
+        // 走 adopt（详情页升级投屏 / 从会话接管）进来时可能仍是初始值 false，
+        // 于是「按钮不置灰、点了也没反应」。重算成本是两次纯判据，放在点击里最稳。
+        refreshCastability()
+        com.dengying.player.player.PlaybackProbe.note(
+            "cast-click",
+            "enabled=${state.castEnabled} connected=${state.castConnected} " +
+                "avail=${castController.isAvailable()} urlLen=${resolvedUrl.length} " +
+                "headers=${resolvedHeaders.isNotEmpty()} fromChain=${params.source.isNotEmpty()} " +
+                "block=${state.castBlockReason}",
+        )
         if (state.castConnected) {
             stopCast()
             return
