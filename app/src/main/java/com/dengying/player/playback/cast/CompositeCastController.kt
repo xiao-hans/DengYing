@@ -41,6 +41,18 @@ class CompositeCastController(
     @Volatile
     private var activeKey: String? = null
 
+    /**
+     * 已经发起 `endSession()`、但还没收到 `Disconnected` 的那一路。
+     *
+     * 【为什么必须有它】`endSession()` 若在调用通道前就把 [activeKey] 置空，
+     * 通道随后异步回调的 `Disconnected` 会在 [route] 里被「没有活动会话」挡掉，
+     * 上层于是永远停在「正在断开投屏…」、`castConnected` 不复位，
+     * 「投屏 → 断开 → 本机续播」这条链路直接失效。
+     * 断开中的这一路仍要放行一次 `Disconnected`，收到后立刻清空，不会泄漏。
+     */
+    @Volatile
+    private var endingKey: String? = null
+
     override fun isAvailable(): Boolean = channels.values.any { it.isAvailable() }
 
     override fun startDiscovery(
@@ -50,10 +62,13 @@ class CompositeCastController(
         this.onDevices = onDevices
         this.onState = onState
         activeKey = null
+        endingKey = null
         latest.clear()
         owners.clear()
         for ((key, channel) in channels) {
-            if (!channel.isAvailable()) continue
+            val available = channel.isAvailable()
+            android.util.Log.w("DY/dlna", "channel $key available=$available")
+            if (!available) continue
             channel.startDiscovery(
                 onDevices = { devices ->
                     latest[key] = devices
@@ -77,6 +92,7 @@ class CompositeCastController(
         val owner = owners[deviceId] ?: return false
         if (owner != key) return false
         activeKey = key
+        endingKey = null
         val accepted = channel.selectDevice(rawId)
         if (!accepted) activeKey = null
         return accepted
@@ -87,20 +103,39 @@ class CompositeCastController(
         return channels[key]?.load(media) ?: false
     }
 
+    override fun pause(): Boolean = activeChannel()?.pause() ?: false
+
+    override fun resume(): Boolean = activeChannel()?.resume() ?: false
+
+    override fun seekTo(positionMs: Long): Boolean = activeChannel()?.seekTo(positionMs) ?: false
+
+    /**
+     * 结束会话：**先让 [endingKey] 就位，再调通道**。
+     *
+     * 通道的 `Disconnected` 可能同步回调（本仓库两路都是主线程 `emit`），
+     * 也可能异步回调。两种都靠 [endingKey] 放行：同步时 [route] 立刻把两个字段
+     * 一起清空，异步时等到事件到达再清；无论哪种，`activeKey` 都不会被提前抹掉
+     * 而导致断开事件落到地上。
+     */
     override fun endSession() {
-        val key = activeKey
-        activeKey = null
+        val key = endingKey ?: activeKey
         val channel = key?.let { channels[it] }
         if (channel == null) {
             // 没有活动会话：必须立刻给一次断开，否则 ViewModel 停在「正在断开投屏…」。
+            activeKey = null
+            endingKey = null
             onState?.invoke(CastEvent.Disconnected(DisconnectCause.UserInitiated))
             return
         }
+        // 断开期间不再接受别的通道事件：activeKey 立刻让位，结束中的这一路单独放行。
+        activeKey = null
+        endingKey = key
         channel.endSession()
     }
 
     override fun release() {
         activeKey = null
+        endingKey = null
         onDevices = null
         onState = null
         latest.clear()
@@ -130,12 +165,22 @@ class CompositeCastController(
         onDevices?.invoke(merged)
     }
 
+    private fun activeChannel(): CastController? = activeKey?.let { channels[it] }
+
     private fun route(key: String, event: CastEvent) {
+        if (event is CastEvent.Disconnected) {
+            // 断开事件有两条合法来源：当前会话（链路断了/用户点了停止）与
+            // 正在结束中的这一路（endSession 之后才回来的回调）。
+            if (key != activeKey && key != endingKey) return
+            activeKey = null
+            endingKey = null
+            onState?.invoke(event)
+            return
+        }
         // 还没选中任何设备时，各路通道的会话事件一律不认：此刻上层没有会话状态可改，
         // GMS 侧若残留一个旧会话回调 Connected，会把界面误导成「已在投屏」。
         val active = activeKey ?: return
         if (active != key) return
-        if (event is CastEvent.Disconnected) activeKey = null
         onState?.invoke(event)
     }
 }

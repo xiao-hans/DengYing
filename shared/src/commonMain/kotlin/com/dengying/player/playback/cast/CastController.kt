@@ -58,6 +58,24 @@ interface CastController {
     fun load(media: CastMedia): Boolean
 
     /**
+     * 暂停远端播放。
+     *
+     * 【为什么要有这三个方法】投屏期间本机引擎是暂停的，界面上的播放/暂停、
+     * 拖动进度条都还在。若把这些操作照旧打到本机引擎，结果是「电视在播、手机也在播」
+     * （两端同时出声），或者进度条拖动只改了本机、电视毫无反应。三个薄转发让
+     * 控件在投屏态下仍然可用，且只作用于正在播的那一端。
+     *
+     * @return false 表示这一路通道没有实现远端控制，调用方应把控件禁用
+     */
+    fun pause(): Boolean = false
+
+    /** 恢复远端播放。语义见 [pause]。 */
+    fun resume(): Boolean = false
+
+    /** 把远端播放位置跳到 [positionMs]。语义见 [pause]。 */
+    fun seekTo(positionMs: Long): Boolean = false
+
+    /**
      * 断开当前会话并回落到本机播放。
      *
      * 断开后本机播放器必须继续从当前进度起播——这条语义由

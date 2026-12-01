@@ -125,6 +125,11 @@ class DlnaCastController(context: Context) : CastController {
         this.onState = onState
         devices.clear()
         synchronized(fetching) { fetching.clear() }
+        android.util.Log.w("DY/dlna", "startDiscovery available=${isAvailable()}")
+        // 【重新搜索必须真的重启】上一轮 6 秒窗口可能还开着，而列表已被这里清空；
+        // 若窗口不重启，这一轮 M-SEARCH 根本不会发出，面板就长期空白。
+        // DlnaDiscovery.start() 内部已先 stop，这里保留显式调用是为了意图清楚。
+        discovery.stop()
         // 先给一次空列表：让面板立刻从「正在搜索设备…」进入可刷新的状态，
         // 而不是等第一台设备应答才更新。
         publishDevices()
@@ -136,7 +141,10 @@ class DlnaCastController(context: Context) : CastController {
     }
 
     override fun selectDevice(deviceId: String): Boolean {
-        val device = devices[deviceId] ?: return false
+        val device = devices[deviceId] ?: run {
+            android.util.Log.w("DY/dlna", "selectDevice 未命中 $deviceId，已知=${devices.keys}")
+            return false
+        }
         selected = device
         pollFailures = 0
         everPlaying = false
@@ -155,6 +163,27 @@ class DlnaCastController(context: Context) : CastController {
         return true
     }
 
+    /**
+     * 远端暂停 / 恢复 / 跳转：投屏态下界面上的控件走这里，不再打本机引擎。
+     *
+     * 【为什么返回 true 就够】SOAP 是异步发出的（排进 [executor]），这里只能承诺
+     * 「命令已进入下发」，真正的成败由轮询与 `HandoffStarted`/`Failed` 事件反映。
+     * 与 GMS 通道的 `RemoteMediaClient.pause()` 同口径。
+     */
+    override fun pause(): Boolean = sendControl(DlnaSoap.Action.Pause) { type -> DlnaSoap.pause(type) }
+
+    override fun resume(): Boolean = sendControl(DlnaSoap.Action.Play) { type -> DlnaSoap.play(type) }
+
+    override fun seekTo(positionMs: Long): Boolean =
+        sendControl(DlnaSoap.Action.Seek) { type -> DlnaSoap.seek(positionMs, type) }
+
+    private fun sendControl(action: DlnaSoap.Action, build: (String) -> String): Boolean {
+        val device = selected ?: return false
+        val body = build(device.serviceType)
+        executor.execute { runCatching { postSoap(device, action, body) } }
+        return true
+    }
+
     override fun endSession() {
         val device = selected
         stopPolling()
@@ -166,7 +195,7 @@ class DlnaCastController(context: Context) : CastController {
             return
         }
         executor.execute {
-            runCatching { postSoap(device, DlnaSoap.Action.Stop, DlnaSoap.stop()) }
+            runCatching { postSoap(device, DlnaSoap.Action.Stop, DlnaSoap.stop(device.serviceType)) }
             emit(CastEvent.Disconnected(DisconnectCause.UserInitiated))
         }
     }
@@ -192,13 +221,22 @@ class DlnaCastController(context: Context) : CastController {
     }
 
     private fun fetchDescription(location: String) {
-        val body = httpGet(location) ?: return
-        val parsed = DlnaDescription.parse(body, location) ?: return
+        val body = httpGet(location) ?: run {
+            android.util.Log.w("DY/dlna", "desc GET 失败 $location")
+            return
+        }
+        val parsed = DlnaDescription.parse(body, location) ?: run {
+            android.util.Log.w("DY/dlna", "desc 解析失败 ${body.length}B $location")
+            return
+        }
+        android.util.Log.w("DY/dlna", "desc ok name=${parsed.friendlyName} ctrl=${parsed.controlUrl}")
         val device = ResolvedDevice(
             id = location,
             name = parsed.friendlyName,
             controlUrl = parsed.controlUrl,
-            serviceType = DlnaSoap.AV_TRANSPORT_SERVICE,
+            // 用设备描述里自报的服务类型，不再恒填 `:1`：SOAPACTION 与报文里的
+            // `xmlns:u` 都要和它对上，否则只声明 `:2` 的电视会回 UPnPError 401。
+            serviceType = parsed.serviceType,
         )
         devices[device.id] = device
         publishDevices()
@@ -211,14 +249,20 @@ class DlnaCastController(context: Context) : CastController {
             .distinctBy { it.name to it.controlUrl }
             .sortedBy { it.name }
             .map { CastDevice(id = it.id, name = it.name) }
+        android.util.Log.w("DY/dlna", "publishDevices count=${list.size} names=${list.map { it.name }}")
         post { onDevices?.invoke(list) }
     }
 
     // ------------------------------------------------------------------ 下发
 
     private fun handOff(device: ResolvedDevice, media: CastMedia) {
+        android.util.Log.w("DY/dlna", "handOff → ${device.name} url=${media.url}")
         val didl = DlnaSoap.didlLite(media.title, media.url, media.contentType)
-        val setUri = postSoap(device, DlnaSoap.Action.SetAvTransportUri, DlnaSoap.setAvTransportUri(media.url, didl))
+        val setUri = postSoap(
+            device,
+            DlnaSoap.Action.SetAvTransportUri,
+            DlnaSoap.setAvTransportUri(media.url, didl, device.serviceType),
+        )
         when {
             setUri == null -> {
                 emit(CastEvent.Failed(CastUtil.Stage.Link, hasAddress = true))
@@ -229,7 +273,7 @@ class DlnaCastController(context: Context) : CastController {
                 return
             }
         }
-        val play = postSoap(device, DlnaSoap.Action.Play, DlnaSoap.play())
+        val play = postSoap(device, DlnaSoap.Action.Play, DlnaSoap.play(device.serviceType))
         if (play == null) {
             emit(CastEvent.Failed(CastUtil.Stage.Link, hasAddress = true))
             return
@@ -240,7 +284,13 @@ class DlnaCastController(context: Context) : CastController {
         }
         // 起播后再对齐进度：部分机型在 Play 之前 Seek 会被忽略。
         if (media.startPositionMs > 0L) {
-            runCatching { postSoap(device, DlnaSoap.Action.Seek, DlnaSoap.seek(media.startPositionMs)) }
+            runCatching {
+                postSoap(
+                    device,
+                    DlnaSoap.Action.Seek,
+                    DlnaSoap.seek(media.startPositionMs, device.serviceType),
+                )
+            }
         }
         emit(CastEvent.HandoffStarted)
         startPolling(device)
@@ -252,7 +302,11 @@ class DlnaCastController(context: Context) : CastController {
         stopPolling()
         polling = executor.scheduleAtFixedRate(
             {
-                val result = postSoap(device, DlnaSoap.Action.GetTransportInfo, DlnaSoap.getTransportInfo())
+                val result = postSoap(
+                    device,
+                    DlnaSoap.Action.GetTransportInfo,
+                    DlnaSoap.getTransportInfo(device.serviceType),
+                )
                 if (result == null || DlnaSoap.isFault(result.code, result.body)) {
                     pollFailures++
                     if (pollFailures >= MAX_POLL_FAILURES) {
@@ -307,10 +361,12 @@ class DlnaCastController(context: Context) : CastController {
             conn.setRequestProperty("User-Agent", USER_AGENT)
             conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
+            android.util.Log.w("DY/dlna", "soap ${action.raw} → code=$code url=${device.controlUrl}")
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
             SoapResult(code, text)
         } catch (e: Exception) {
+            android.util.Log.w("DY/dlna", "soap ${action.raw} 异常 ${e.javaClass.simpleName}: ${e.message}")
             null
         } finally {
             runCatching { opened?.disconnect() }

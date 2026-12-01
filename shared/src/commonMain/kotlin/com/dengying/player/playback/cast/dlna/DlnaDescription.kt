@@ -31,7 +31,18 @@ object DlnaDescription {
         val friendlyName: String,
         val modelName: String,
         val controlUrl: String,
+        /**
+         * 设备自报的 AVTransport 服务类型，例如 `urn:schemas-upnp-org:service:AVTransport:2`。
+         *
+         * 【为什么必须原样留着】`SOAPACTION` 头里的服务类型要和设备描述逐字一致。
+         * 恒用 `:1` 时，只声明 `:2` 的设备（部分索尼/松下机型）会回
+         * `UPnPError 401 Invalid Action`，表现为「设备能搜到、点了投不上去」。
+         */
+        val serviceType: String,
     )
+
+    /** 一个 AVTransport 服务地址 + 它的服务类型，两者必须来自同一个 service 块。 */
+    data class AvTransportService(val controlUrl: String, val serviceType: String)
 
     /** AVTransport 服务类型前缀；版本号 1 是通用口径，个别设备回 2 也要认。 */
     private const val AV_TRANSPORT = "AVTransport"
@@ -51,27 +62,41 @@ object DlnaDescription {
     fun parse(xml: String, location: String): Device? {
         val name = text(xml, "friendlyName")?.takeIf { it.isNotBlank() } ?: return null
         val model = text(xml, "modelName").orEmpty()
-        val control = findAvTransportControlUrl(xml, location) ?: return null
-        return Device(friendlyName = name, modelName = model, controlUrl = control)
+        val service = findAvTransportService(xml, location) ?: return null
+        return Device(
+            friendlyName = name,
+            modelName = model,
+            controlUrl = service.controlUrl,
+            serviceType = service.serviceType,
+        )
     }
 
     /**
-     * 在 `<serviceList>` 里找 AVTransport 的 `controlURL`。
+     * 取出 AVTransport 的控制地址与**它自己的服务类型**。
      *
      * 必须「同一个 service 块内」同时匹配 serviceType 与 controlURL：设备描述里
      * 常有多个服务（ConnectionManager / RenderingControl / AVTransport），
-     * 跨块取值会拼出一个不存在的地址。
+     * 跨块取值会拼出一个不存在的地址，服务版本号也会张冠李戴。
      */
-    fun findAvTransportControlUrl(xml: String, location: String): String? {
+    fun findAvTransportService(xml: String, location: String): AvTransportService? {
         for (match in SERVICE_BLOCK.findAll(xml)) {
             val block = match.groupValues[1]
-            val type = text(block, "serviceType").orEmpty()
+            val type = text(block, "serviceType")?.trim()?.takeIf { it.isNotEmpty() } ?: continue
             if (!type.contains(AV_TRANSPORT, ignoreCase = true)) continue
             val raw = text(block, "controlURL")?.takeIf { it.isNotBlank() } ?: continue
-            return resolveUrl(location, raw)
+            return AvTransportService(
+                controlUrl = resolveUrl(location, raw),
+                // 少数老设备的 serviceType 不带 urn 前缀，这种报文按通用口径兜底。
+                serviceType = type.takeIf { it.startsWith("urn:", ignoreCase = true) }
+                    ?: DlnaSoap.AV_TRANSPORT_SERVICE,
+            )
         }
         return null
     }
+
+    /** 只要控制地址时的便捷入口；保留原签名，避免调用方各自拼解析逻辑。 */
+    fun findAvTransportControlUrl(xml: String, location: String): String? =
+        findAvTransportService(xml, location)?.controlUrl
 
     /** 取第一个同名标签的文本（允许命名空间前缀，如 `<upnp:friendlyName>`）。 */
     fun text(xml: String, localName: String): String? {
@@ -171,6 +196,19 @@ object DlnaDescription {
         }
     }
 
-    private fun codePointToString(code: Int): String? =
-        if (code in 0..0x10FFFF) code.toChar().toString() else null
+    /**
+     * 数字实体转字符。
+     *
+     * 【为什么要处理辅助平面】`&#x1F600;` 这类超过 U+FFFF 的码点不能直接
+     * `toChar()`——那会被截成半个代理项，拼出来的片名是乱码。
+     * 必须按 UTF-16 规则拆成高低代理两个 char。
+     */
+    private fun codePointToString(code: Int): String? {
+        if (code !in 0..0x10FFFF) return null
+        if (code <= 0xFFFF) return code.toChar().toString()
+        val offset = code - 0x10000
+        val high = (0xD800 + (offset shr 10)).toChar()
+        val low = (0xDC00 + (offset and 0x3FF)).toChar()
+        return "$high$low"
+    }
 }
