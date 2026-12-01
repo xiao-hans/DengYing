@@ -101,6 +101,16 @@ class PlayerViewModel(
      * 纯 JVM 测试里构造；测试自己调 [attachEngine] 再驱动监听器。
      */
     private val startOnInit: Boolean = true,
+    /**
+     * 投屏态是否拉起常驻进度循环。生产恒为 `true`。
+     *
+     * 单测传 `false`：测试把 `Dispatchers.Main` 换成 `UnconfinedTestDispatcher`（虚拟时钟），
+     * 而进度循环是 `while (true) { tick(); delay(1s) }` —— 虚拟时间会立刻推进，
+     * `delay` 不真的等待，循环变成 100% CPU 的空转，`emit(HandoffStarted)` 不返回、
+     * 整个测试任务挂死。投屏态的时间推进只依赖墙钟（[castPositionMs]），
+     * 测试不需要这个循环也能验证状态机。
+     */
+    private val startCastTicker: Boolean = true,
 ) : ViewModel() {
 
     data class PlayerParams(
@@ -188,6 +198,13 @@ class PlayerViewModel(
         val showCastSheet: Boolean = false,
         /** 是否已建立投屏会话；true 时顶栏按钮变「停止投屏」。 */
         val castConnected: Boolean = false,
+        /**
+         * 投屏端是否被用户暂停。
+         *
+         * 投屏期间本机引擎是暂停的，[isPlaying] 只能表达「本机在不在播」。
+         * 控制栏需要知道「远端还在播吗」，否则投屏时按钮永远显示「播放」。
+         */
+        val castPaused: Boolean = false,
         /**
          * 一次性轻提示（如「该清晰度暂时不可用，已回退原档位」）。
          *
@@ -374,9 +391,71 @@ class PlayerViewModel(
     /**
      * 进度推进循环（FR-410：每 5 个时间回调落盘一次）。见 [PlaybackProgressLoop]。
      */
+    // ---------------- 投屏进度基准 ----------------
+
+    /** 投屏起点的媒体位置（毫秒）。 */
+    private var castBasePosMs = 0L
+
+    /** 投屏起点的墙钟时刻（毫秒）；0 表示当前没有投屏进度基准。 */
+    private var castBaseAtMs = 0L
+
+    /** 远端被暂停的时刻；0 表示远端在播。暂停后墙钟不再计入。 */
+    private var castPausedAtMs = 0L
+
+    /**
+     * 由「起点 + 墙钟」推出投屏端的当前位置。
+     *
+     * 为什么不轮询接收端的 `GetPositionInfo`：DLNA 的每一次 SOAP 都是一次 HTTP 往返，
+     * 一秒一次会明显加重电视的 HTTP 服务负担，而墙钟漂移在几十分钟量级只有秒级误差，
+     * 对「断开后续播」这个用途完全够用；轮询那边已经有 `GetTransportInfo` 负责存活判定。
+     */
+    private fun castPositionMs(): Long {
+        if (castBaseAtMs <= 0L) return state.curTime
+        val clock = if (castPausedAtMs > 0L) castPausedAtMs else Clock.nowMs()
+        val elapsed = (clock - castBaseAtMs).coerceAtLeast(0L)
+        val pos = castBasePosMs + elapsed
+        val total = state.totalTime
+        return if (total > 0L) pos.coerceIn(0L, total) else pos.coerceAtLeast(0L)
+    }
+
+    /** 通道不支持远端遥控时的统一文案（当前两路都实现了，仅作兜底）。 */
+    private val remoteUnsupportedMsg = "当前投屏通道不支持遥控，请用电视遥控器操作"
+
+    /** 投屏态的一次进度推进：与点播态同样遵守 3 秒门槛与 5 tick 落盘节流。 */
+    private suspend fun tickCastProgress() {
+        if (state.dragging) return
+        val pos = castPositionMs()
+        state = state.copy(curTime = pos)
+        if (!HistoryWritePolicy.shouldWrite(pos)) return
+        lastSaveTick++
+        if (lastSavedPositionMs < 0L || lastSaveTick % 5 == 0) persistHistory()
+    }
+
+    /**
+     * 把 `curTime` 与引擎/远端的位置对齐到 [target]（拖进度条与手势 seek 共用）。
+     *
+     * 投屏态下进度基准要整体平移，否则下一次 [castPositionMs] 会拿旧起点把
+     * 刚拖过去的位置又算回来。
+     */
+    private fun seekCastTo(target: Long) {
+        val ok = castController.seekTo(target)
+        castBasePosMs = target
+        castBaseAtMs = Clock.nowMs()
+        if (castPausedAtMs > 0L) castPausedAtMs = castBaseAtMs
+        PlaybackProbe.note("cast-seek", "target=$target ok=$ok")
+        if (!ok) state = state.copy(castMsg = remoteUnsupportedMsg)
+    }
+
     private val progressLoop = PlaybackProgressLoop(viewModelScope, onTick = ::onProgressTick)
 
     private suspend fun onProgressTick() {
+        // 【投屏态走另一套基准】投屏时本机引擎是暂停的，`eng.isPlaying` 恒 false，
+        // 照旧走下面的分支会直接 return —— 进度条从此冻结，断开时又拿这个冻结值
+        // 当续播点，电视上看 20 分钟回到起点。投屏态的进度只能按墙钟推。
+        if (state.castConnected) {
+            tickCastProgress()
+            return
+        }
         val eng = engine ?: run {
             progressLoop.stop()
             return
@@ -1219,8 +1298,45 @@ class PlayerViewModel(
     // ---------------- 控制 ----------------
 
     fun togglePlay() {
+        // 投屏态：控件的目标是被投屏的那一端，不是本机引擎。
+        // 照旧打本机引擎会造成「电视在播、手机也出声」，而且本机进度会反过来
+        // 覆盖投屏的续播基准。
+        if (state.castConnected) {
+            toggleCastPlay()
+            return
+        }
         val e = engine ?: return
         if (state.isPlaying) e.pause() else e.play()
+    }
+
+    /**
+     * 投屏态下的播放 / 暂停：转发给远端，并平移墙钟基准。
+     *
+     * 暂停时把「当前推算位置」冻结下来（[castPausedAtMs]），恢复时以冻结位置为
+     * 新起点，否则暂停多久都会算进进度。
+     */
+    private fun toggleCastPlay() {
+        val now = Clock.nowMs()
+        if (state.castPaused) {
+            if (!castController.resume()) {
+                state = state.copy(castMsg = remoteUnsupportedMsg)
+                return
+            }
+            if (castPausedAtMs > 0L) {
+                castBasePosMs = castPositionMs()
+                castBaseAtMs = now
+                castPausedAtMs = 0L
+            }
+            state = state.copy(castPaused = false, isPlaying = true, castMsg = "已恢复投屏播放")
+        } else {
+            val pos = castPositionMs()
+            if (!castController.pause()) {
+                state = state.copy(castMsg = remoteUnsupportedMsg)
+                return
+            }
+            castPausedAtMs = now
+            state = state.copy(curTime = pos, castPaused = true, isPlaying = false, castMsg = "已暂停投屏播放")
+        }
     }
 
     fun onDragStart() {
@@ -1236,7 +1352,7 @@ class PlayerViewModel(
     /** FR-409：拖动结束只 seek 一次，之后回到真实值 */
     fun onDragEnd() {
         manualSeekOccurred = true
-        engine?.seekTo(state.dragValue)
+        if (state.castConnected) seekCastTo(state.dragValue) else engine?.seekTo(state.dragValue)
         state = state.copy(dragging = false, curTime = state.dragValue)
     }
 
@@ -1307,9 +1423,15 @@ class PlayerViewModel(
     /** 松手：真正 seek 并复位拖动/滑动态 */
     fun onSeekCommit() {
         val target = state.dragValue
-        engine?.seekTo(target)
-        PlaybackProbe.note("seek-commit", "target=$target delta=${target - seekStartMs}")
-        pendingSeekTargetMs = target
+        if (state.castConnected) {
+            // 投屏态只动远端：本机引擎是暂停的，seek 它既看不见也没有意义，
+            // 更会让 pendingSeekTargetMs 的判定把下一 tick 挡掉。
+            seekCastTo(target)
+        } else {
+            engine?.seekTo(target)
+            pendingSeekTargetMs = target
+        }
+        PlaybackProbe.note("seek-commit", "target=$target delta=${target - seekStartMs} cast=${state.castConnected}")
         // 【为什么要 pendingSeekTargetMs】松手后播放器要重新缓冲，这期间
         // `currentPosition` 仍停在旧位置。旧实现松手即把 `curTime` 设为目标，
         // 下一秒又被引擎的旧位置覆盖回去——进度条先跳过去、再跳回来，
@@ -1808,11 +1930,21 @@ class PlayerViewModel(
                 }
             }
             CastEvent.HandoffStarted -> {
+                // 建立投屏进度基准：此刻本机停在这个位置，之后按墙钟推进。
+                castBasePosMs = state.curTime
+                castBaseAtMs = Clock.nowMs()
+                castPausedAtMs = 0L
                 state = state.copy(
                     castConnected = true,
                     showCastSheet = false,
+                    castPaused = false,
+                    isPlaying = true,
                     castMsg = "已投屏到电视",
                 )
+                // 本机引擎在 Connected 阶段就被暂停，进度循环随之停掉；
+                // 投屏态要靠这个循环推进墙钟进度，所以这里必须重新拉起来。
+                // 单测关掉（见 [startCastTicker]）：虚拟时钟下它会变成空转死循环。
+                if (startCastTicker) progressLoop.start()
             }
             is CastEvent.Failed -> onCastFailure(event.stage, event.hasAddress)
             is CastEvent.Disconnected -> onCastDisconnected(event.cause)
@@ -1822,10 +1954,14 @@ class PlayerViewModel(
     /** 失败分流（FR-423）：地址问题优先，其次链路，最后远端拉流。 */
     private fun onCastFailure(stage: CastUtil.Stage, hasAddress: Boolean) {
         val kind = CastUtil.classifyCastFailure(stage, hasAddress)
+        castBaseAtMs = 0L
+        castBasePosMs = 0L
+        castPausedAtMs = 0L
         state = state.copy(
             castMsg = CastUtil.castFailureText(kind),
             showCastSheet = false,
             castConnected = false,
+            castPaused = false,
         )
     }
 
@@ -1837,7 +1973,12 @@ class PlayerViewModel(
      * 只需 seek 到投屏时刻并 `play()`，不能走 `retry()` 把 #3 的幂等判据冲掉。
      */
     private fun onCastDisconnected(cause: DisconnectCause) {
-        val resumeAt = state.curTime
+        // 【续播点必须取投屏端的推算位置】`state.curTime` 在投屏态是由墙钟推进的，
+        // 但事件与 tick 之间有先后：直接用它可能还停在上一秒；用换算值才是断点本身。
+        val resumeAt = if (castBaseAtMs > 0L) castPositionMs() else state.curTime
+        castBasePosMs = 0L
+        castBaseAtMs = 0L
+        castPausedAtMs = 0L
         val engine = engineHost.peek()
         runCatching {
             engine?.seekTo(resumeAt)
@@ -1845,10 +1986,13 @@ class PlayerViewModel(
         }
         state = state.copy(
             castConnected = false,
+            castPaused = false,
+            curTime = resumeAt,
             showCastSheet = false,
             castDevices = emptyList(),
             castMsg = if (cause == DisconnectCause.LinkLost) "投屏已断开，已回到本机播放" else "已回到本机播放",
         )
+        PlaybackProbe.note("cast-disconnect", "cause=$cause resumeAt=$resumeAt")
         castController.stopDiscovery()
     }
 

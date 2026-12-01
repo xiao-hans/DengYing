@@ -39,14 +39,34 @@ class DlnaDiscovery(
 
     private var task: Future<*>? = null
 
+    /**
+     * 轮次标号：每 [start] 一次加一。
+     *
+     * 【为什么需要】`stop()` 关 socket 后，旧窗口的线程可能还挂在 `receive()` 上，
+     * 醒来后才走到 `finally`。若它照旧把 `running = false` / `socket = null` 写回去，
+     * 刚起步的新窗口会被误判成「已结束」，第二轮发现直接失效。
+     * 只有标号仍是自己的窗口才有资格写这些共享字段。
+     */
+    @Volatile
+    private var generation = 0
+
     /** 已上报过的 LOCATION，避免同址多条应答反复触发上层抓描述。 */
     private val reported = mutableSetOf<String>()
 
+    /**
+     * 开启一轮发现窗口。
+     *
+     * 【为什么要先 stop 再 start】`start()` 原先以 `running` 做幂等守卫，
+     * 于是「重新搜索」若落在上一轮 6 秒窗口内就会被静默吞掉：设备列表已被上层清空、
+     * 新窗口又没起来、旧窗口随后自然结束 —— 面板从此长期空白。
+     * 现在无条件先收掉旧窗口，保证每一轮「重新搜索」都真的重发 M-SEARCH。
+     */
     fun start(windowMs: Long = DEFAULT_WINDOW_MS) {
-        if (running) return
+        stop()
+        val gen = ++generation
         running = true
         reported.clear()
-        task = executor.submit(Runnable { runWindow(windowMs) })
+        task = executor.submit(Runnable { runWindow(windowMs, gen) })
     }
 
     fun stop() {
@@ -58,11 +78,17 @@ class DlnaDiscovery(
         task = null
     }
 
-    private fun runWindow(windowMs: Long) {
+    private fun runWindow(windowMs: Long, gen: Int) {
         val sock = runCatching { DatagramSocket() }.getOrNull() ?: return
+        // 旧轮次的窗口不得覆盖新轮次的 socket：只有自己还是当前轮次才写。
+        if (gen != generation) {
+            runCatching { sock.close() }
+            return
+        }
         socket = sock
         try {
             sock.soTimeout = POLL_TIMEOUT_MS
+            android.util.Log.w("DY/dlna", "discovery start, local=${sock.localAddress} port=${sock.localPort}")
             val deadline = System.currentTimeMillis() + windowMs
             var lastSearch = 0L
             val buf = ByteArray(2048)
@@ -82,6 +108,7 @@ class DlnaDiscovery(
                     break
                 }
                 val raw = String(packet.data, 0, packet.length, Charsets.UTF_8)
+                android.util.Log.w("DY/dlna", "ssdp recv ${packet.length}B from ${packet.address}:${packet.port} head=${raw.lineSequence().firstOrNull()}")
                 val response = Ssdp.parseResponse(raw) ?: continue
                 if (!Ssdp.isCandidateResponse(response.st)) continue
                 val isNew = synchronized(reported) { reported.add(response.location) }
@@ -89,8 +116,11 @@ class DlnaDiscovery(
             }
         } finally {
             runCatching { sock.close() }
-            socket = null
-            running = false
+            // 只有当前轮次能复位共享状态；被 stop() 打断的旧窗口到此为止。
+            if (gen == generation) {
+                socket = null
+                running = false
+            }
         }
     }
 

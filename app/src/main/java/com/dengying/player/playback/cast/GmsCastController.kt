@@ -208,6 +208,25 @@ class GmsCastController(private val context: Context) : CastController {
         return true
     }
 
+    /** 投屏态下界面控件的薄转发：只作用于远端，不再驱动本机引擎。 */
+    override fun pause(): Boolean = remoteClient()?.let { client ->
+        mainHandler.post { runCatching { client.pause() } }
+        true
+    } ?: false
+
+    override fun resume(): Boolean = remoteClient()?.let { client ->
+        mainHandler.post { runCatching { client.play() } }
+        true
+    } ?: false
+
+    override fun seekTo(positionMs: Long): Boolean = remoteClient()?.let { client ->
+        mainHandler.post { runCatching { client.seek(positionMs) } }
+        true
+    } ?: false
+
+    private fun remoteClient(): RemoteMediaClient? =
+        castContext?.sessionManager?.currentCastSession?.remoteMediaClient
+
     override fun endSession() {
         userEnding = true
         val cc = castContext
