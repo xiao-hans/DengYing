@@ -7,6 +7,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlin.time.TimeSource
 import com.dengying.player.data.source.SourceRepository
 import com.dengying.player.data.store.Store
 import com.dengying.player.data.net.HlsUtil
@@ -198,6 +199,13 @@ class PlayerViewModel(
         val showCastSheet: Boolean = false,
         /** 是否已建立投屏会话；true 时顶栏按钮变「停止投屏」。 */
         val castConnected: Boolean = false,
+        /**
+         * 是否处于握手窗口（远端会话已建立、`HandoffStarted` 还没到）。
+         *
+         * 这段窗口里电视可能已经接管画面，但本机还不知道起播位置。播放与拖动都必须
+         * 禁用：否则本机一播就和电视双端出声，拖动还会把续播基准污染成「没看过的位置」。
+         */
+        val castHandshaking: Boolean = false,
         /**
          * 投屏端是否被用户暂停。
          *
@@ -396,26 +404,47 @@ class PlayerViewModel(
     /** 投屏起点的媒体位置（毫秒）。 */
     private var castBasePosMs = 0L
 
-    /** 投屏起点的墙钟时刻（毫秒）；0 表示当前没有投屏进度基准。 */
-    private var castBaseAtMs = 0L
+    /**
+     * 投屏起点时刻（毫秒，单调时钟）；负数表示当前没有投屏进度基准。
+     *
+     * 用 [TimeSource.Monotonic] 而不是 `System.currentTimeMillis`：墙钟会被 NTP 校时、
+     * 用户手动改时间拨动，投屏跑二十分钟就可能把续播点算偏；单调时钟不会倒退。
+     */
+    private var castBaseAtMs = -1L
 
-    /** 远端被暂停的时刻；0 表示远端在播。暂停后墙钟不再计入。 */
-    private var castPausedAtMs = 0L
+    /** 远端被暂停的时刻（毫秒，单调时钟）；负数表示远端在播。 */
+    private var castPausedAtMs = -1L
+
+    /** 单调时钟原点（VM 级）。 */
+    private val castClockOrigin = TimeSource.Monotonic.markNow()
+
+    private fun castNowMs(): Long = castClockOrigin.elapsedNow().inWholeMilliseconds
 
     /**
-     * 由「起点 + 墙钟」推出投屏端的当前位置。
+     * 由「起点 + 单调时钟」推出投屏端的当前位置。
      *
      * 为什么不轮询接收端的 `GetPositionInfo`：DLNA 的每一次 SOAP 都是一次 HTTP 往返，
-     * 一秒一次会明显加重电视的 HTTP 服务负担，而墙钟漂移在几十分钟量级只有秒级误差，
+     * 一秒一次会明显加重电视的 HTTP 服务负担，而时钟漂移在几十分钟量级只有秒级误差，
      * 对「断开后续播」这个用途完全够用；轮询那边已经有 `GetTransportInfo` 负责存活判定。
      */
     private fun castPositionMs(): Long {
-        if (castBaseAtMs <= 0L) return state.curTime
-        val clock = if (castPausedAtMs > 0L) castPausedAtMs else Clock.nowMs()
+        if (castBaseAtMs < 0L) return state.curTime
+        val clock = if (castPausedAtMs >= 0L) castPausedAtMs else castNowMs()
         val elapsed = (clock - castBaseAtMs).coerceAtLeast(0L)
         val pos = castBasePosMs + elapsed
         val total = state.totalTime
         return if (total > 0L) pos.coerceIn(0L, total) else pos.coerceAtLeast(0L)
+    }
+
+    /**
+     * 建立投屏进度基准。
+     *
+     * @param remoteStartMs 接收端实际起播位置（毫秒）；负数表示未知，按本机当前位置算。
+     */
+    private fun beginCastClock(remoteStartMs: Long) {
+        castBasePosMs = if (remoteStartMs >= 0L) remoteStartMs else state.curTime
+        castBaseAtMs = castNowMs()
+        castPausedAtMs = -1L
     }
 
     /** 通道不支持远端遥控时的统一文案（当前两路都实现了，仅作兜底）。 */
@@ -440,8 +469,8 @@ class PlayerViewModel(
     private fun seekCastTo(target: Long) {
         val ok = castController.seekTo(target)
         castBasePosMs = target
-        castBaseAtMs = Clock.nowMs()
-        if (castPausedAtMs > 0L) castPausedAtMs = castBaseAtMs
+        castBaseAtMs = castNowMs()
+        if (castPausedAtMs >= 0L) castPausedAtMs = castBaseAtMs
         PlaybackProbe.note("cast-seek", "target=$target ok=$ok")
         if (!ok) state = state.copy(castMsg = remoteUnsupportedMsg)
     }
@@ -1298,6 +1327,12 @@ class PlayerViewModel(
     // ---------------- 控制 ----------------
 
     fun togglePlay() {
+        // 握手期（电视已接管、HandoffStarted 还没回）双端切换都没有确定语义：
+        // 本机一播会和电视一起出声。这段窗口先锁住。
+        if (state.castHandshaking) {
+            state = state.copy(castMsg = "投屏握手中，请稍候")
+            return
+        }
         // 投屏态：控件的目标是被投屏的那一端，不是本机引擎。
         // 照旧打本机引擎会造成「电视在播、手机也出声」，而且本机进度会反过来
         // 覆盖投屏的续播基准。
@@ -1310,22 +1345,22 @@ class PlayerViewModel(
     }
 
     /**
-     * 投屏态下的播放 / 暂停：转发给远端，并平移墙钟基准。
+     * 投屏态下的播放 / 暂停：转发给远端，并平移单调时钟基准。
      *
      * 暂停时把「当前推算位置」冻结下来（[castPausedAtMs]），恢复时以冻结位置为
      * 新起点，否则暂停多久都会算进进度。
      */
     private fun toggleCastPlay() {
-        val now = Clock.nowMs()
+        val now = castNowMs()
         if (state.castPaused) {
             if (!castController.resume()) {
                 state = state.copy(castMsg = remoteUnsupportedMsg)
                 return
             }
-            if (castPausedAtMs > 0L) {
+            if (castPausedAtMs >= 0L) {
                 castBasePosMs = castPositionMs()
                 castBaseAtMs = now
-                castPausedAtMs = 0L
+                castPausedAtMs = -1L
             }
             state = state.copy(castPaused = false, isPlaying = true, castMsg = "已恢复投屏播放")
         } else {
@@ -1340,17 +1375,24 @@ class PlayerViewModel(
     }
 
     fun onDragStart() {
+        if (state.castHandshaking) return
         manualSeekOccurred = true
         state = state.copy(dragging = true, dragValue = state.curTime)
     }
 
     fun onDrag(value: Long) {
+        if (state.castHandshaking) return
         manualSeekOccurred = true
         state = state.copy(dragValue = value)
     }
 
     /** FR-409：拖动结束只 seek 一次，之后回到真实值 */
     fun onDragEnd() {
+        // 握手期拖动会让「拖动后位置」变成续播基准，而电视那头可能还在旧位置起播。
+        if (state.castHandshaking) {
+            state = state.copy(dragging = false)
+            return
+        }
         manualSeekOccurred = true
         if (state.castConnected) seekCastTo(state.dragValue) else engine?.seekTo(state.dragValue)
         state = state.copy(dragging = false, curTime = state.dragValue)
@@ -1378,6 +1420,7 @@ class PlayerViewModel(
 
     /** 滑动 seek 开始：记下起点，进入拖动态 */
     fun onSeekStart() {
+        if (state.castHandshaking) return
         manualSeekOccurred = true
         seekStartMs = state.curTime
         // 手势进行中不让自动隐藏计时器把控制层关掉（否则松手时找不到按钮）
@@ -1422,6 +1465,11 @@ class PlayerViewModel(
 
     /** 松手：真正 seek 并复位拖动/滑动态 */
     fun onSeekCommit() {
+        // 握手期不接受 seek：远端还没有确定的起播点，这时候拖动只会把续播基准弄脏。
+        if (state.castHandshaking) {
+            onSeekCancel()
+            return
+        }
         val target = state.dragValue
         if (state.castConnected) {
             // 投屏态只动远端：本机引擎是暂停的，seek 它既看不见也没有意义，
@@ -1870,6 +1918,12 @@ class PlayerViewModel(
             stopCast()
             return
         }
+        // 握手期再点投屏 = 用户想换目标（或重搜）。先把在途 handOff 取消、给旧设备补 Stop，
+        // 否则会留下「电视在播、界面没有停止入口」的孤儿会话。
+        if (state.castHandshaking) {
+            castController.abortPendingSession()
+            state = state.copy(castHandshaking = false, castConnected = false, castPaused = false)
+        }
         if (!state.castEnabled || !castController.isAvailable()) {
             state = state.copy(
                 castMsg = CastUtil.castFailureText(
@@ -1890,6 +1944,11 @@ class PlayerViewModel(
     /** 用户在面板里选中一台设备（FR-420）。 */
     fun onCastDeviceSelected(deviceId: String) {
         if (!state.castEnabled) return
+        // 换设备：先把上一台（含握手中的那台）收干净，避免第一台电视一直在播。
+        if (state.castHandshaking) {
+            castController.abortPendingSession()
+            state = state.copy(castHandshaking = false, castConnected = false, castPaused = false)
+        }
         val ok = castController.selectDevice(deviceId)
         if (!ok) {
             onCastFailure(CastUtil.Stage.Link, hasAddress = resolvedUrl.isNotEmpty())
@@ -1912,7 +1971,7 @@ class PlayerViewModel(
     /** 来自 [CastController] 的事件统一入口。 */
     private fun onCastEvent(event: CastEvent) {
         when (event) {
-            CastEvent.Connected -> {
+            is CastEvent.Connected -> {
                 // 会话建立后立刻下发媒体（FR-421）。本机先暂停，避免两端同时出声。
                 val media = CastMedia(
                     url = resolvedUrl,
@@ -1926,23 +1985,25 @@ class PlayerViewModel(
                     onCastFailure(CastUtil.Stage.Link, hasAddress = resolvedUrl.isNotEmpty())
                 } else {
                     runCatching { engineHost.peek()?.pause() }
-                    state = state.copy(castMsg = "正在投屏…")
+                    // 【握手窗口】Connected 到这里，远端还没确认起播（HandoffStarted 未到）。
+                    // 这段窗口里本机不能播、不能拖，否则双端出声 / 续播基准被拖脏。
+                    state = state.copy(castMsg = "正在投屏…", castHandshaking = true, isPlaying = false)
                 }
             }
-            CastEvent.HandoffStarted -> {
-                // 建立投屏进度基准：此刻本机停在这个位置，之后按墙钟推进。
-                castBasePosMs = state.curTime
-                castBaseAtMs = Clock.nowMs()
-                castPausedAtMs = 0L
+            is CastEvent.HandoffStarted -> {
+                // 建立投屏进度基准：以「远端实际起播位置」为准（-1 未知才用本机位置）。
+                // 远端 Seek 被拒时会带 0，避免断开后续到没看过的位置。
+                beginCastClock(event.remoteStartMs)
                 state = state.copy(
                     castConnected = true,
+                    castHandshaking = false,
                     showCastSheet = false,
                     castPaused = false,
                     isPlaying = true,
                     castMsg = "已投屏到电视",
                 )
                 // 本机引擎在 Connected 阶段就被暂停，进度循环随之停掉；
-                // 投屏态要靠这个循环推进墙钟进度，所以这里必须重新拉起来。
+                // 投屏态要靠这个循环推进时钟进度，所以这里必须重新拉起来。
                 // 单测关掉（见 [startCastTicker]）：虚拟时钟下它会变成空转死循环。
                 if (startCastTicker) progressLoop.start()
             }
@@ -1954,13 +2015,14 @@ class PlayerViewModel(
     /** 失败分流（FR-423）：地址问题优先，其次链路，最后远端拉流。 */
     private fun onCastFailure(stage: CastUtil.Stage, hasAddress: Boolean) {
         val kind = CastUtil.classifyCastFailure(stage, hasAddress)
-        castBaseAtMs = 0L
+        castBaseAtMs = -1L
         castBasePosMs = 0L
-        castPausedAtMs = 0L
+        castPausedAtMs = -1L
         state = state.copy(
             castMsg = CastUtil.castFailureText(kind),
             showCastSheet = false,
             castConnected = false,
+            castHandshaking = false,
             castPaused = false,
         )
     }
@@ -1973,12 +2035,12 @@ class PlayerViewModel(
      * 只需 seek 到投屏时刻并 `play()`，不能走 `retry()` 把 #3 的幂等判据冲掉。
      */
     private fun onCastDisconnected(cause: DisconnectCause) {
-        // 【续播点必须取投屏端的推算位置】`state.curTime` 在投屏态是由墙钟推进的，
+        // 【续播点必须取投屏端的推算位置】`state.curTime` 在投屏态是由时钟推进的，
         // 但事件与 tick 之间有先后：直接用它可能还停在上一秒；用换算值才是断点本身。
-        val resumeAt = if (castBaseAtMs > 0L) castPositionMs() else state.curTime
+        val resumeAt = if (castBaseAtMs >= 0L) castPositionMs() else state.curTime
         castBasePosMs = 0L
-        castBaseAtMs = 0L
-        castPausedAtMs = 0L
+        castBaseAtMs = -1L
+        castPausedAtMs = -1L
         val engine = engineHost.peek()
         runCatching {
             engine?.seekTo(resumeAt)
@@ -1986,6 +2048,7 @@ class PlayerViewModel(
         }
         state = state.copy(
             castConnected = false,
+            castHandshaking = false,
             castPaused = false,
             curTime = resumeAt,
             showCastSheet = false,
@@ -2051,8 +2114,14 @@ class PlayerViewModel(
         noticeJob?.cancel()
         // 投屏会话与 MediaRouter 监听都长于页面：不注销会持续回调已销毁的 VM（B-7 同型泄漏）。
         // 页面离开时主动结束会话，接收端不会停在投屏界面耗电。
-        if (state.castConnected) castController.endSession()
-        castController.release()
+        // 握手期（Connected 已到、HandoffStarted 未到）同样要 endSession：否则远端已经
+        // 接管、界面却认为「没投屏」，退出时跳过结束 → 电视继续播、没有停止入口。
+        if (state.castConnected || state.castHandshaking) castController.endSession()
+        // 【不能 release()】castController 是进程级单例（DengYingApp 里 by lazy）：release 会
+        // shutdownNow 掉发现/下发线程池，而页面重建后不会再创建它 —— 再点投屏就在已关闭的
+        // 池子上 submit，抛 RejectedExecutionException。这里只解绑回调并停止发现。
+        castController.stopDiscovery()
+        castController.detach()
         // 【先停进度循环与监听】否则循环会在 viewModelScope 取消前再写一次状态，
         // 且旧 VM 可能继续响应单例引擎的回调（B-6 / B-7）。
         progressLoop.stop()

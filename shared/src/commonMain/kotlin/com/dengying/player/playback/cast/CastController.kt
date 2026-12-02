@@ -46,9 +46,31 @@ interface CastController {
     /**
      * 选中设备并建立会话。
      *
+     * @param sessionToken 本次会话的令牌，由合并层（`CompositeCastController`）生成。
+     *   通道必须把它原样带进后续每一个 [CastEvent]：握手期的「重新搜索 / 换设备」
+     *   会让旧会话的迟到事件与新会话同时存在，只靠通道名无法区分，会误清新会话。
      * @return false 表示当前无该设备或无法发起连接（调用方据此分流「设备不可达」）。
      */
-    fun selectDevice(deviceId: String): Boolean
+    fun selectDevice(deviceId: String, sessionToken: String = ""): Boolean
+
+    /**
+     * 放弃「尚未完成握手」的会话：取消在途下发，并对已经接管的接收端补一条 Stop。
+     *
+     * 与 [endSession] 的区别是**不发事件**：调用方（ViewModel）在重新搜索 / 换设备时
+     * 自己掌握状态，不需要再走一次「断开 → 回落本机」的流程。
+     */
+    fun abortPendingSession() = Unit
+
+    /**
+     * 只解绑回调，不销毁通道资源。
+     *
+     * 页面销毁时调用：控制器是进程级单例（`DengYingApp` 里 `by lazy`），
+     * 若在页面销毁时 [release] 掉执行器，下次进播放页再点投屏就会对着已关闭的
+     * 线程池 `submit`，直接抛 `RejectedExecutionException`。
+     */
+    fun detach() {
+        stopDiscovery()
+    }
 
     /**
      * 把当前媒体下发给接收端。
@@ -108,21 +130,40 @@ data class CastMedia(
 
 /** 投屏通道事件。ViewModel 据此更新提示文案与本机回落。 */
 sealed interface CastEvent {
-    /** 会话建立成功，但未下发媒体。 */
-    data object Connected : CastEvent
+    /**
+     * 会话建立成功，但未下发媒体。
+     *
+     * @param sessionId 会话令牌，见 [CastController.selectDevice]
+     */
+    data class Connected(val sessionId: String = "") : CastEvent
 
-    /** 媒体已被接收端接受（进入远端播放阶段）。 */
-    data object HandoffStarted : CastEvent
+    /**
+     * 媒体已被接收端接受（进入远端播放阶段）。
+     *
+     * @param sessionId 会话令牌
+     * @param remoteStartMs 远端**实际**起播位置：`-1` 表示未知（沿用本机位置），
+     *   `0` 表示远端从头开始（`Seek` 被拒绝或被忽略时就是这种）。
+     *   续播点必须按这个值建基准，否则「本机以为在 12:00、电视其实在 0:00」，
+     *   断开后会把用户续到一个没看过的位置。
+     */
+    data class HandoffStarted(
+        val sessionId: String = "",
+        val remoteStartMs: Long = -1L,
+    ) : CastEvent
 
     /**
      * 会话断开（用户断开 / 接收端离线 / 会话被系统回收）。
      *
      * @param cause 分类依据，见 [CastUtil.classifyCastFailure]
      */
-    data class Disconnected(val cause: DisconnectCause) : CastEvent
+    data class Disconnected(val cause: DisconnectCause, val sessionId: String = "") : CastEvent
 
     /** 下发或远端拉流失败。 */
-    data class Failed(val stage: CastUtil.Stage, val hasAddress: Boolean) : CastEvent
+    data class Failed(
+        val stage: CastUtil.Stage,
+        val hasAddress: Boolean,
+        val sessionId: String = "",
+    ) : CastEvent
 }
 
 /** 断开原因：区分「用户主动」与「链路断了」，决定要不要提示。 */
@@ -148,7 +189,7 @@ object NoopCastController : CastController {
     override fun isAvailable(): Boolean = false
     override fun startDiscovery(onDevices: (List<CastDevice>) -> Unit, onState: (CastEvent) -> Unit) {}
     override fun stopDiscovery() {}
-    override fun selectDevice(deviceId: String): Boolean = false
+    override fun selectDevice(deviceId: String, sessionToken: String): Boolean = false
     override fun load(media: CastMedia): Boolean = false
     override fun endSession() {}
     override fun release() {}

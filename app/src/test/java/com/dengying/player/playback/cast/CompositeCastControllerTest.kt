@@ -35,6 +35,13 @@ class CompositeCastControllerTest {
         var selectedRawId: String? = null
             private set
 
+        /** 通道收到的会话令牌（最近一次），用于验证令牌确实下发了。 */
+        var lastToken: String? = null
+            private set
+
+        var abortCalls = 0
+            private set
+
         override fun isAvailable(): Boolean = available
 
         override fun startDiscovery(
@@ -47,10 +54,16 @@ class CompositeCastControllerTest {
 
         override fun stopDiscovery() {}
 
-        override fun selectDevice(deviceId: String): Boolean {
+        override fun selectDevice(deviceId: String, sessionToken: String): Boolean {
             selectedRawId = deviceId
-            if (emitConnectedOnSelect) emit(CastEvent.Connected)
+            lastToken = sessionToken
+            if (emitConnectedOnSelect) emit(CastEvent.Connected(sessionToken))
             return true
+        }
+
+        override fun abortPendingSession() {
+            abortCalls++
+            selectedRawId = null
         }
 
         override fun load(media: CastMedia): Boolean = true
@@ -118,7 +131,7 @@ class CompositeCastControllerTest {
         composite.startDiscovery(onDevices = {}, onState = { events += it })
 
         // 没选设备：GMS 侧残留会话的 Connected 不能把界面误导成「已在投屏」。
-        gms.emit(CastEvent.Connected)
+        gms.emit(CastEvent.Connected())
         assertTrue(events.isEmpty())
         assertFalse(composite.load(CastMedia(url = "https://x/y.m3u8", title = "t")))
     }
@@ -136,8 +149,61 @@ class CompositeCastControllerTest {
         assertEquals("同步 Connected 必须在 selectDevice 返回前就转发出去", 1, events.size)
         assertTrue(events.first() is CastEvent.Connected)
 
-        gms.emit(CastEvent.Connected)
+        gms.emit(CastEvent.Connected())
         assertEquals("非活动通道的事件仍要被挡", 1, events.size)
+    }
+
+    @Test
+    fun `重新搜索前必须取消在途会话，避免留下无法停止的电视播放`() {
+        val dlna = FakeChannel()
+        val composite = CompositeCastController(mapOf("dlna" to dlna))
+        composite.startDiscovery(onDevices = {}, onState = {})
+        dlna.publish("dev-a")
+        composite.selectDevice("dlna:dev-a")
+
+        // 握手期点「重新搜索」：先 abort（通道负责取消 handOff 并对旧设备 Stop），再清列表。
+        composite.startDiscovery(onDevices = {}, onState = {})
+        assertEquals(1, dlna.abortCalls)
+    }
+
+    @Test
+    fun `换设备前先 Stop 旧设备，且旧令牌的迟到事件被丢弃`() {
+        val events = mutableListOf<CastEvent>()
+        val dlna = FakeChannel().apply { emitConnectedOnSelect = false }
+        val composite = CompositeCastController(mapOf("dlna" to dlna))
+        composite.startDiscovery(onDevices = { events.clear() }, onState = { events += it })
+        dlna.publish("dev-a", "dev-b")
+
+        composite.selectDevice("dlna:dev-a")
+        val firstToken = dlna.lastToken
+        composite.selectDevice("dlna:dev-b")
+
+        assertEquals("换设备前必须给第一台补 Stop", 1, dlna.abortCalls)
+        assertEquals("dev-b", dlna.selectedRawId)
+        assertTrue("每次选择都要换新令牌", firstToken != dlna.lastToken)
+
+        // 第一台迟到的 HandoffStarted 不能把界面拉进「已投屏」。
+        dlna.emit(CastEvent.HandoffStarted(sessionId = firstToken.orEmpty()))
+        assertTrue("旧会话事件必须被令牌挡掉", events.isEmpty())
+
+        // 当前会话的事件正常转发。
+        dlna.emit(CastEvent.HandoffStarted(sessionId = dlna.lastToken.orEmpty()))
+        assertEquals(1, events.size)
+    }
+
+    @Test
+    fun `通道静默结束会话时看门狗补一次断开，界面不会永远停在正在断开`() {
+        val events = mutableListOf<CastEvent>()
+        val gms = FakeChannel().apply { emitDisconnectedOnEnd = false }
+        val composite = CompositeCastController(mapOf("gms" to gms))
+        composite.startDiscovery(onDevices = {}, onState = { events += it })
+        gms.publish("dev-a")
+        composite.selectDevice("gms:dev-a")
+
+        composite.endSession()
+        assertEquals(0, events.count { it is CastEvent.Disconnected })
+        Thread.sleep(4_500)
+        assertEquals(1, events.count { it is CastEvent.Disconnected })
     }
 
     @Test
