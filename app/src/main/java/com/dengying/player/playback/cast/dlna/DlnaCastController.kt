@@ -70,16 +70,36 @@ class DlnaCastController(context: Context) : CastController {
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    private val executor: ScheduledExecutorService = Executors.newScheduledThreadPool(2) { r ->
-        Thread(r, "dlna-cast").apply { isDaemon = true }
+    /**
+     * 下发 / 发现用的线程池。
+     *
+     * 【为什么是 var】控制器是进程级单例，但页面销毁时若真有人调了 [release]，
+     * 池子会被 `shutdownNow()`；下次进播放页再点投屏就会对着已关闭的池子 `submit`，
+     * 抛 `RejectedExecutionException`。这里允许按需重建，[startDiscovery] 入口先
+     * [ensureExecutor]，[submit] 再兜一次 `RejectedExecutionException`。
+     */
+    @Volatile
+    private var executor: ScheduledExecutorService = newExecutor()
+
+    private val executorLock = Any()
+
+    @Volatile
+    private var discovery: DlnaDiscovery = DlnaDiscovery(executor) { responses -> onDiscovered(responses) }
+
+    /**
+     * Stop / 收尾专用线程：**不与下发共用线程池**。
+     *
+     * 页面退出时如果 Stop 还排在即将被 `shutdownNow()` 的池子里，它会被直接丢掉，
+     * 电视继续播。把 Stop 放到这条常驻线程上，[release] 再等它完成，顺序就有保证。
+     */
+    private val controlExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "dlna-control").apply { isDaemon = true }
     }
 
     private val devices = ConcurrentHashMap<String, ResolvedDevice>()
 
     /** 已经发起过描述抓取的 LOCATION，避免重复 HTTP。 */
     private val fetching = HashSet<String>()
-
-    private val discovery = DlnaDiscovery(executor) { responses -> onDiscovered(responses) }
 
     @Volatile
     private var onDevices: ((List<CastDevice>) -> Unit)? = null
@@ -89,6 +109,25 @@ class DlnaCastController(context: Context) : CastController {
 
     @Volatile
     private var selected: ResolvedDevice? = null
+
+    /** 当前会话令牌，由 `CompositeCastController` 生成；每个事件都要带上它。 */
+    @Volatile
+    private var sessionToken: String = ""
+
+    /** 令牌兜底序号（上层没给令牌时自己造一个，保证事件仍可区分会话）。 */
+    private var tokenSeq = 0
+
+    /** 在途下发任务；换设备 / 重新搜索时要能取消。 */
+    @Volatile
+    private var handOffFuture: java.util.concurrent.Future<*>? = null
+
+    /** 取消标志：HTTP 阻塞读不一定响应中断，所以在每个步骤之间显式检查它。 */
+    @Volatile
+    private var handOffAborted = false
+
+    /** 最近一次 Stop 任务，[release] 要等它落地再关线程池。 */
+    @Volatile
+    private var lastStopFuture: java.util.concurrent.Future<*>? = null
 
     @Volatile
     private var polling: ScheduledFuture<*>? = null
@@ -123,6 +162,8 @@ class DlnaCastController(context: Context) : CastController {
     ) {
         this.onDevices = onDevices
         this.onState = onState
+        // 池子可能被上一轮的 release 关过：先重建，否则 discovery.start() 的 submit 直接抛。
+        ensureExecutor()
         devices.clear()
         synchronized(fetching) { fetching.clear() }
         android.util.Log.w("DY/dlna", "startDiscovery available=${isAvailable()}")
@@ -140,25 +181,41 @@ class DlnaCastController(context: Context) : CastController {
         discovery.stop()
     }
 
-    override fun selectDevice(deviceId: String): Boolean {
+    override fun detach() {
+        stopDiscovery()
+        onDevices = null
+        onState = null
+    }
+
+    override fun selectDevice(deviceId: String, sessionToken: String): Boolean {
         val device = devices[deviceId] ?: run {
             android.util.Log.w("DY/dlna", "selectDevice 未命中 $deviceId，已知=${devices.keys}")
             return false
         }
+        // 换设备前先把上一台的握手取消并 Stop：否则第一台会在后台继续播。
+        abortPendingSession()
         selected = device
+        this.sessionToken = sessionToken.ifEmpty { "dlna#" + (++tokenSeq) }
         pollFailures = 0
         everPlaying = false
-        emit(CastEvent.Connected)
+        emit(CastEvent.Connected(this.sessionToken))
         return true
     }
 
     override fun load(media: CastMedia): Boolean {
         val device = selected ?: return false
+        val token = sessionToken
         if (!CastUtil.isCastableUrl(media.url)) {
-            emit(CastEvent.Failed(CastUtil.Stage.Precheck, hasAddress = false))
+            emit(CastEvent.Failed(CastUtil.Stage.Precheck, hasAddress = false, sessionId = token))
             return false
         }
-        executor.execute { handOff(device, media) }
+        handOffAborted = false
+        val future = submit { handOff(device, media, token) }
+        if (future == null) {
+            emit(CastEvent.Failed(CastUtil.Stage.Link, hasAddress = true, sessionId = token))
+            return false
+        }
+        handOffFuture = future
         // 下发是异步的：结果通过 HandoffStarted / Failed 事件回到 ViewModel。
         return true
     }
@@ -180,34 +237,74 @@ class DlnaCastController(context: Context) : CastController {
     private fun sendControl(action: DlnaSoap.Action, build: (String) -> String): Boolean {
         val device = selected ?: return false
         val body = build(device.serviceType)
-        executor.execute { runCatching { postSoap(device, action, body) } }
+        submit { runCatching { postSoap(device, action, body) } }
         return true
     }
 
     override fun endSession() {
         val device = selected
+        val token = sessionToken
         stopPolling()
         selected = null
+        sessionToken = ""
         everPlaying = false
+        handOffAborted = true
+        handOffFuture?.cancel(true)
+        handOffFuture = null
         if (device == null) {
             // 没有会话可结束也必须给一次「已断开」，否则调用方会停在「正在断开投屏…」。
-            emit(CastEvent.Disconnected(DisconnectCause.UserInitiated))
+            emit(CastEvent.Disconnected(DisconnectCause.UserInitiated, token))
             return
         }
-        executor.execute {
+        // 【Stop 必须真的发出去】不能排进马上要被 shutdownNow 的发现线程池；
+        // 走常驻的 controlExecutor，[release] 会等它落地再关池子。
+        lastStopFuture = controlExecutor.submit {
             runCatching { postSoap(device, DlnaSoap.Action.Stop, DlnaSoap.stop(device.serviceType)) }
-            emit(CastEvent.Disconnected(DisconnectCause.UserInitiated))
+            emit(CastEvent.Disconnected(DisconnectCause.UserInitiated, token))
         }
+    }
+
+    override fun abortPendingSession() {
+        handOffAborted = true
+        handOffFuture?.cancel(true)
+        handOffFuture = null
+        stopPolling()
+        val device = selected
+        selected = null
+        sessionToken = ""
+        everPlaying = false
+        if (device != null) {
+            // 握手期被取消：接收端可能已经收到 SetAVTransportURI，补一条 Stop。
+            lastStopFuture = controlExecutor.submit {
+                runCatching { postSoap(device, DlnaSoap.Action.Stop, DlnaSoap.stop(device.serviceType)) }
+            }
+        }
+        // 不 emit：调用方自己掌握状态，不走「断开 → 回落本机」。
     }
 
     override fun release() {
         stopDiscovery()
+        handOffAborted = true
+        handOffFuture?.cancel(true)
+        handOffFuture = null
         stopPolling()
+        val device = selected
         selected = null
+        everPlaying = false
         onDevices = null
         onState = null
         devices.clear()
+        // 先等 Stop 落地，再关池子：顺序反了就会把队列里的 Stop 一起丢掉。
+        val stop = if (device != null) {
+            controlExecutor.submit {
+                runCatching { postSoap(device, DlnaSoap.Action.Stop, DlnaSoap.stop(device.serviceType)) }
+            }
+        } else {
+            lastStopFuture
+        }
+        runCatching { stop?.get(STOP_WAIT_MS, TimeUnit.MILLISECONDS) }
         executor.shutdownNow()
+        controlExecutor.shutdown()
     }
 
     // ------------------------------------------------------------------ 发现
@@ -216,7 +313,7 @@ class DlnaCastController(context: Context) : CastController {
         for (response in responses) {
             val isNew = synchronized(fetching) { fetching.add(response.location) }
             if (!isNew) continue
-            executor.execute { fetchDescription(response.location) }
+            submit { fetchDescription(response.location) }
         }
     }
 
@@ -255,85 +352,107 @@ class DlnaCastController(context: Context) : CastController {
 
     // ------------------------------------------------------------------ 下发
 
-    private fun handOff(device: ResolvedDevice, media: CastMedia) {
-        android.util.Log.w("DY/dlna", "handOff → ${device.name} url=${media.url}")
+    private fun handOff(device: ResolvedDevice, media: CastMedia, token: String) {
+        android.util.Log.w("DY/dlna", "handOff → ${device.name} url=${media.url} token=$token")
+        // HTTP 阻塞读不一定响应线程中断，所以在每个步骤之间显式检查「还被需要吗」。
+        fun alive(): Boolean = !handOffAborted && sessionToken == token && selected?.id == device.id
         val didl = DlnaSoap.didlLite(media.title, media.url, media.contentType)
         val setUri = postSoap(
             device,
             DlnaSoap.Action.SetAvTransportUri,
             DlnaSoap.setAvTransportUri(media.url, didl, device.serviceType),
         )
+        if (!alive()) {
+            // 下发途中被「重新搜索 / 换设备」取消：接收端可能已经接管，补一条 Stop。
+            runCatching { postSoap(device, DlnaSoap.Action.Stop, DlnaSoap.stop(device.serviceType)) }
+            return
+        }
         when {
             setUri == null -> {
-                emit(CastEvent.Failed(CastUtil.Stage.Link, hasAddress = true))
+                emit(CastEvent.Failed(CastUtil.Stage.Link, hasAddress = true, sessionId = token), token)
                 return
             }
             DlnaSoap.isFault(setUri.code, setUri.body) -> {
-                emit(CastEvent.Failed(CastUtil.Stage.Handoff, hasAddress = true))
+                emit(CastEvent.Failed(CastUtil.Stage.Handoff, hasAddress = true, sessionId = token), token)
                 return
             }
         }
         val play = postSoap(device, DlnaSoap.Action.Play, DlnaSoap.play(device.serviceType))
+        if (!alive()) {
+            runCatching { postSoap(device, DlnaSoap.Action.Stop, DlnaSoap.stop(device.serviceType)) }
+            return
+        }
         if (play == null) {
-            emit(CastEvent.Failed(CastUtil.Stage.Link, hasAddress = true))
+            emit(CastEvent.Failed(CastUtil.Stage.Link, hasAddress = true, sessionId = token), token)
             return
         }
         if (DlnaSoap.isFault(play.code, play.body)) {
-            emit(CastEvent.Failed(CastUtil.Stage.Handoff, hasAddress = true))
+            emit(CastEvent.Failed(CastUtil.Stage.Handoff, hasAddress = true, sessionId = token), token)
             return
         }
         // 起播后再对齐进度：部分机型在 Play 之前 Seek 会被忽略。
-        if (media.startPositionMs > 0L) {
-            runCatching {
-                postSoap(
-                    device,
-                    DlnaSoap.Action.Seek,
-                    DlnaSoap.seek(media.startPositionMs, device.serviceType),
-                )
+        // 【Seek 失败必须诚实上报】电视可能就从 0 开始播；若这里还按本机位置建基准，
+        // 断开后会把用户续到一个「没看过」的位置。失败时以 remoteStartMs=0 告知上层。
+        var remoteStart = media.startPositionMs
+        if (remoteStart > 0L) {
+            val seek = runCatching {
+                postSoap(device, DlnaSoap.Action.Seek, DlnaSoap.seek(remoteStart, device.serviceType))
+            }.getOrNull()
+            if (seek == null || DlnaSoap.isFault(seek.code, seek.body)) {
+                android.util.Log.w("DY/dlna", "seek 失败，按远端 0 起播上报 start=${media.startPositionMs}")
+                remoteStart = 0L
             }
         }
-        emit(CastEvent.HandoffStarted)
-        startPolling(device)
+        emit(CastEvent.HandoffStarted(token, remoteStart), token)
+        startPolling(device, token)
     }
 
     // ------------------------------------------------------------------ 状态轮询
 
-    private fun startPolling(device: ResolvedDevice) {
+    private fun startPolling(device: ResolvedDevice, token: String) {
         stopPolling()
-        polling = executor.scheduleAtFixedRate(
-            {
-                val result = postSoap(
-                    device,
-                    DlnaSoap.Action.GetTransportInfo,
-                    DlnaSoap.getTransportInfo(device.serviceType),
-                )
-                if (result == null || DlnaSoap.isFault(result.code, result.body)) {
-                    pollFailures++
-                    if (pollFailures >= MAX_POLL_FAILURES) {
-                        emit(CastEvent.Disconnected(DisconnectCause.LinkLost))
-                        stopPolling()
-                        selected = null
-                        everPlaying = false
-                    }
-                } else {
-                    pollFailures = 0
-                    when (DlnaSoap.parseTransportState(result.body)) {
-                        DlnaSoap.TransportState.Playing -> everPlaying = true
-                        DlnaSoap.TransportState.Stopped -> if (everPlaying) {
-                            // 用户从电视端退出播放：按链路断开处理，让手机接着播。
-                            emit(CastEvent.Disconnected(DisconnectCause.LinkLost))
-                            stopPolling()
-                            selected = null
-                            everPlaying = false
-                        }
-                        else -> Unit
-                    }
-                }
-            },
-            POLL_INITIAL_DELAY_MS,
-            POLL_PERIOD_MS,
-            TimeUnit.MILLISECONDS,
+        val ex = ensureExecutor()
+        polling = runCatching {
+            ex.scheduleAtFixedRate(
+                pollTask(device, token),
+                POLL_INITIAL_DELAY_MS,
+                POLL_PERIOD_MS,
+                TimeUnit.MILLISECONDS,
+            )
+        }.getOrNull()
+    }
+
+    private fun pollTask(device: ResolvedDevice, token: String) = Runnable {
+        // 会话已经换了 / 已结束：本轮轮询立刻退出，旧会话不能改动新会话状态。
+        if (sessionToken != token || selected?.id != device.id) return@Runnable
+        val result = postSoap(
+            device,
+            DlnaSoap.Action.GetTransportInfo,
+            DlnaSoap.getTransportInfo(device.serviceType),
         )
+        if (sessionToken != token) return@Runnable
+        if (result == null || DlnaSoap.isFault(result.code, result.body)) {
+            pollFailures++
+            if (pollFailures >= MAX_POLL_FAILURES) {
+                emit(CastEvent.Disconnected(DisconnectCause.LinkLost, token), token)
+                stopPolling()
+                selected = null
+                everPlaying = false
+            }
+        } else {
+            pollFailures = 0
+            when (DlnaSoap.parseTransportState(result.body)) {
+                DlnaSoap.TransportState.Playing -> everPlaying = true
+                DlnaSoap.TransportState.Stopped -> if (everPlaying) {
+                    // 用户从电视端退出播放：按链路断开处理，让手机接着播。
+                    emit(CastEvent.Disconnected(DisconnectCause.LinkLost, token), token)
+                    stopPolling()
+                    selected = null
+                    everPlaying = false
+                }
+                else -> Unit
+            }
+        }
     }
 
     private fun stopPolling() {
@@ -394,9 +513,56 @@ class DlnaCastController(context: Context) : CastController {
         }
     }
 
+    // ------------------------------------------------------------------ 线程
+
+    private fun newExecutor(): ScheduledExecutorService =
+        Executors.newScheduledThreadPool(2) { r -> Thread(r, "dlna-cast").apply { isDaemon = true } }
+
+    /**
+     * 池子被关过就重建（并给 [DlnaDiscovery] 换上新池子）。
+     *
+     * 页面销毁不再调 `release()`，但 `release()` 仍保留给进程级收尾；万一它先被调过，
+     * 这条路径保证「再进播放页 → 点投屏」不会对着已关闭的池子提交任务。
+     */
+    private fun ensureExecutor(): ScheduledExecutorService {
+        synchronized(executorLock) {
+            if (executor.isShutdown) {
+                android.util.Log.w("DY/dlna", "executor 已关闭，重建一个")
+                executor = newExecutor()
+                discovery = DlnaDiscovery(executor) { responses -> onDiscovered(responses) }
+            }
+            return executor
+        }
+    }
+
+    /** 提交任务；返回 null 表示池子已不可用（调用方按链路失败分流）。 */
+    private fun submit(task: () -> Unit): java.util.concurrent.Future<*>? {
+        val ex = ensureExecutor()
+        return try {
+            ex.submit(Runnable(task))
+        } catch (e: java.util.concurrent.RejectedExecutionException) {
+            android.util.Log.w("DY/dlna", "submit 被拒，重建线程池后重试")
+            synchronized(executorLock) {
+                executor = newExecutor()
+                discovery = DlnaDiscovery(executor) { responses -> onDiscovered(responses) }
+            }
+            runCatching { executor.submit(Runnable(task)) }.getOrNull()
+        }
+    }
+
     // ------------------------------------------------------------------ 回调
 
-    private fun emit(event: CastEvent) = post { onState?.invoke(event) }
+    /**
+     * 事件回主线程。
+     *
+     * @param token 事件所属会话；带令牌时与当前会话不一致就丢弃，避免旧会话的
+     *   迟到事件改动新会话的状态。
+     */
+    private fun emit(event: CastEvent, token: String = "") {
+        // 断开事件必须放行：会话被清空后它们才回来（正常收尾顺序）。
+        if (event !is CastEvent.Disconnected && token.isNotEmpty() && sessionToken != token) return
+        post { onState?.invoke(event) }
+    }
 
     private fun post(block: () -> Unit) {
         if (Looper.myLooper() == Looper.getMainLooper()) block() else mainHandler.post(block)
@@ -413,6 +579,9 @@ class DlnaCastController(context: Context) : CastController {
 
         /** 单次丢包不算断开：电视的 HTTP 服务偶发超时是常态。 */
         const val MAX_POLL_FAILURES = 3
+
+        /** release 时等 Stop 落地的最长时间。 */
+        const val STOP_WAIT_MS = 2000L
 
         const val USER_AGENT = "DengYing/1.4 Android UPnP/1.1"
     }

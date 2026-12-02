@@ -79,3 +79,5 @@ harmony/  鸿蒙壳工程（DevEco Studio / hvigor），不参与 Gradle 构建
   - DLNA 投屏通道：SSDP 发现、设备描述解析、AVTransport 播放控制与状态轮询；与 GMS Cast 由 `CompositeCastController` 合并成一路，协议判定逻辑可离线单测，socket 与 HTTP 留在 `:app`。
 - **iOS**：已并入本工程，Windows 侧验证 `:ui:compileKotlinIosArm64` 与 `:ui:compileKotlinIosSimulatorArm64`（klib 级编译）通过；framework 链接、Xcode 构建、模拟器与真机运行未验证，需 macOS。
 - **鸿蒙**：`:ui:linkDebugSharedOhosX64` 与 `:ui:linkDebugSharedOhosArm64` 链接通过，可打未签名 HAP；首页分类与搜索经 NAPI 接入并实测，详情、播放、收藏、发现/排行尚未接入 ArkTS 壳，当前运行的是 NAPI 探针页。
+  - **DLNA 投屏通道**（`app/playback/cast/dlna`）：SSDP 发现 + 设备描述解析 + `SetAVTransportURI` / `Play` / `Seek` 下发 + `GetTransportInfo` 每 2 秒轮询状态；与原有 GMS Cast 由 `CompositeCastController` 合并成一路对上。国内电视/投影/机顶盒普遍没有 Cast 认证也不带 Play 服务，此前只走 GMS 的表现是「投屏按钮能点，一台设备都搜不到」。协议判定逻辑放在 `shared/.../cast/dlna`（`Ssdp` / `DlnaDescription` / `DlnaSoap`），可离线单测；socket 与 HTTP 留在 `:app`。**已完成真机联调：vivo V2505A 与电脑端自建 DLNA 渲染器（只验协议、不出画面），同网 10.15.191.0/24 下拉起设备 → SetAVTransportURI → Play → GetTransportInfo 轮询 → Stop 后回手机续播，全链路通过；真实电视 / 盒子 / 投影尚未验证。**
+>>>>>>> 40f17f0 (fix(cast): 修复第二轮 review 的三条阻塞（控制器可重建 / Stop 常驻队列 / 会话令牌）并补单测)

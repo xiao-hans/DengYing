@@ -1382,10 +1382,6 @@ class DetailViewModel(
     /** 内嵌播放的当前集真实序号（切全屏时带过去） */
     private var inlineEpisodeIndex = 0
 
-    /** 内嵌播放的地址与请求头（切全屏时带过去，避免重新解析） */
-    private var inlineUrl = ""
-    private var inlineHeaders = ""
-
     private var inlineSaveTick = 0
 
     /** 内嵌播放上次成功落盘的位置；`-1` = 当前集还没写过 */
@@ -2216,25 +2212,19 @@ class DetailViewModel(
         if (!sameItem) {
             // 【真机 2026-11-30】会话被别的条目占着（历史里点过别片）、或干脆没有会话时，
             // 旧实现直接 return —— 详情页内嵌全屏的「投屏」变成静默空转：
-            // 点了没任何反馈，用户只会得出"投屏坏了"。这里改用内嵌播放器自己已解析的
-            // 地址升级到播放页，投屏键在详情态也始终有出口。
-            if (inlineUrl.isEmpty()) {
-                PlaybackProbe.note(
-                    "fullscreen-cast-escalate",
-                    "skipped no-inline-url vod=$curVodId",
-                )
-                return
-            }
+            // 点了没任何反馈，用户只会得出"投屏坏了"。
+            //
+            // 这里不再依赖 `inlineUrl`（它在单会话架构下从未被赋值，整棵树里始终为空，
+            // 照它判空等于永远 return）：直接让 playEpisode 用本页自己的线路与集序号
+            // 重新解析地址，再升级到播放页。代价是一次解析，换来投屏键在详情态永远有出口。
             val pos = if (inlineLastSavedPositionMs >= 0) inlineLastSavedPositionMs else 0L
             PlaybackProbe.note(
                 "fullscreen-cast-escalate",
-                "fallback-inline pos=$pos urlLen=${inlineUrl.length}",
+                "fallback-page-line pos=$pos ep=$inlineEpisodeIndex",
             )
             playEpisode(
                 realIdx = inlineEpisodeIndex,
                 startAtMs = pos,
-                overrideUrl = inlineUrl,
-                overrideHeaders = inlineHeaders,
             )
             exitScreenFullscreen()
             return

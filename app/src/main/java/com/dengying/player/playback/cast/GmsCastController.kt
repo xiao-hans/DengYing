@@ -82,6 +82,10 @@ class GmsCastController(private val context: Context) : CastController {
     @Volatile
     private var userEnding = false
 
+    /** 当前会话令牌（由合并层下发），随事件回传，用于区分新旧会话的迟到回调。 */
+    @Volatile
+    private var sessionToken: String = ""
+
     private val routeCallback = object : MediaRouter.Callback() {
         override fun onRouteAdded(router: MediaRouter, route: MediaRouter.RouteInfo) = publishRoutes()
         override fun onRouteRemoved(router: MediaRouter, route: MediaRouter.RouteInfo) = publishRoutes()
@@ -99,26 +103,26 @@ class GmsCastController(private val context: Context) : CastController {
     private val sessionListener = object : SessionManagerListener<CastSession> {
         override fun onSessionStarting(session: CastSession) = Unit
         override fun onSessionStarted(session: CastSession, sessionId: String) {
-            emit(CastEvent.Connected)
+            emit(CastEvent.Connected(sessionToken))
         }
         override fun onSessionStartFailed(session: CastSession, error: Int) {
-            emit(CastEvent.Failed(CastUtil.Stage.Link, hasAddress = true))
+            emit(CastEvent.Failed(CastUtil.Stage.Link, hasAddress = true, sessionId = sessionToken))
         }
         override fun onSessionEnding(session: CastSession) = Unit
         override fun onSessionEnded(session: CastSession, error: Int) {
             val cause = if (userEnding) DisconnectCause.UserInitiated else DisconnectCause.LinkLost
             userEnding = false
-            emit(CastEvent.Disconnected(cause))
+            emit(CastEvent.Disconnected(cause, sessionToken))
         }
         override fun onSessionResuming(session: CastSession, sessionId: String) = Unit
         override fun onSessionResumed(session: CastSession, wasSuspended: Boolean) {
-            emit(CastEvent.Connected)
+            emit(CastEvent.Connected(sessionToken))
         }
         override fun onSessionResumeFailed(session: CastSession, error: Int) {
-            emit(CastEvent.Failed(CastUtil.Stage.Link, hasAddress = true))
+            emit(CastEvent.Failed(CastUtil.Stage.Link, hasAddress = true, sessionId = sessionToken))
         }
         override fun onSessionSuspended(session: CastSession, reason: Int) {
-            emit(CastEvent.Disconnected(DisconnectCause.LinkLost))
+            emit(CastEvent.Disconnected(DisconnectCause.LinkLost, sessionToken))
         }
     }
 
@@ -160,15 +164,23 @@ class GmsCastController(private val context: Context) : CastController {
         }
     }
 
-    override fun selectDevice(deviceId: String): Boolean {
+    override fun selectDevice(deviceId: String, sessionToken: String): Boolean {
         val cc = castContext
         val mr = router
         val sel = selector
         if (cc == null || mr == null || sel == null) return false
         val route = mr.routes.firstOrNull { it.id == deviceId && it.matchesSelector(sel) }
             ?: return false
+        this.sessionToken = sessionToken.ifEmpty { "gms#" + deviceId }
         mainHandler.post { mr.selectRoute(route) }
         return true
+    }
+
+    override fun abortPendingSession() {
+        // 握手期取消：会话可能已经建起来但媒体还没 load，直接结束它（不再回事件）。
+        userEnding = true
+        sessionToken = ""
+        runCatching { castContext?.sessionManager?.endCurrentSession(true) }
     }
 
     override fun load(media: CastMedia): Boolean {
@@ -178,7 +190,7 @@ class GmsCastController(private val context: Context) : CastController {
             ?.remoteMediaClient
             ?: return false
         if (!CastUtil.isCastableUrl(media.url)) {
-            emit(CastEvent.Failed(CastUtil.Stage.Precheck, hasAddress = false))
+            emit(CastEvent.Failed(CastUtil.Stage.Precheck, hasAddress = false, sessionId = sessionToken))
             return false
         }
         val metadata = MediaMetadata(MediaMetadata.MEDIA_TYPE_MOVIE).apply {
@@ -199,9 +211,9 @@ class GmsCastController(private val context: Context) : CastController {
             result.setResultCallback { channelResult ->
                 val status = channelResult.status
                 if (status.isSuccess) {
-                    emit(CastEvent.HandoffStarted)
+                    emit(CastEvent.HandoffStarted(sessionToken, media.startPositionMs))
                 } else {
-                    emit(CastEvent.Failed(CastUtil.Stage.Remote, hasAddress = true))
+                    emit(CastEvent.Failed(CastUtil.Stage.Remote, hasAddress = true, sessionId = sessionToken))
                 }
             }
         }
@@ -244,6 +256,7 @@ class GmsCastController(private val context: Context) : CastController {
         stopDiscovery()
         onDevices = null
         onState = null
+        sessionToken = ""
     }
 
     // ------------------------------------------------------------------ 内部
