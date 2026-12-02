@@ -91,10 +91,16 @@ class DlnaCastController(context: Context) : CastController {
      *
      * 页面退出时如果 Stop 还排在即将被 `shutdownNow()` 的池子里，它会被直接丢掉，
      * 电视继续播。把 Stop 放到这条常驻线程上，[release] 再等它完成，顺序就有保证。
+     *
+     * 【为什么也要可重建】[release] 会对它 `shutdown()`。当前 UI 已不调 `release()`，
+     * 但它仍是进程终态收尾入口；万一将来有人先调了 `release()` 再投屏，
+     * `controlExecutor.submit` 就会对着已关闭的池子抛 `RejectedExecutionException`。
+     * 所有提交点统一走 [ensureControl]。
      */
-    private val controlExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "dlna-control").apply { isDaemon = true }
-    }
+    @Volatile
+    private var controlExecutor: java.util.concurrent.ExecutorService = newControlExecutor()
+
+    private val controlLock = Any()
 
     private val devices = ConcurrentHashMap<String, ResolvedDevice>()
 
@@ -258,7 +264,7 @@ class DlnaCastController(context: Context) : CastController {
         }
         // 【Stop 必须真的发出去】不能排进马上要被 shutdownNow 的发现线程池；
         // 走常驻的 controlExecutor，[release] 会等它落地再关池子。
-        lastStopFuture = controlExecutor.submit {
+        lastStopFuture = ensureControl().submit {
             runCatching { postSoap(device, DlnaSoap.Action.Stop, DlnaSoap.stop(device.serviceType)) }
             emit(CastEvent.Disconnected(DisconnectCause.UserInitiated, token))
         }
@@ -275,7 +281,7 @@ class DlnaCastController(context: Context) : CastController {
         everPlaying = false
         if (device != null) {
             // 握手期被取消：接收端可能已经收到 SetAVTransportURI，补一条 Stop。
-            lastStopFuture = controlExecutor.submit {
+            lastStopFuture = ensureControl().submit {
                 runCatching { postSoap(device, DlnaSoap.Action.Stop, DlnaSoap.stop(device.serviceType)) }
             }
         }
@@ -296,7 +302,7 @@ class DlnaCastController(context: Context) : CastController {
         devices.clear()
         // 先等 Stop 落地，再关池子：顺序反了就会把队列里的 Stop 一起丢掉。
         val stop = if (device != null) {
-            controlExecutor.submit {
+            ensureControl().submit {
                 runCatching { postSoap(device, DlnaSoap.Action.Stop, DlnaSoap.stop(device.serviceType)) }
             }
         } else {
@@ -532,6 +538,22 @@ class DlnaCastController(context: Context) : CastController {
                 discovery = DlnaDiscovery(executor) { responses -> onDiscovered(responses) }
             }
             return executor
+        }
+    }
+
+    private fun newControlExecutor(): java.util.concurrent.ExecutorService =
+        Executors.newSingleThreadExecutor { r ->
+            Thread(r, "dlna-control").apply { isDaemon = true }
+        }
+
+    /** Stop 线程被 [release] 关过就重建，保证收尾动作不会被拒。 */
+    private fun ensureControl(): java.util.concurrent.ExecutorService {
+        synchronized(controlLock) {
+            if (controlExecutor.isShutdown) {
+                android.util.Log.w("DY/dlna", "control 线程已关闭，重建一个")
+                controlExecutor = newControlExecutor()
+            }
+            return controlExecutor
         }
     }
 
