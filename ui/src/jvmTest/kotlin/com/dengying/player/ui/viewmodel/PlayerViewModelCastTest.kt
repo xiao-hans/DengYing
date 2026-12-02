@@ -16,6 +16,7 @@ import com.dengying.player.playback.cast.DisconnectCause
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -54,13 +55,14 @@ class PlayerViewModelCastTest {
 
     @AfterTest
     fun tearDown() {
-        // 【刻意不 resetMain】`:ui:jvmTest` 的所有测试类共用一个 JVM，而多个类里的
-        // `PlayerViewModel.viewModelScope` / `PlaybackSession` 进度循环都绑在
-        // `Dispatchers.Main` 上。任何一类在 @AfterTest 里 resetMain() 都会把后续类的
-        // Main 置为 unset，导致「Dispatchers.Main was accessed ... unset」偶发失败
-        // （实测换类顺序后 SuggestDebouncerTest / PlayerViewModelEngineTest 都中过招）。
-        // 这里只把本类设的 Main 留着，交给后续类的 @BeforeTest 覆盖；不在本类制造 unset 窗口。
-        // 无参构造的 UnconfinedTestDispatcher 不持有可泄漏的常驻 Job。
+        // 【必须 resetMain，不能把 UnconfinedTestDispatcher 留给后面的类】
+        // 后续测试类里的 `runTest` 会**继承** `Dispatchers.Main` 的 TestDispatcher
+        // 及其虚拟时钟；一旦共享，`advanceUntilIdle()` 就会在这个时钟上不停推进
+        // （实测：本类留在 Main 上，后面 `SuggestDebouncerTest` 直接 100% CPU 挂死，
+        //  单跑两个类都绿，一起跑必挂）。
+        // 本类也是 `:ui` 里唯一需要 Main 的测试类（其余用例不碰 viewModelScope），
+        // 所以回收成 unset 不会影响别人。
+        Dispatchers.resetMain()
     }
 
     // ------------------------------------------------------------------ 入口
@@ -137,13 +139,13 @@ class PlayerViewModelCastTest {
         vm.refreshCastabilityForTest()
         vm.onCastClick()
 
-        cast.emit(CastEvent.Connected)
+        cast.emit(CastEvent.Connected())
         assertEquals(1, cast.loads)
         assertEquals(URL, cast.lastMedia?.url)
         assertEquals("测试影片", cast.lastMedia?.title)
         assertTrue(engine.pauseCalls > 0, "投屏开始后本机引擎必须暂停，避免两端同时出声")
 
-        cast.emit(CastEvent.HandoffStarted)
+        cast.emit(CastEvent.HandoffStarted())
         assertTrue(vm.state.castConnected)
         assertFalse(vm.state.showCastSheet)
         assertEquals("已投屏到电视", vm.state.castMsg)
@@ -156,7 +158,7 @@ class PlayerViewModelCastTest {
         vm.refreshCastabilityForTest()
         vm.onCastClick()
 
-        cast.emit(CastEvent.Connected)
+        cast.emit(CastEvent.Connected())
         assertEquals(
             CastUtil.castFailureText(CastUtil.FailureKind.DeviceUnreachable),
             vm.state.castMsg,
@@ -203,8 +205,8 @@ class PlayerViewModelCastTest {
         val vm = newVm(cast, engine)
         vm.refreshCastabilityForTest()
         vm.onCastClick()
-        cast.emit(CastEvent.Connected)
-        cast.emit(CastEvent.HandoffStarted)
+        cast.emit(CastEvent.Connected())
+        cast.emit(CastEvent.HandoffStarted())
 
         cast.emit(CastEvent.Disconnected(DisconnectCause.LinkLost))
         assertFalse(vm.state.castConnected)
@@ -221,8 +223,8 @@ class PlayerViewModelCastTest {
         val vm = newVm(cast, engine)
         vm.refreshCastabilityForTest()
         vm.onCastClick()
-        cast.emit(CastEvent.Connected)
-        cast.emit(CastEvent.HandoffStarted)
+        cast.emit(CastEvent.Connected())
+        cast.emit(CastEvent.HandoffStarted())
 
         vm.onCastClick() // 已连接 → 停止投屏
         assertEquals(1, cast.endSessionCalls)
@@ -231,20 +233,210 @@ class PlayerViewModelCastTest {
         assertTrue(engine.playCalls > 0)
     }
 
+    @Test
+    fun `断开时续播点取投屏墙钟推出的位置`() {
+        val cast = FakeCastController(available = true)
+        val engine = RecordingEngine()
+        val vm = newVm(cast, engine)
+        vm.refreshCastabilityForTest()
+        vm.onCastClick()
+        cast.emit(CastEvent.Connected())
+        cast.emit(CastEvent.HandoffStarted())
+
+        // 本机引擎在投屏期间是暂停的，进度只能按墙钟走：等一会儿再断开，
+        // 续播点必须已经前进，而不是停在投屏那一刻的 0。
+        Thread.sleep(150)
+        cast.emit(CastEvent.Disconnected(DisconnectCause.UserInitiated))
+
+        val resumed = engine.seekCalls.last()
+        assertTrue(resumed >= 100, "续播点没有随墙钟推进，会退回投屏起点：$resumed")
+        assertEquals(vm.state.curTime, resumed, "断开后状态与续播位置必须一致")
+        assertFalse(vm.state.castConnected)
+    }
+
+    // ------------------------------------------------------------------ 投屏态控制
+
+    @Test
+    fun `投屏态播放暂停转发给远端而不是本机引擎`() {
+        val cast = FakeCastController(available = true)
+        val engine = RecordingEngine()
+        val vm = newVm(cast, engine)
+        vm.refreshCastabilityForTest()
+        vm.onCastClick()
+        cast.emit(CastEvent.Connected())
+        cast.emit(CastEvent.HandoffStarted())
+
+        val playBefore = engine.playCalls
+
+        vm.togglePlay()
+        assertEquals(1, cast.pauseCalls, "投屏态点暂停要转发到远端")
+        assertEquals(
+            playBefore,
+            engine.playCalls,
+            "绝不能同时把本机引擎拉起来（会两端同时出声）",
+        )
+        assertTrue(vm.state.castPaused)
+
+        vm.togglePlay()
+        assertEquals(1, cast.resumeCalls, "再次点击要恢复远端")
+        assertFalse(vm.state.castPaused)
+    }
+
+    @Test
+    fun `投屏态拖动进度条只 seek 远端`() {
+        val cast = FakeCastController(available = true)
+        val engine = RecordingEngine()
+        val vm = newVm(cast, engine)
+        vm.refreshCastabilityForTest()
+        vm.onCastClick()
+        cast.emit(CastEvent.Connected())
+        cast.emit(CastEvent.HandoffStarted())
+
+        val seekBefore = engine.seekCalls.size
+        vm.onDragStart()
+        vm.onDrag(30_000L)
+        vm.onDragEnd()
+
+        assertEquals(listOf(30_000L), cast.seeks)
+        assertEquals(
+            seekBefore,
+            engine.seekCalls.size,
+            "投屏态不该再动本机引擎的播放位置",
+        )
+        assertEquals(30_000L, vm.state.curTime)
+    }
+
+    @Test
+    fun `通道不支持远端遥控时给出提示且不改播放态`() {
+        val cast = FakeCastController(available = true).apply { remoteControlWorks = false }
+        val vm = newVm(cast)
+        vm.refreshCastabilityForTest()
+        vm.onCastClick()
+        cast.emit(CastEvent.Connected())
+        cast.emit(CastEvent.HandoffStarted())
+
+        vm.togglePlay()
+        assertFalse(vm.state.castPaused, "转发失败不能假装暂停成功")
+        assertTrue(vm.state.castMsg.contains("不支持遥控"))
+    }
+
     // ------------------------------------------------------------------ 清理
 
     @Test
-    fun `页面清理时结束会话并释放控制器`() {
+    fun `页面清理时结束会话但绝不 release 进程级控制器`() {
         val cast = FakeCastController(available = true)
         val vm = newVm(cast)
         vm.refreshCastabilityForTest()
         vm.onCastClick()
-        cast.emit(CastEvent.Connected)
-        cast.emit(CastEvent.HandoffStarted)
+        cast.emit(CastEvent.Connected())
+        cast.emit(CastEvent.HandoffStarted())
 
         vm.clearForTest()
         assertEquals(1, cast.endSessionCalls)
-        assertEquals(1, cast.releases)
+        // 控制器是 DengYingApp 里的 by lazy 单例：release 会 shutdownNow 线程池，
+        // 再进播放页点投屏就对着已关闭的池子 submit（RejectedExecutionException）。
+        assertEquals(0, cast.releases, "页面销毁不得拆掉进程级控制器")
+        assertEquals(1, cast.detaches, "只解绑回调")
+        assertTrue(cast.discoveryStops > 0, "离开页面必须停止发现")
+    }
+
+    @Test
+    fun `握手期退出页面也要结束会话，否则电视成了没有停止入口的孤儿`() {
+        val cast = FakeCastController(available = true)
+        val vm = newVm(cast)
+        vm.refreshCastabilityForTest()
+        vm.onCastClick()
+        // Connected 已到、HandoffStarted 未到：castConnected 仍为 false
+        cast.emit(CastEvent.Connected())
+        assertTrue(vm.state.castHandshaking)
+        assertFalse(vm.state.castConnected)
+
+        vm.clearForTest()
+        assertEquals(1, cast.endSessionCalls, "握手期退出同样必须 endSession")
+    }
+
+    @Test
+    fun `握手期禁用本机播放与拖动，避免双端出声和续播基准被污染`() {
+        val cast = FakeCastController(available = true)
+        val engine = RecordingEngine()
+        val vm = newVm(cast, engine)
+        vm.refreshCastabilityForTest()
+        vm.onCastClick()
+        cast.emit(CastEvent.Connected())
+
+        val playBefore = engine.playCalls
+        vm.togglePlay()
+        assertEquals(playBefore, engine.playCalls, "握手期不能拉起本机引擎")
+        assertTrue(vm.state.castMsg.contains("握手"))
+
+        vm.onDragStart()
+        vm.onDrag(30_000L)
+        vm.onDragEnd()
+        assertTrue(cast.seeks.isEmpty(), "握手期不接受拖动 seek")
+        assertEquals(0L, vm.state.curTime, "拖动不能污染续播基准")
+    }
+
+    @Test
+    fun `握手期再点投屏会先取消在途会话并重新搜索`() {
+        val cast = FakeCastController(available = true)
+        val vm = newVm(cast)
+        vm.refreshCastabilityForTest()
+        vm.onCastClick()
+        cast.emit(CastEvent.Connected())
+        val startsBefore = cast.discoveryStarts
+
+        vm.onCastClick()
+        assertEquals(1, cast.abortCalls, "必须取消在途 handOff，并对旧设备补 Stop")
+        assertFalse(vm.state.castHandshaking)
+        assertTrue(cast.discoveryStarts > startsBefore, "随后重新开始发现")
+    }
+
+    @Test
+    fun `握手期换设备同样先取消旧会话`() {
+        val cast = FakeCastController(available = true)
+        val vm = newVm(cast)
+        vm.refreshCastabilityForTest()
+        vm.onCastClick()
+        cast.emitDevices(listOf(CastDevice(DEVICE_ID, "客厅电视")))
+        vm.onCastDeviceSelected(DEVICE_ID)
+        cast.emit(CastEvent.Connected())
+
+        vm.onCastDeviceSelected("另一台电视")
+        assertEquals(1, cast.abortCalls, "换设备前必须 Stop 第一台")
+        assertEquals("另一台电视", cast.selectedDeviceId)
+    }
+
+    @Test
+    fun `远端未实际 Seek 时按 0 建基准，断开续播不跳到没看过的位置`() {
+        val cast = FakeCastController(available = true)
+        val engine = RecordingEngine()
+        val vm = newVm(cast, engine)
+        vm.refreshCastabilityForTest()
+        vm.onCastClick()
+        cast.emit(CastEvent.Connected())
+        // 远端 Seek 被拒：实际从 0 起播
+        cast.emit(CastEvent.HandoffStarted(remoteStartMs = 0L))
+
+        Thread.sleep(120)
+        cast.emit(CastEvent.Disconnected(DisconnectCause.UserInitiated))
+        val resumed = engine.seekCalls.last()
+        assertTrue(resumed < 3_000L, "基准必须是远端真实起播位置，不能沿用本机标题位置：$resumed")
+    }
+
+    @Test
+    fun `握手期失败也要取消在途会话，远端不留悬挂媒体`() {
+        val cast = FakeCastController(available = true)
+        val vm = newVm(cast)
+        vm.refreshCastabilityForTest()
+        vm.onCastClick()
+        // Connected 已到：DLNA 可能已经 SetAVTransportURI，GMS 会话也已建立
+        cast.emit(CastEvent.Connected())
+        assertTrue(vm.state.castHandshaking)
+
+        cast.emit(CastEvent.Failed(CastUtil.Stage.Remote, hasAddress = true))
+        assertEquals(1, cast.abortCalls, "失败分支必须补一次 Stop，否则远端会话悬挂")
+        assertFalse(vm.state.castHandshaking)
+        assertFalse(vm.state.castConnected)
     }
 
     // ------------------------------------------------------------------ 脚手架
@@ -273,6 +465,8 @@ class PlayerViewModelCastTest {
             castController = cast,
             probeReachability = { HlsUtil.ReachResult(true, 200, true, 200, "cdn.example") },
             startOnInit = false,
+            // 虚拟时钟下投屏进度循环会空转，测试只需要状态机（见 PlayerViewModel 的说明）
+            startCastTicker = false,
         )
         // 让 resolvedUrl 为已解析的直出地址（startOnInit=false 时解析链不会跑）
         vm.primeEngineForTest(URL)
@@ -295,8 +489,20 @@ class PlayerViewModelCastTest {
             private set
         var releases = 0
             private set
+        var detaches = 0
+            private set
+        var abortCalls = 0
+            private set
+        var lastSessionToken: String? = null
+            private set
+        var pauseCalls = 0
+            private set
+        var resumeCalls = 0
+            private set
+        val seeks = mutableListOf<Long>()
         var selectReturns = true
         var loadReturns = true
+        var remoteControlWorks = true
 
         private var onDevices: ((List<CastDevice>) -> Unit)? = null
         private var onState: ((CastEvent) -> Unit)? = null
@@ -308,16 +514,31 @@ class PlayerViewModelCastTest {
             this.onState = onState
         }
         override fun stopDiscovery() { discoveryStops++ }
-        override fun selectDevice(deviceId: String): Boolean {
+        override fun selectDevice(deviceId: String, sessionToken: String): Boolean {
             selectedDeviceId = deviceId
+            lastSessionToken = sessionToken
             return selectReturns
         }
+        override fun abortPendingSession() { abortCalls++ }
+        override fun detach() { detaches++ }
         override fun load(media: CastMedia): Boolean {
             loads++
             lastMedia = media
             return loadReturns
         }
         override fun endSession() { endSessionCalls++ }
+        override fun pause(): Boolean {
+            pauseCalls++
+            return remoteControlWorks
+        }
+        override fun resume(): Boolean {
+            resumeCalls++
+            return remoteControlWorks
+        }
+        override fun seekTo(positionMs: Long): Boolean {
+            seeks += positionMs
+            return remoteControlWorks
+        }
         override fun release() { releases++ }
 
         fun emitDevices(devices: List<CastDevice>) = onDevices?.invoke(devices)

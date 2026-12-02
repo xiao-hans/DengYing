@@ -82,9 +82,25 @@ class GmsCastController(private val context: Context) : CastController {
     @Volatile
     private var userEnding = false
 
-    /** 当前会话令牌（由合并层下发），随事件回传，用于区分新旧会话的迟到回调。 */
+    /** 当前**已建立**会话的令牌（由合并层下发），随事件回传。 */
     @Volatile
     private var sessionToken: String = ""
+
+    /**
+     * `selectDevice` 之后、`onSessionStarted` 之前那一段的令牌。
+     *
+     * 【为什么单独存一份】握手期换设备的调用链是 `abortPendingSession()` → `selectDevice()`
+     * 连续两步，若回调里直接读 [sessionToken]（emit 那一刻才读），旧会话迟到的
+     * `onSessionEnded` 会拿到**新**令牌，被合并层当成新会话收尾 → 新会话变孤儿。
+     */
+    @Volatile
+    private var pendingToken: String = ""
+
+    /**
+     * 会话 id → 令牌。回调里按**该会话自己的** id 取令牌，而不是反查可变字段。
+     * Cast SDK 的回调都在主线程，用普通 HashMap 即可。
+     */
+    private val tokensBySessionId = HashMap<String, String>()
 
     private val routeCallback = object : MediaRouter.Callback() {
         override fun onRouteAdded(router: MediaRouter, route: MediaRouter.RouteInfo) = publishRoutes()
@@ -103,26 +119,42 @@ class GmsCastController(private val context: Context) : CastController {
     private val sessionListener = object : SessionManagerListener<CastSession> {
         override fun onSessionStarting(session: CastSession) = Unit
         override fun onSessionStarted(session: CastSession, sessionId: String) {
-            emit(CastEvent.Connected(sessionToken))
+            // 【令牌在这里定锚】会话建立时把「发起这次选择的令牌」绑到它自己的 sessionId 上，
+            // 之后所有回调都从这张表里按 id 取，绝不再读可变字段。
+            val token = pendingToken.ifEmpty { sessionToken }
+            pendingToken = ""
+            sessionToken = token
+            bindToken(sessionId, token)
+            emit(CastEvent.Connected(token))
         }
         override fun onSessionStartFailed(session: CastSession, error: Int) {
-            emit(CastEvent.Failed(CastUtil.Stage.Link, hasAddress = true, sessionId = sessionToken))
+            val token = pendingToken.ifEmpty { sessionToken }
+            pendingToken = ""
+            emit(CastEvent.Failed(CastUtil.Stage.Link, hasAddress = true, sessionId = token))
         }
         override fun onSessionEnding(session: CastSession) = Unit
         override fun onSessionEnded(session: CastSession, error: Int) {
+            // 用**结束掉的这个会话**自己的令牌上报；旧会话迟到时它天然不等于新令牌，
+            // 合并层会丢掉它，新会话不会被误清。
+            val token = releaseToken(session.sessionId)
             val cause = if (userEnding) DisconnectCause.UserInitiated else DisconnectCause.LinkLost
             userEnding = false
-            emit(CastEvent.Disconnected(cause, sessionToken))
+            if (token == sessionToken) sessionToken = ""
+            emit(CastEvent.Disconnected(cause, token))
         }
         override fun onSessionResuming(session: CastSession, sessionId: String) = Unit
         override fun onSessionResumed(session: CastSession, wasSuspended: Boolean) {
-            emit(CastEvent.Connected(sessionToken))
+            val token = tokenOf(session.sessionId).ifEmpty { sessionToken }
+            sessionToken = token
+            bindToken(session.sessionId, token)
+            emit(CastEvent.Connected(token))
         }
         override fun onSessionResumeFailed(session: CastSession, error: Int) {
             emit(CastEvent.Failed(CastUtil.Stage.Link, hasAddress = true, sessionId = sessionToken))
         }
         override fun onSessionSuspended(session: CastSession, reason: Int) {
-            emit(CastEvent.Disconnected(DisconnectCause.LinkLost, sessionToken))
+            val token = tokenOf(session.sessionId).ifEmpty { sessionToken }
+            emit(CastEvent.Disconnected(DisconnectCause.LinkLost, token))
         }
     }
 
@@ -171,15 +203,18 @@ class GmsCastController(private val context: Context) : CastController {
         if (cc == null || mr == null || sel == null) return false
         val route = mr.routes.firstOrNull { it.id == deviceId && it.matchesSelector(sel) }
             ?: return false
-        this.sessionToken = sessionToken.ifEmpty { "gms#" + deviceId }
+        // 只写 pending：会话真正 started 时才把它绑到 sessionId 上（见 sessionListener）。
+        pendingToken = sessionToken.ifEmpty { "gms#" + deviceId }
         mainHandler.post { mr.selectRoute(route) }
         return true
     }
 
     override fun abortPendingSession() {
         // 握手期取消：会话可能已经建起来但媒体还没 load，直接结束它（不再回事件）。
+        // 不清 sessionToken —— 让随后到达的 onSessionEnded 仍按**旧会话自己的**令牌上报，
+        // 合并层据此丢弃它，不会误伤紧接着建立的新会话。
         userEnding = true
-        sessionToken = ""
+        pendingToken = ""
         runCatching { castContext?.sessionManager?.endCurrentSession(true) }
     }
 
@@ -189,8 +224,10 @@ class GmsCastController(private val context: Context) : CastController {
             ?.currentCastSession
             ?.remoteMediaClient
             ?: return false
+        // 【令牌就地捕获】下发是一个异步往返，回来时可能已经换了会话。
+        val token = sessionToken
         if (!CastUtil.isCastableUrl(media.url)) {
-            emit(CastEvent.Failed(CastUtil.Stage.Precheck, hasAddress = false, sessionId = sessionToken))
+            emit(CastEvent.Failed(CastUtil.Stage.Precheck, hasAddress = false, sessionId = token))
             return false
         }
         val metadata = MediaMetadata(MediaMetadata.MEDIA_TYPE_MOVIE).apply {
@@ -211,9 +248,9 @@ class GmsCastController(private val context: Context) : CastController {
             result.setResultCallback { channelResult ->
                 val status = channelResult.status
                 if (status.isSuccess) {
-                    emit(CastEvent.HandoffStarted(sessionToken, media.startPositionMs))
+                    emit(CastEvent.HandoffStarted(token, media.startPositionMs))
                 } else {
-                    emit(CastEvent.Failed(CastUtil.Stage.Remote, hasAddress = true, sessionId = sessionToken))
+                    emit(CastEvent.Failed(CastUtil.Stage.Remote, hasAddress = true, sessionId = token))
                 }
             }
         }
@@ -257,9 +294,24 @@ class GmsCastController(private val context: Context) : CastController {
         onDevices = null
         onState = null
         sessionToken = ""
+        pendingToken = ""
+        tokensBySessionId.clear()
     }
 
     // ------------------------------------------------------------------ 内部
+
+    private fun bindToken(sessionId: String?, token: String) {
+        val id = sessionId.orEmpty()
+        if (id.isEmpty()) return
+        tokensBySessionId[id] = token
+    }
+
+    private fun tokenOf(sessionId: String?): String =
+        tokensBySessionId[sessionId.orEmpty()].orEmpty()
+
+    /** 取出并移除某个会话的令牌（会话结束时调用，避免表无限增长）。 */
+    private fun releaseToken(sessionId: String?): String =
+        tokensBySessionId.remove(sessionId.orEmpty()).orEmpty()
 
     private fun publishRoutes() {
         val mr = router ?: return

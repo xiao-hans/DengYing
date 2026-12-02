@@ -2014,6 +2014,13 @@ class PlayerViewModel(
 
     /** 失败分流（FR-423）：地址问题优先，其次链路，最后远端拉流。 */
     private fun onCastFailure(stage: CastUtil.Stage, hasAddress: Boolean) {
+        // 【失败也要收尾】Pipe 阶段失败时远端可能已经收下媒体（DLNA 已 SetAVTransportURI、
+        // GMS 会话已建立但 load 失败），而下面会把 castConnected/castHandshaking 都置 false，
+        // 退出页面就不再走 endSession，远端会一直挂着这条会话 / 停在暂停态。
+        // 这里先静默取消一次（补 Stop、不发事件），状态由本方法自己清。
+        if (state.castConnected || state.castHandshaking) {
+            runCatching { castController.abortPendingSession() }
+        }
         val kind = CastUtil.classifyCastFailure(stage, hasAddress)
         castBaseAtMs = -1L
         castBasePosMs = 0L
