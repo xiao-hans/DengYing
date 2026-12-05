@@ -2087,6 +2087,16 @@ class DetailViewModel(
                 realIdx = inlineEpisodeIndex,
                 startAtMs = pos,
             )
+            // 【一次性意图：进播放页就把投屏面板打开】
+            // 用户在详情页点的是「投屏」，升级到播放页只完成了一半——
+            // 若不在落地时自动展开面板，他还得在播放页再点一次同一个键，
+            // 这一跳就白跳了。记在 CastOpenIntent 上，由播放页 init 消费一次并清空。
+            // 必须写在 playEpisode 之后：它内部才更新 ep 列表，序号口径以它为准。
+            CastOpenIntent.record(
+                vodId = curVodId,
+                source = curSource,
+                episodeIndex = inlineEpisodeIndex,
+            )
             exitScreenFullscreen()
             return
         }
@@ -2099,6 +2109,14 @@ class DetailViewModel(
             startAtMs = s.curTime,
             overrideUrl = s.url,
             overrideHeaders = s.headers,
+        )
+        // 同上：详情页的投屏键升级后，播放页要直接把面板打开（一次性意图）。
+        // 这条分支走 adopt，播放页会接管现有会话，落地即投屏态，面板本不该再弹——
+        // 但用户点的就是「投屏」，先展开面板让他确认/换设备，比默默回到已投屏态更符合预期。
+        CastOpenIntent.record(
+            vodId = curVodId,
+            source = curSource,
+            episodeIndex = s.episodeIndex,
         )
         // 从播放页返回详情时落回竖屏内嵌形态，避免「返回后横屏铺满 + 详情内容
         // 挤在旁边」的错版（方向由 NavGraph 的 fullscreen.exit() 兜底收敛）。

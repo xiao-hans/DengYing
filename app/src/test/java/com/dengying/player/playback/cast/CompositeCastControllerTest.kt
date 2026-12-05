@@ -1,5 +1,6 @@
 package com.dengying.player.playback.cast
 
+import com.dengying.player.domain.playback.CastUtil
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -225,5 +226,62 @@ class CompositeCastControllerTest {
         composite.endSession()
         assertFalse(composite.pause())
         assertEquals(1, dlna.pauseCalls)
+    }
+
+    @Test
+    fun `活动会话已选中时，空令牌的 Connected HandoffStarted Failed 必须被丢弃`() {
+        val events = mutableListOf<CastEvent>()
+        val dlna = FakeChannel().apply { emitConnectedOnSelect = false }
+        val composite = CompositeCastController(mapOf("dlna" to dlna))
+        composite.startDiscovery(onDevices = {}, onState = { events += it })
+        dlna.publish("dev-a")
+        assertTrue(composite.selectDevice("dlna:dev-a"))
+        assertTrue("通道必须拿到非空令牌", dlna.lastToken?.isNotEmpty() == true)
+
+        // 三条空令牌事件都出自「同一个活动通道」，只按通道名匹配会全部放行，
+        // 界面就会被一个谁都不认识的会话误导成「已在投屏」。
+        dlna.emit(CastEvent.Connected(sessionId = ""))
+        dlna.emit(CastEvent.HandoffStarted(sessionId = ""))
+        dlna.emit(CastEvent.Failed(CastUtil.Stage.Handoff, hasAddress = true, sessionId = ""))
+        assertTrue("空令牌的非断开事件一律不能转发", events.isEmpty())
+    }
+
+    @Test
+    fun `空令牌的 Disconnected 仍然放行，否则界面停在正在断开`() {
+        val events = mutableListOf<CastEvent>()
+        val dlna = FakeChannel().apply { emitConnectedOnSelect = false }
+        val composite = CompositeCastController(mapOf("dlna" to dlna))
+        composite.startDiscovery(onDevices = {}, onState = { events += it })
+        dlna.publish("dev-a")
+        composite.selectDevice("dlna:dev-a")
+
+        // 断开是状态机出口：令牌缺失时也必须让界面回到本机。
+        dlna.emit(CastEvent.Disconnected(DisconnectCause.LinkLost, sessionId = ""))
+        assertEquals(
+            "空令牌的 Disconnected 必须转发，否则 castConnected 不复位",
+            1,
+            events.count { it is CastEvent.Disconnected },
+        )
+        assertFalse("断开后不能还有活动会话", composite.pause())
+        assertEquals(0, dlna.pauseCalls)
+    }
+
+    @Test
+    fun `带正确令牌的事件正常转发`() {
+        val events = mutableListOf<CastEvent>()
+        val dlna = FakeChannel().apply { emitConnectedOnSelect = false }
+        val composite = CompositeCastController(mapOf("dlna" to dlna))
+        composite.startDiscovery(onDevices = {}, onState = { events += it })
+        dlna.publish("dev-a")
+        composite.selectDevice("dlna:dev-a")
+        val token = dlna.lastToken.orEmpty()
+
+        dlna.emit(CastEvent.Connected(sessionId = token))
+        dlna.emit(CastEvent.HandoffStarted(sessionId = token))
+        dlna.emit(CastEvent.Failed(CastUtil.Stage.Handoff, hasAddress = true, sessionId = token))
+        assertEquals("三条当前会话事件都要转发", 3, events.size)
+        assertTrue(events[0] is CastEvent.Connected)
+        assertTrue(events[1] is CastEvent.HandoffStarted)
+        assertTrue(events[2] is CastEvent.Failed)
     }
 }

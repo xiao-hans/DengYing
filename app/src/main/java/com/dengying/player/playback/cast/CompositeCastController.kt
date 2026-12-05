@@ -250,6 +250,22 @@ class CompositeCastController(
         if (Looper.myLooper() == Looper.getMainLooper()) block() else mainHandler.post(block)
     }
 
+    /**
+     * 通道事件进入上层的唯一闸口。
+     *
+     * 【令牌是身份，不是通配符】`Connected / HandoffStarted / Failed` 必须携带
+     * **非空且等于 [activeToken]** 的令牌才放行，空令牌一律丢弃。本仓两路通道
+     * （[GmsCastController] / DLNA）在 `selectDevice()` 时都保证拿到令牌并随事件
+     * 回带，因此「非 `Disconnected` 事件却没有令牌」只可能来自通道内部状态没对齐
+     * 的异常会话（典型是 GMS `onSessionResumed` 时令牌表为空、`sessionToken` 也
+     * 还没绑上）。放行这种事件等于把一个谁都不认识的会话认成当前会话：界面被
+     * 误导成「已投屏到电视」，电视上其实什么都没播，而且没有停止入口。
+     *
+     * 【`Disconnected` 为什么保留宽容】断开是状态机的出口：放行的后果只是「多一条
+     * 本机回落」，漏放的后果却是界面永久停在「正在断开投屏…」、`castConnected`
+     * 不复位，「投屏 → 断开 → 本机续播」整条链路失效。出口必须比入口宽容，
+     * 所以它只校验通道归属，令牌为空时仍然放行。
+     */
     private fun route(key: String, event: CastEvent) {
         val token = when (event) {
             is CastEvent.Connected -> event.sessionId
@@ -265,6 +281,9 @@ class CompositeCastController(
                 val allowed = listOfNotNull(activeToken, endingToken)
                 if (allowed.isNotEmpty() && token !in allowed) return
             }
+            // 【空令牌的断开是唯一例外】看门狗补的 `Disconnected` 在极端时序下可能
+            // 拿不到令牌；它若被挡掉，界面就停在「正在断开投屏…」了。宁多一次回落，
+            // 不能少一次收尾。
             activeKey = null
             activeToken = null
             endingKey = null
@@ -276,8 +295,9 @@ class CompositeCastController(
         // GMS 侧若残留一个旧会话回调 Connected，会把界面误导成「已在投屏」。
         val active = activeKey ?: return
         if (active != key) return
-        // 令牌兜底：通道带令牌时必须是本会话那一个，旧会话的迟到事件直接丢。
-        if (token.isNotEmpty() && activeToken?.isNotEmpty() == true && token != activeToken) return
+        // 【严格等值】空令牌、旧令牌、别的通道的令牌一律丢；见本方法 KDoc。
+        val expected = activeToken
+        if (expected.isNullOrEmpty() || token != expected) return
         onState?.invoke(event)
     }
 
