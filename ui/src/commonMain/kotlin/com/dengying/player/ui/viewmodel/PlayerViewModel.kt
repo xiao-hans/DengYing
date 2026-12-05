@@ -42,6 +42,49 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 /**
+ * 详情页 → 播放页的「进页面自动投屏」一次性意图。
+ *
+ * 【为什么不是导航参数】路由拼接与参数装配在 `Routes.kt` / `NavGraph.kt`，
+ * 本任务的改动范围只到两个 ViewModel 与播放页 Screen，不能动导航层；
+ * 多塞一个 query 参数也会被 NavGraph 的 `navArgument` 白名单忽略。
+ *
+ * 【为什么不用既有单例】`PlaybackSession` 在 shared 模块（禁止修改）、
+ * `DiscoverHandoff` / `AppStartupSignals` 在 pages 包（不在本次可改文件里）。
+ * 往任何一个现有单例上加字段都会越界，故按 `DiscoverHandoff` 的
+ * record / take 形状，把一次性意图放在**消费方**（本文件）旁边。
+ *
+ * 【串号保护】带 vodId / source / episodeIndex：任何一项对不上就作废。
+ * 用户点了详情页投屏、随后又从别处进入播放页时，不能凭空弹出一个投屏面板。
+ */
+internal object CastOpenIntent {
+    internal data class Payload(
+        val vodId: Long,
+        val source: String,
+        val episodeIndex: Int,
+    )
+
+    private var payload: Payload? = null
+
+    fun record(vodId: Long, source: String, episodeIndex: Int) {
+        payload = Payload(vodId, source, episodeIndex)
+    }
+
+    /** 取一次即清空，避免返回后重复触发。 */
+    fun take(): Payload? = payload.also { payload = null }
+
+    fun clear() {
+        payload = null
+    }
+}
+
+/**
+ * 设备发现多久没有结果就给出终态提示。
+ *
+ * 6–8 秒：足够 GMS 路由发现与 DLNA 组播各出一轮；再久用户只会以为界面卡死。
+ */
+private const val CAST_DISCOVERY_TIMEOUT_MS = 7_000L
+
+/**
  * 播放页（FR-401..406、FR-409、FR-410、FR-412、FR-413、FR-415、FR-416、FR-419、FR-424）
  *
  * ## 相对鸿蒙版的结构变化（有意为之，不是遗漏）
@@ -195,6 +238,15 @@ class PlayerViewModel(
         val castLink: CastUtil.CastabilityKind = CastUtil.CastabilityKind.NotCastable,
         /** 已发现的可投设备（FR-420）。空列表 + [showCastSheet] = 正在搜索。 */
         val castDevices: List<CastDevice> = emptyList(),
+        /**
+         * 一轮设备发现已经超时且仍没有任何结果。
+         *
+         * 【为什么必须有终态】设备列表为空是常态（电视没开、不在同一网络），
+         * 只靠「正在搜索设备…」这个文案，界面永远看不出"搜不到"和"还在搜"的区别，
+         * 用户会一直盯着一个不会自己结束的提示。超时后必须给出可行动的下一步
+         * （见 [PlayerScreen] 的面板文案），而不是继续假装在搜。
+         */
+        val castDiscoveryTimedOut: Boolean = false,
         /** 设备选择面板是否展开。 */
         val showCastSheet: Boolean = false,
         /** 是否已建立投屏会话；true 时顶栏按钮变「停止投屏」。 */
@@ -524,6 +576,41 @@ class PlayerViewModel(
     private var lastSavedPositionMs = -1L
     private var hideTimerJob: kotlinx.coroutines.Job? = null
 
+    /**
+     * 一轮设备发现的超时计时（见 [startCastDiscoveryTimeout]）。
+     *
+     * 独立成一个可取消 Job：重新搜索 / 选中设备 / 关面板 / 断开都要能把它打断，
+     * 不能靠一次性的 `delay`。
+     */
+    private var castDiscoverJob: kotlinx.coroutines.Job? = null
+
+    /**
+     * 详情页投屏键带来的「落地即开面板」意图，等待可投性就绪后再消费。
+     *
+     * 不能在 init 里直接调 [onCastClick]：那一刻地址还没解析，`castEnabled` 必然为 false，
+     * 点击会走到「不可投」分支、只留下一句失败文案。所以先记下，等 [refreshCastability]
+     * 第一次算出入口可用时再真正展开面板（见该函数末尾）。
+     */
+    private var pendingAutoCastSheet = false
+
+    /**
+     * 是否有一次会话正在途中（已选中设备 → `Connected` → `HandoffStarted`，或正在断开）。
+     *
+     * 【为什么必须单独记】[UiState.castHandshaking] 只覆盖「`Connected` 已到、
+     * `HandoffStarted` 未到」这一小段；从 `selectDevice()` 返回、到通道回调 `Connected`
+     * 之间同样有会话在途，那一小段里 `castHandshaking` 仍是 false。
+     * 关面板的收尾要靠这个标志判断「能不能顺手停发现」（见 [dismissCastSheet]）。
+     */
+    private var castSessionPending = false
+
+    /**
+     * 关面板时因「会话在途」而被推迟的 `stopDiscovery()`。
+     *
+     * 见 [dismissCastSheet] 与 [stopDiscoveryAfterSession]：会话结果一到就补停，
+     * 保证推迟不会变成永久漏停（否则下一次开面板会撞上通道侧的「已在发现」早退）。
+     */
+    private var castStopDiscoveryDeferred = false
+
     /** 缓存的变体清单判据（`shouldShowPicker` 每次重组都算一遍没必要） */
     var showQualityEntry: Boolean = false
         private set
@@ -533,6 +620,17 @@ class PlayerViewModel(
             title = params.title,
             curEpIndex = params.episodeIndex,
         )
+        // 【一次性意图：详情页点投屏 → 本页自动展开面板】
+        // `take()` 取完即清空，来回切页不会重复触发；三个字段全要对得上：
+        // 用户在详情页点了 A 剧的投屏、随后从别处进了 B 剧的播放页时，绝不能弹面板。
+        val castIntent = CastOpenIntent.take()
+        if (castIntent != null &&
+            castIntent.vodId == params.vodId &&
+            castIntent.source == params.source &&
+            castIntent.episodeIndex == params.episodeIndex
+        ) {
+            pendingAutoCastSheet = true
+        }
         if (startOnInit) {
             // 【引擎必须在进入组合之前就建好】真机黑屏的第三个根因：
             // `key(eng)` 的 AndroidView 在**组合阶段**就读 `vm.engine`，而引擎原本是在
@@ -574,6 +672,11 @@ class PlayerViewModel(
                         isPreview = s.isPreview,
                         isPlaying = s.status == com.dengying.player.playback.PlaybackSession.Status.Playing,
                     )
+                    // 【adopt 也必须重算可投性】这条分支直接 return，原本从不刷新 castEnabled，
+                    // 它一直是初值 false。详情页内嵌态点投屏（sameItem 分支）走的正是这里：
+                    // 播放页接管会话后待消费的「自动展开面板」意图永远等不到 castEnabled 成立，
+                    // 用户点了投屏却什么都没发生。地址在接管时已就绪，这里重算成本为零。
+                    refreshCastability()
                     return@launch
                 }
 
@@ -1893,6 +1996,13 @@ class PlayerViewModel(
             },
             castLink = c.kind,
         )
+        // 【延迟消费详情页的投屏意图】地址解析完成、入口确实可用时，才替用户按一次投屏。
+        // 只消费一次：置位后立刻清掉，之后的可投性刷新（换集、换线）不会再弹面板。
+        if (pendingAutoCastSheet && state.castEnabled) {
+            pendingAutoCastSheet = false
+            PlaybackProbe.note("cast-auto-open", "ep=${params.episodeIndex}")
+            onCastClick()
+        }
     }
 
     /**
@@ -1903,6 +2013,9 @@ class PlayerViewModel(
      * 避免从其它路径（如恢复状态）触发点击后静默无反应。
      */
     fun onCastClick() {
+        // 【任何一次手动点击都算用户接管】用掉或丢弃这条待消费的自动投屏意图：
+        // 否则它可能在他自己搜过、关过面板之后的某次换线里突然把面板弹出来。
+        pendingAutoCastSheet = false
         // 点击时重算一次可投性：castEnabled 只在解析链路的关键节点刷新，
         // 走 adopt（详情页升级投屏 / 从会话接管）进来时可能仍是初始值 false，
         // 于是「按钮不置灰、点了也没反应」。重算成本是两次纯判据，放在点击里最稳。
@@ -1920,8 +2033,12 @@ class PlayerViewModel(
         }
         // 握手期再点投屏 = 用户想换目标（或重搜）。先把在途 handOff 取消、给旧设备补 Stop，
         // 否则会留下「电视在播、界面没有停止入口」的孤儿会话。
-        if (state.castHandshaking) {
+        // 【判据要连「已选中但 Connected 未到」一起算】那一小段 castHandshaking 还是 false，
+        // 只判它会漏掉会话，等 Connected 迟到回来就把新会话的状态搅乱。
+        if (castSessionPending || state.castHandshaking) {
             castController.abortPendingSession()
+            castSessionPending = false
+            castStopDiscoveryDeferred = false
             state = state.copy(castHandshaking = false, castConnected = false, castPaused = false)
         }
         if (!state.castEnabled || !castController.isAvailable()) {
@@ -1932,21 +2049,65 @@ class PlayerViewModel(
             )
             return
         }
-        state = state.copy(showCastSheet = true, castMsg = "", castDevices = emptyList())
+        state = state.copy(
+            showCastSheet = true,
+            castMsg = "",
+            castDevices = emptyList(),
+            // 【每轮发现都是新的等待】上一轮超时的终态必须清掉，
+            // 否则「重新搜索」一按下去就显示「未找到设备」，用户以为没在搜。
+            castDiscoveryTimedOut = false,
+        )
+        startCastDiscoveryTimeout()
         castController.startDiscovery(
             onDevices = { devices ->
-                if (!cleared) state = state.copy(castDevices = devices)
+                if (!cleared) {
+                    // 收到非空列表 = 搜到了，终态与计时器都不再需要
+                    if (devices.isNotEmpty()) cancelCastDiscoveryTimeout()
+                    state = state.copy(castDevices = devices)
+                }
             },
             onState = { event -> if (!cleared) onCastEvent(event) },
         )
     }
 
+    /**
+     * 起一轮发现超时计时。
+     *
+     * 【为什么要一个 Job 而不是在 onCastClick 里 delay】重新搜索、选设备、
+     * 关面板都会打断这一轮；用可取消的 Job 才能在打断时把计时一起清掉，
+     * 否则上一轮的延时会迟到地把新一轮（甚至已关闭的面板）标成超时。
+     */
+    private fun startCastDiscoveryTimeout() {
+        castDiscoverJob?.cancel()
+        castDiscoverJob = viewModelScope.launch {
+            delay(CAST_DISCOVERY_TIMEOUT_MS)
+            if (cleared) return@launch
+            // 只在「仍在搜索且一台都没搜到」时置终态：
+            // 已经拿到设备、面板已关或已连上都不该再冒出一句「未找到投屏设备」。
+            if (state.showCastSheet && state.castDevices.isEmpty() && !state.castConnected) {
+                state = state.copy(castDiscoveryTimedOut = true)
+                PlaybackProbe.note("cast-discovery-timeout", "ms=$CAST_DISCOVERY_TIMEOUT_MS")
+            }
+        }
+    }
+
+    private fun cancelCastDiscoveryTimeout() {
+        castDiscoverJob?.cancel()
+        castDiscoverJob = null
+        if (state.castDiscoveryTimedOut) state = state.copy(castDiscoveryTimedOut = false)
+    }
+
     /** 用户在面板里选中一台设备（FR-420）。 */
     fun onCastDeviceSelected(deviceId: String) {
         if (!state.castEnabled) return
+        // 已经点中设备了，这一轮「搜不到」的终态与计时都作废：
+        // 否则连接过程中再冒出「未找到投屏设备」会打断用户对结果的判断。
+        cancelCastDiscoveryTimeout()
         // 换设备：先把上一台（含握手中的那台）收干净，避免第一台电视一直在播。
-        if (state.castHandshaking) {
+        if (castSessionPending || state.castHandshaking) {
             castController.abortPendingSession()
+            castSessionPending = false
+            castStopDiscoveryDeferred = false
             state = state.copy(castHandshaking = false, castConnected = false, castPaused = false)
         }
         val ok = castController.selectDevice(deviceId)
@@ -1954,12 +2115,52 @@ class PlayerViewModel(
             onCastFailure(CastUtil.Stage.Link, hasAddress = resolvedUrl.isNotEmpty())
             return
         }
+        // 【从这里开始就算会话在途】selectDevice 返回 true 只代表「通道已接受这次选择」，
+        // Connected/HandoffStarted 还在路上；这段窗口里关面板不能停发现（见 [dismissCastSheet]）。
+        castSessionPending = true
         state = state.copy(castMsg = "正在连接投屏设备…")
     }
 
-    /** 关掉设备选择面板。不结束已建立的会话。 */
+    /**
+     * 关掉设备选择面板。不结束已建立的会话。
+     *
+     * 【为什么要顺手 stopDiscovery】面板关掉 = 这一轮发现没有意义了。若发现继续跑，
+     * 下一次 [onCastClick] 会把 `castDevices` 清空并重新 `startDiscovery`，
+     * 而通道侧（GMS 的 `discovering` 仍为 true）会走「已在发现」的早退分支，
+     * 不再重复回调设备列表 —— 界面就永远停在「正在搜索设备…」，纯 Chromecast 设备出不来。
+     * 停掉之后下一次点击才是干净的一轮新发现。
+     *
+     * 【会话在途时必须推迟停发现】这条是看完通道实现才补的，不能想当然：
+     * `GmsCastController` 的 `SessionManagerListener` 就是在 `startDiscovery()` 里注册、
+     * 在 `stopDiscovery()` 里移除的，而 `Connected` / `Disconnected` 只从这个监听器出站。
+     * 于是「刚点中设备、`Connected` 还没回来」时调 `stopDiscovery()`，等于把这一轮握手的
+     * 唯一上报通道摘掉：界面永久停在「正在连接投屏设备…」，电视那头却已经收下媒体、
+     * 挂着一条谁都不认识的会话（正是通道层刚要修的那类孤儿会话）。
+     * 所以 [castSessionPending] 期间只记一个待办，等会话有了结果再补停。
+     * 反过来，没有会话在途时停发现是安全的：那时剥离监听器不会丢任何事件。
+     */
     fun dismissCastSheet() {
-        state = state.copy(showCastSheet = false)
+        cancelCastDiscoveryTimeout()
+        if (castSessionPending || state.castHandshaking) {
+            // 【不是漏停】会话结果（Connected/Failed/Disconnected）到达时由
+            // [stopDiscoveryAfterSession] 补上，见那些分支。
+            castStopDiscoveryDeferred = true
+        } else {
+            castController.stopDiscovery()
+        }
+        state = state.copy(showCastSheet = false, castDevices = emptyList())
+    }
+
+    /**
+     * 会话已有结果后再停发现（配合 [dismissCastSheet] 的推迟逻辑）。
+     *
+     * 没有待办时是空操作，因此可以在每条收尾分支上无条件调用。
+     */
+    private fun stopDiscoveryAfterSession() {
+        castSessionPending = false
+        if (!castStopDiscoveryDeferred) return
+        castStopDiscoveryDeferred = false
+        castController.stopDiscovery()
     }
 
     /** 停止投屏：结束远端会话，随后由 [CastEvent.Disconnected] 回落本机。 */
@@ -2006,6 +2207,12 @@ class PlayerViewModel(
                 // 投屏态要靠这个循环推进时钟进度，所以这里必须重新拉起来。
                 // 单测关掉（见 [startCastTicker]）：虚拟时钟下它会变成空转死循环。
                 if (startCastTicker) progressLoop.start()
+                // 【握手成功这里绝不能停发现】通道把 `SessionManagerListener` 挂在发现上
+                // （GMS：`startDiscovery()` 注册、`stopDiscovery()` 移除），断开上报同样走它。
+                // 会话已建立时停发现 = 后续「电视被关掉 / 被投到别处」再也不会上报，
+                // 界面就一直停在「已投屏到电视」。被推迟的停发现只能等会话真正结束再补。
+                castSessionPending = false
+                castStopDiscoveryDeferred = false
             }
             is CastEvent.Failed -> onCastFailure(event.stage, event.hasAddress)
             is CastEvent.Disconnected -> onCastDisconnected(event.cause)
@@ -2014,13 +2221,17 @@ class PlayerViewModel(
 
     /** 失败分流（FR-423）：地址问题优先，其次链路，最后远端拉流。 */
     private fun onCastFailure(stage: CastUtil.Stage, hasAddress: Boolean) {
+        // 失败即本轮结束：发现计时与「搜不到」终态都不能留到下一次开面板。
+        cancelCastDiscoveryTimeout()
         // 【失败也要收尾】Pipe 阶段失败时远端可能已经收下媒体（DLNA 已 SetAVTransportURI、
         // GMS 会话已建立但 load 失败），而下面会把 castConnected/castHandshaking 都置 false，
         // 退出页面就不再走 endSession，远端会一直挂着这条会话 / 停在暂停态。
         // 这里先静默取消一次（补 Stop、不发事件），状态由本方法自己清。
-        if (state.castConnected || state.castHandshaking) {
+        if (state.castConnected || state.castHandshaking || castSessionPending) {
             runCatching { castController.abortPendingSession() }
         }
+        // 失败也是会话的结束：关面板时被推迟的 stopDiscovery 在这里补上。
+        stopDiscoveryAfterSession()
         val kind = CastUtil.classifyCastFailure(stage, hasAddress)
         castBaseAtMs = -1L
         castBasePosMs = 0L
@@ -2042,6 +2253,9 @@ class PlayerViewModel(
      * 只需 seek 到投屏时刻并 `play()`，不能走 `retry()` 把 #3 的幂等判据冲掉。
      */
     private fun onCastDisconnected(cause: DisconnectCause) {
+        // 断开是这一轮的终点：发现计时与「搜不到」终态一并收掉，
+        // 否则下一次点开面板时还可能残留上一轮的提示。
+        cancelCastDiscoveryTimeout()
         // 【续播点必须取投屏端的推算位置】`state.curTime` 在投屏态是由时钟推进的，
         // 但事件与 tick 之间有先后：直接用它可能还停在上一秒；用换算值才是断点本身。
         val resumeAt = if (castBaseAtMs >= 0L) castPositionMs() else state.curTime
@@ -2063,6 +2277,10 @@ class PlayerViewModel(
             castMsg = if (cause == DisconnectCause.LinkLost) "投屏已断开，已回到本机播放" else "已回到本机播放",
         )
         PlaybackProbe.note("cast-disconnect", "cause=$cause resumeAt=$resumeAt")
+        // 会话到此结束：两个标志一并清掉，再停发现。
+        // （这里直接停而不是走 [stopDiscoveryAfterSession]：断开本身就要停发现。）
+        castSessionPending = false
+        castStopDiscoveryDeferred = false
         castController.stopDiscovery()
     }
 
@@ -2119,11 +2337,19 @@ class PlayerViewModel(
         cleared = true
         qualitySwitchJob?.cancel()
         noticeJob?.cancel()
+        // 发现超时计时也是长短于页面的协程：先取消，避免它在清理后回写已销毁的 VM 状态。
+        castDiscoverJob?.cancel()
+        castDiscoverJob = null
         // 投屏会话与 MediaRouter 监听都长于页面：不注销会持续回调已销毁的 VM（B-7 同型泄漏）。
         // 页面离开时主动结束会话，接收端不会停在投屏界面耗电。
         // 握手期（Connected 已到、HandoffStarted 未到）同样要 endSession：否则远端已经
         // 接管、界面却认为「没投屏」，退出时跳过结束 → 电视继续播、没有停止入口。
-        if (state.castConnected || state.castHandshaking) castController.endSession()
+        // 【castSessionPending 也要算】刚 selectDevice、Connected 未到的窗口里
+        // castHandshaking 还是 false，漏掉它就会把这次选择丢在通道里：
+        // 页面走后远端仍会完成握手并起播，而已经没有任何人能给它发 Stop。
+        if (state.castConnected || state.castHandshaking || castSessionPending) castController.endSession()
+        castSessionPending = false
+        castStopDiscoveryDeferred = false
         // 【不能 release()】castController 是进程级单例（DengYingApp 里 by lazy）：release 会
         // shutdownNow 掉发现/下发线程池，而页面重建后不会再创建它 —— 再点投屏就在已关闭的
         // 池子上 submit，抛 RejectedExecutionException。这里只解绑回调并停止发现。

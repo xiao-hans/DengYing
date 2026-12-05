@@ -14,10 +14,12 @@ import com.dengying.player.playback.cast.DisconnectCause
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 基于 DLNA / UPnP AVTransport 的投屏通道（Android 侧）。
@@ -51,9 +53,19 @@ import java.util.concurrent.TimeUnit
  *  - 连续 3 次轮询失败、或电视回到 STOPPED → `DisconnectCause.LinkLost`，
  *    由 ViewModel 回落到本机并从当前进度续播。
  *
+ * ## 会话代际（epoch）
+ *
+ * 每次选中设备都会拿到一个只增不减的 [SessionStamp]（`epoch + token + 设备` 的不可变快照）。
+ * 所有**收尾性** SOAP（`abortPendingSession` / `handOff` 中途放弃 / `endSession` / `release`）
+ * 在真正发出前都要过 [maySendFinalStop]：若期间已有新会话接管**同一台接收端**，就放弃发送。
+ * 这样「握手期点重新搜索 → 立刻又选同一台电视」不会让旧 Stop 把新会话掐停。
+ * 判据只读提交任务时捕获的常量，任务体里不读任何可变会话字段。
+ *
  * ## 线程
  *
- * socket 与 HTTP 全在 [executor]；[onDevices] / [onState] 一律 post 回主线程，
+ * socket 与 SOAP 在 [executor]（下发 / 轮询 / 控制指令）；设备描述抓取在独立单线程
+ * [descExecutor]，收尾性 Stop 在常驻单线程 [controlExecutor]。
+ * [onDevices] / [onState] 一律 post 回主线程，
  * 保证 ViewModel 只在主线程写 `mutableStateOf`（与 GMS 通道一致的行为）。
  */
 class DlnaCastController(context: Context) : CastController {
@@ -87,6 +99,24 @@ class DlnaCastController(context: Context) : CastController {
     private var discovery: DlnaDiscovery = DlnaDiscovery(executor) { responses -> onDiscovered(responses) }
 
     /**
+     * 设备描述抓取专用线程：**不与下发 / 握手共用**。
+     *
+     * 【为什么必须隔离】一轮发现可能同时应答七八台设备，每台都要 GET 一次
+     * description.xml（connect 3s + read 4s 的阻塞读）。这些请求原先和 `handOff`
+     * 抢同一个 2 线程池，握手期的 SetAVTransportURI / Play 就排在描述抓取后面，
+     * 用户看到的是「选了设备之后界面半天不动」。描述抓取慢一点只是列表晚几秒补齐，
+     * 握手慢一点则是投屏体感直接垮掉 —— 两类工作不该互相拖累。
+     *
+     * 【为什么不引入泄漏风险】与 [controlExecutor] 同一套约定：常驻单线程、daemon、
+     * [release] 里 `shutdownNow()`、所有提交点先走 [ensureDescExecutor] 重建。
+     * 线程数净增 1（原先下发池的 2 线程仍然承担 handOff / 轮询 / 控制指令）。
+     */
+    @Volatile
+    private var descExecutor: ExecutorService = newDescExecutor()
+
+    private val descLock = Any()
+
+    /**
      * Stop / 收尾专用线程：**不与下发共用线程池**。
      *
      * 页面退出时如果 Stop 还排在即将被 `shutdownNow()` 的池子里，它会被直接丢掉，
@@ -113,15 +143,124 @@ class DlnaCastController(context: Context) : CastController {
     @Volatile
     private var onState: ((CastEvent) -> Unit)? = null
 
-    @Volatile
-    private var selected: ResolvedDevice? = null
-
-    /** 当前会话令牌，由 `CompositeCastController` 生成；每个事件都要带上它。 */
-    @Volatile
-    private var sessionToken: String = ""
-
     /** 令牌兜底序号（上层没给令牌时自己造一个，保证事件仍可区分会话）。 */
     private var tokenSeq = 0
+
+    /**
+     * 选中会话的快照：`epoch + token + 目标设备`，三者必须**一起换、一起读**。
+     *
+     * 【为什么 sessionToken 不够】「重新搜索 → 马上又选同一台电视」是两次**不同**会话，
+     * 而令牌由上层生成，两次完全可能相同；旧会话收尾的 Stop 只按令牌判断就分辨不出来，
+     * 会照发到同一台设备上，把刚建立的新会话掐停（线上 A 级缺陷）。
+     *
+     * 【为什么用不可变快照而不是几个 @Volatile 字段】收尾任务在**提交时**捕获快照，
+     * 执行时只读 [session] 这一个引用，不会读到「epoch 已换、设备还没换」的中间态。
+     */
+    private data class SessionStamp(
+        val epoch: Long,
+        val token: String,
+        val device: ResolvedDevice,
+    )
+
+    /** [session] 的读写锁：写入/清空都要原子，代际判断才有意义。 */
+    private val sessionLock = Any()
+
+    /** 会话代际号，只增不减；每次「选中设备」推进一代。 */
+    private val sessionEpoch = AtomicLong(0)
+
+    /** 当前生效的会话快照；`null` 表示没有活动会话。 */
+    @Volatile
+    private var session: SessionStamp? = null
+
+    /** 当前会话令牌；没有活动会话时为空串。 */
+    private fun currentToken(): String = session?.token.orEmpty()
+
+    /** 建立新会话：推进代际并原子替换快照，返回带代际的戳给在途任务捕获。 */
+    private fun beginSession(device: ResolvedDevice, token: String): SessionStamp =
+        synchronized(sessionLock) {
+            val stamp = SessionStamp(sessionEpoch.incrementAndGet(), token, device)
+            session = stamp
+            stamp
+        }
+
+    /**
+     * 结束当前会话：清空快照并把代际推进一代，返回推进后的代际号。
+     *
+     * 【为什么清空也要推进代际】不作废旧代际，[selectDevice] 随后建立的新会话
+     * 就可能与刚被清掉的旧会话拿到同一个代际号，收尾判据立刻失效。
+     * 返回的新代际号由调用方在**提交 Stop 任务时**捕获，任务体里只读这个局部值。
+     */
+    private fun retireSession(): Long = synchronized(sessionLock) {
+        session = null
+        sessionEpoch.incrementAndGet()
+    }
+
+    /** 仅当 [stamp] 仍是当前会话时才清空（轮询发现远端已断开时用）。 */
+    private fun retireSessionIf(stamp: SessionStamp): Boolean = synchronized(sessionLock) {
+        if (session?.epoch != stamp.epoch) return false
+        session = null
+        sessionEpoch.incrementAndGet()
+        true
+    }
+
+    /** 捕获时的快照是否仍是当前生效的会话（代际 + 令牌 + 设备三者都要对上）。 */
+    private fun isCurrent(stamp: SessionStamp): Boolean {
+        val cur = session ?: return false
+        return cur.epoch == stamp.epoch &&
+            cur.token == stamp.token &&
+            cur.device.id == stamp.device.id
+    }
+
+    /**
+     * 两个设备条目是否指向**同一个接收端**。
+     *
+     * 【为什么要比 controlUrl，不只比 id】设备 id 是 SSDP 应答里的 LOCATION，
+     * 同一台电视经不同网卡/不同 UUID 应答时会给出两个不同 LOCATION，
+     * 但 AVTransport 控制地址是同一个 —— Stop 打到的是同一台电视，必须算「同一台」。
+     */
+    private fun sameReceiver(a: ResolvedDevice, b: ResolvedDevice): Boolean =
+        a.id == b.id || a.controlUrl == b.controlUrl
+
+    /**
+     * 【收尾性 Stop 的唯一放行判据】capturedEpoch 之后有没有**同一台设备**的新会话接管。
+     *
+     *  - 代际没变：期间没有新会话，这台设备的 Stop 必须发（用户点停止就是这条路径）。
+     *  - 代际变了且当前没有会话：旧会话是被静默收尾的（重新搜索 / 失败清理），
+     *    接收端可能已经收下 SetAVTransportURI，仍要 Stop。
+     *  - 代际变了但新会话指向**另一台**设备：这台旧设备没人收尾，仍要发。
+     *  - 代际变了且新会话指向**同一台**设备：新会话已经接管同一台电视，
+     *    再补 Stop 会把刚建立的新会话掐死（线上 A 级缺陷），必须放弃。
+     *
+     * 注意入参都是提交任务时捕获的局部值，任务体里不读任何可变会话字段。
+     *
+     * 【残留窗口，已知并接受】判据求值点紧挨着 [postSoap]，但从「判据通过」到
+     * 「SOAP 字节写完」之间仍有几十毫秒的建连时间；若新会话恰好在这段窗口里
+     * 建立，这条 Stop 仍可能落到它后面。线上复现的那条链路不是这个窗口造成的
+     * ——它是 Stop **排队**（等前一条阻塞 SOAP、或排在 `abortPendingSession`
+     * 提交的队列上）导致的数秒级延迟，本判据正好覆盖那一段。
+     */
+    private fun maySendFinalStop(capturedEpoch: Long, device: ResolvedDevice): Boolean {
+        if (sessionEpoch.get() == capturedEpoch) return true
+        val cur = session ?: return true
+        return !sameReceiver(cur.device, device)
+    }
+
+    /**
+     * 在 [handOff] 各步骤之间补的收尾 Stop。
+     *
+     * 【为什么这次要判两次】`alive()` 为假只说「我这个会话无效了」，可能是换设备、
+     * 也可能是同一台电视被新会话接管。后者必须闭嘴 —— 新会话的
+     * `SetAVTransportURI` 可能已经抢先落地，这条 Stop 会把刚起播的电视打停。
+     * 判据只读入参常量，不读任何可变会话字段。
+     */
+    private fun stopIfNobodyTookOver(stamp: SessionStamp, reason: String) {
+        val device = stamp.device
+        if (maySendFinalStop(stamp.epoch, device)) {
+            runCatching { postSoap(device, DlnaSoap.Action.Stop, DlnaSoap.stop(device.serviceType)) }
+        } else {
+            android.util.Log.w("DY/dlna", "$reason 的 Stop 放弃：同一台设备已被新会话接管")
+        }
+    }
 
     /** 在途下发任务；换设备 / 重新搜索时要能取消。 */
     @Volatile
@@ -199,26 +338,39 @@ class DlnaCastController(context: Context) : CastController {
             return false
         }
         // 换设备前先把上一台的握手取消并 Stop：否则第一台会在后台继续播。
+        // 【顺序是缺陷 1 的修法之一】abortPendingSession() 先把旧代际作废并推进，
+        // 再 beginSession() 建立新一代，旧会话排队的 Stop 执行时一定能看到代际已变。
         abortPendingSession()
-        selected = device
-        this.sessionToken = sessionToken.ifEmpty { "dlna#" + (++tokenSeq) }
+        val token = sessionToken.ifEmpty { "dlna#" + (++tokenSeq) }
+        // 【代际在选中的这一刻推进】同一台电视的两次会话靠它区分：旧会话的收尾任务
+        // 在提交时就捕获了旧代际，真正发出前发现「代际已变 + 新会话指向同一台设备」
+        // 就会放弃，不会把刚建立的新会话掐停。
+        val stamp = beginSession(device, token)
         pollFailures = 0
         everPlaying = false
-        emit(CastEvent.Connected(this.sessionToken))
+        // 【Connected 必须晚一拍发】本回调是同步的，而 ViewModel 在 `selectDevice()`
+        // 返回之后才写「正在连接投屏设备…」。若这里当场 emit，Connected 的处理
+        // （写「正在投屏…」）会先于那句文案落地，两句互相覆盖，用户永远看不到
+        // 「正在连接」这一步。排到主线程队列尾部再发，顺序才是
+        // 「正在连接投屏设备…」→「正在投屏…」。
+        // 投递时再校验一次代际：这一拍里若已被取消/换设备，这条 Connected 就该丢。
+        mainHandler.post {
+            // 再带一次令牌：即便这一拍里会话被换掉，[emit] 的令牌闸门也会拦住这条迟到事件。
+            if (isCurrent(stamp)) emit(CastEvent.Connected(token), token)
+        }
         return true
     }
 
     override fun load(media: CastMedia): Boolean {
-        val device = selected ?: return false
-        val token = sessionToken
+        val stamp = session ?: return false
         if (!CastUtil.isCastableUrl(media.url)) {
-            emit(CastEvent.Failed(CastUtil.Stage.Precheck, hasAddress = false, sessionId = token))
+            emit(CastEvent.Failed(CastUtil.Stage.Precheck, hasAddress = false, sessionId = stamp.token))
             return false
         }
         handOffAborted = false
-        val future = submit { handOff(device, media, token) }
+        val future = submit { handOff(stamp, media) }
         if (future == null) {
-            emit(CastEvent.Failed(CastUtil.Stage.Link, hasAddress = true, sessionId = token))
+            emit(CastEvent.Failed(CastUtil.Stage.Link, hasAddress = true, sessionId = stamp.token))
             return false
         }
         handOffFuture = future
@@ -241,22 +393,25 @@ class DlnaCastController(context: Context) : CastController {
         sendControl(DlnaSoap.Action.Seek) { type -> DlnaSoap.seek(positionMs, type) }
 
     private fun sendControl(action: DlnaSoap.Action, build: (String) -> String): Boolean {
-        val device = selected ?: return false
+        val device = session?.device ?: return false
         val body = build(device.serviceType)
         submit { runCatching { postSoap(device, action, body) } }
         return true
     }
 
     override fun endSession() {
-        val device = selected
-        val token = sessionToken
+        val stamp = session
+        val token = stamp?.token.orEmpty()
         stopPolling()
-        selected = null
-        sessionToken = ""
+        // 【用户主动停止】清空会话并推进代际；这正是「必须真的发 Stop」的场景：
+        // 期间没有新会话接管，下面的判据 `sessionEpoch == capturedEpoch`
+        // 或「当前会话为空」都会放行。
+        val capturedEpoch = retireSession()
         everPlaying = false
         handOffAborted = true
         handOffFuture?.cancel(true)
         handOffFuture = null
+        val device = stamp?.device
         if (device == null) {
             // 没有会话可结束也必须给一次「已断开」，否则调用方会停在「正在断开投屏…」。
             emit(CastEvent.Disconnected(DisconnectCause.UserInitiated, token))
@@ -264,8 +419,13 @@ class DlnaCastController(context: Context) : CastController {
         }
         // 【Stop 必须真的发出去】不能排进马上要被 shutdownNow 的发现线程池；
         // 走常驻的 controlExecutor，[release] 会等它落地再关池子。
+        // capturedEpoch 是提交时捕获的常量，任务体里不再读可变会话字段。
         lastStopFuture = ensureControl().submit {
-            runCatching { postSoap(device, DlnaSoap.Action.Stop, DlnaSoap.stop(device.serviceType)) }
+            if (maySendFinalStop(capturedEpoch, device)) {
+                runCatching { postSoap(device, DlnaSoap.Action.Stop, DlnaSoap.stop(device.serviceType)) }
+            } else {
+                android.util.Log.w("DY/dlna", "endSession 的 Stop 放弃：同一台设备已被新会话接管")
+            }
             emit(CastEvent.Disconnected(DisconnectCause.UserInitiated, token))
         }
     }
@@ -275,14 +435,22 @@ class DlnaCastController(context: Context) : CastController {
         handOffFuture?.cancel(true)
         handOffFuture = null
         stopPolling()
-        val device = selected
-        selected = null
-        sessionToken = ""
+        val stamp = session
+        val device = stamp?.device
+        // 【代际必须在校验前就推进】否则排队中的旧 Stop 会在新会话建立前通过判据。
+        val capturedEpoch = retireSession()
         everPlaying = false
         if (device != null) {
             // 握手期被取消：接收端可能已经收到 SetAVTransportURI，补一条 Stop。
+            // 但【仅在没有新会话接管同一台设备时】才发——「重新搜索 → 立刻选同一台电视」
+            // 是线上可复现的 A 级缺陷：这条 Stop 晚于新会话的 SetAVTransportURI 落地，
+            // 会把刚起播的新会话掐停，界面永久停在「正在投屏…」。
             lastStopFuture = ensureControl().submit {
-                runCatching { postSoap(device, DlnaSoap.Action.Stop, DlnaSoap.stop(device.serviceType)) }
+                if (maySendFinalStop(capturedEpoch, device)) {
+                    runCatching { postSoap(device, DlnaSoap.Action.Stop, DlnaSoap.stop(device.serviceType)) }
+                } else {
+                    android.util.Log.w("DY/dlna", "abortPendingSession 的 Stop 放弃：同一台设备已被新会话接管")
+                }
             }
         }
         // 不 emit：调用方自己掌握状态，不走「断开 → 回落本机」。
@@ -294,22 +462,27 @@ class DlnaCastController(context: Context) : CastController {
         handOffFuture?.cancel(true)
         handOffFuture = null
         stopPolling()
-        val device = selected
-        selected = null
+        val stamp = session
+        val capturedEpoch = retireSession()
         everPlaying = false
         onDevices = null
         onState = null
         devices.clear()
         // 先等 Stop 落地，再关池子：顺序反了就会把队列里的 Stop 一起丢掉。
-        val stop = if (device != null) {
+        val stop = if (stamp != null) {
+            val device = stamp.device
             ensureControl().submit {
-                runCatching { postSoap(device, DlnaSoap.Action.Stop, DlnaSoap.stop(device.serviceType)) }
+                if (maySendFinalStop(capturedEpoch, device)) {
+                    runCatching { postSoap(device, DlnaSoap.Action.Stop, DlnaSoap.stop(device.serviceType)) }
+                }
             }
         } else {
             lastStopFuture
         }
         runCatching { stop?.get(STOP_WAIT_MS, TimeUnit.MILLISECONDS) }
         executor.shutdownNow()
+        // 描述抓取是阻塞 GET，shutdownNow 只能打断排队；线程本身是 daemon，进程退出不阻塞。
+        descExecutor.shutdownNow()
         controlExecutor.shutdown()
     }
 
@@ -319,7 +492,8 @@ class DlnaCastController(context: Context) : CastController {
         for (response in responses) {
             val isNew = synchronized(fetching) { fetching.add(response.location) }
             if (!isNew) continue
-            submit { fetchDescription(response.location) }
+            // 【走独立线程】描述抓取是阻塞 GET，扔进下发池会和握手抢线程。
+            submitDesc { fetchDescription(response.location) }
         }
     }
 
@@ -358,10 +532,14 @@ class DlnaCastController(context: Context) : CastController {
 
     // ------------------------------------------------------------------ 下发
 
-    private fun handOff(device: ResolvedDevice, media: CastMedia, token: String) {
-        android.util.Log.w("DY/dlna", "handOff → ${device.name} url=${media.url} token=$token")
+    private fun handOff(stamp: SessionStamp, media: CastMedia) {
+        val device = stamp.device
+        val token = stamp.token
+        android.util.Log.w("DY/dlna", "handOff → ${device.name} url=${media.url} token=$token epoch=${stamp.epoch}")
         // HTTP 阻塞读不一定响应线程中断，所以在每个步骤之间显式检查「还被需要吗」。
-        fun alive(): Boolean = !handOffAborted && sessionToken == token && selected?.id == device.id
+        // 【必须比代际，不能只比令牌/设备】「重新搜索 → 立刻又选同一台电视」时，
+        // 令牌可能相同、设备也相同，只有代际能区分这是两次会话。
+        fun alive(): Boolean = !handOffAborted && isCurrent(stamp)
         val didl = DlnaSoap.didlLite(media.title, media.url, media.contentType)
         val setUri = postSoap(
             device,
@@ -370,7 +548,9 @@ class DlnaCastController(context: Context) : CastController {
         )
         if (!alive()) {
             // 下发途中被「重新搜索 / 换设备」取消：接收端可能已经接管，补一条 Stop。
-            runCatching { postSoap(device, DlnaSoap.Action.Stop, DlnaSoap.stop(device.serviceType)) }
+            // 【但要先确认没人接管同一台设备】新会话若已选中这台电视，这条 Stop
+            // 会晚于它的 SetAVTransportURI 落地，把刚起播的会话掐停。
+            stopIfNobodyTookOver(stamp, "handOff(SetAVTransportURI 后)")
             return
         }
         when {
@@ -385,7 +565,7 @@ class DlnaCastController(context: Context) : CastController {
         }
         val play = postSoap(device, DlnaSoap.Action.Play, DlnaSoap.play(device.serviceType))
         if (!alive()) {
-            runCatching { postSoap(device, DlnaSoap.Action.Stop, DlnaSoap.stop(device.serviceType)) }
+            stopIfNobodyTookOver(stamp, "handOff(Play 后)")
             return
         }
         if (play == null) {
@@ -410,17 +590,17 @@ class DlnaCastController(context: Context) : CastController {
             }
         }
         emit(CastEvent.HandoffStarted(token, remoteStart), token)
-        startPolling(device, token)
+        startPolling(stamp)
     }
 
     // ------------------------------------------------------------------ 状态轮询
 
-    private fun startPolling(device: ResolvedDevice, token: String) {
+    private fun startPolling(stamp: SessionStamp) {
         stopPolling()
         val ex = ensureExecutor()
         polling = runCatching {
             ex.scheduleAtFixedRate(
-                pollTask(device, token),
+                pollTask(stamp),
                 POLL_INITIAL_DELAY_MS,
                 POLL_PERIOD_MS,
                 TimeUnit.MILLISECONDS,
@@ -428,21 +608,22 @@ class DlnaCastController(context: Context) : CastController {
         }.getOrNull()
     }
 
-    private fun pollTask(device: ResolvedDevice, token: String) = Runnable {
+    private fun pollTask(stamp: SessionStamp) = Runnable {
         // 会话已经换了 / 已结束：本轮轮询立刻退出，旧会话不能改动新会话状态。
-        if (sessionToken != token || selected?.id != device.id) return@Runnable
+        // 【按代际判断】同设备两次会话令牌可能相同，只比令牌会让旧轮询误伤新会话。
+        if (!isCurrent(stamp)) return@Runnable
         val result = postSoap(
-            device,
+            stamp.device,
             DlnaSoap.Action.GetTransportInfo,
-            DlnaSoap.getTransportInfo(device.serviceType),
+            DlnaSoap.getTransportInfo(stamp.device.serviceType),
         )
-        if (sessionToken != token) return@Runnable
+        if (!isCurrent(stamp)) return@Runnable
         if (result == null || DlnaSoap.isFault(result.code, result.body)) {
             pollFailures++
             if (pollFailures >= MAX_POLL_FAILURES) {
-                emit(CastEvent.Disconnected(DisconnectCause.LinkLost, token), token)
+                emit(CastEvent.Disconnected(DisconnectCause.LinkLost, stamp.token), stamp.token)
                 stopPolling()
-                selected = null
+                retireSessionIf(stamp)
                 everPlaying = false
             }
         } else {
@@ -451,9 +632,9 @@ class DlnaCastController(context: Context) : CastController {
                 DlnaSoap.TransportState.Playing -> everPlaying = true
                 DlnaSoap.TransportState.Stopped -> if (everPlaying) {
                     // 用户从电视端退出播放：按链路断开处理，让手机接着播。
-                    emit(CastEvent.Disconnected(DisconnectCause.LinkLost, token), token)
+                    emit(CastEvent.Disconnected(DisconnectCause.LinkLost, stamp.token), stamp.token)
                     stopPolling()
-                    selected = null
+                    retireSessionIf(stamp)
                     everPlaying = false
                 }
                 else -> Unit
@@ -524,6 +705,25 @@ class DlnaCastController(context: Context) : CastController {
     private fun newExecutor(): ScheduledExecutorService =
         Executors.newScheduledThreadPool(2) { r -> Thread(r, "dlna-cast").apply { isDaemon = true } }
 
+    private fun newDescExecutor(): ExecutorService =
+        Executors.newSingleThreadExecutor { r -> Thread(r, "dlna-desc").apply { isDaemon = true } }
+
+    /** 描述抓取线程被 [release] 关过就重建，保证再进播放页还能补全设备名。 */
+    private fun ensureDescExecutor(): ExecutorService {
+        synchronized(descLock) {
+            if (descExecutor.isShutdown) {
+                android.util.Log.w("DY/dlna", "desc 线程已关闭，重建一个")
+                descExecutor = newDescExecutor()
+            }
+            return descExecutor
+        }
+    }
+
+    /** 提交描述抓取；池子不可用时静默放弃 —— 只是少一台设备，不能让整轮发现抛出去。 */
+    private fun submitDesc(task: () -> Unit) {
+        runCatching { ensureDescExecutor().submit(Runnable(task)) }
+    }
+
     /**
      * 池子被关过就重建（并给 [DlnaDiscovery] 换上新池子）。
      *
@@ -582,7 +782,7 @@ class DlnaCastController(context: Context) : CastController {
      */
     private fun emit(event: CastEvent, token: String = "") {
         // 断开事件必须放行：会话被清空后它们才回来（正常收尾顺序）。
-        if (event !is CastEvent.Disconnected && token.isNotEmpty() && sessionToken != token) return
+        if (event !is CastEvent.Disconnected && token.isNotEmpty() && currentToken() != token) return
         post { onState?.invoke(event) }
     }
 

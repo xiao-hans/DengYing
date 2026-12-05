@@ -214,6 +214,7 @@ fun PlayerScreen(
             CastDeviceSheet(
                 devices = s.castDevices,
                 message = s.castMsg,
+                discoveryTimedOut = s.castDiscoveryTimedOut,
                 onSelect = { vm.onCastDeviceSelected(it) },
                 onRetry = { vm.onCastClick() },
                 onDismiss = { vm.dismissCastSheet() },
@@ -248,6 +249,9 @@ private fun ActionChip(text: String, onClick: () -> Unit) {
  * ## 交互口径
  *
  *  - 空列表 == 正在搜索：给一句「正在搜索设备…」和同 Wi-Fi 的提示，而不是一片空白；
+ *  - 空列表 + [discoveryTimedOut] == 搜完了也没结果：换成终态「未找到投屏设备」，
+ *    并给出下一步动作（确认电视的投屏开关，再点「重新搜索」）。没有这一档时，
+ *    「电视没开」「不在同一网络」这两种最常见的情形都只能看到一个不会自己结束的转圈文案；
  *  - 有设备：点一行即 `onCastDeviceSelected`，会话建立后由 ViewModel 关掉面板；
  *  - 右上「重新搜索」重启一轮发现；「关闭」只收起面板，不结束已建立的会话。
  */
@@ -255,6 +259,7 @@ private fun ActionChip(text: String, onClick: () -> Unit) {
 private fun CastDeviceSheet(
     devices: List<CastDevice>,
     message: String,
+    discoveryTimedOut: Boolean,
     onSelect: (String) -> Unit,
     onRetry: () -> Unit,
     onDismiss: () -> Unit,
@@ -289,7 +294,9 @@ private fun CastDeviceSheet(
 
             if (devices.isEmpty()) {
                 Text(
-                    text = "正在搜索设备…",
+                    // 【不能永远停在「正在搜索」】超时后必须换成终态，否则用户无法区分
+                    // 「还在搜」和「这台电视根本搜不到」，只能一直盯着一个不会结束的提示。
+                    text = if (discoveryTimedOut) "未找到投屏设备" else "正在搜索设备…",
                     style = MaterialTheme.typography.bodyMedium,
                     color = Color.White,
                     modifier = Modifier.padding(top = 16.dp),
@@ -300,6 +307,14 @@ private fun CastDeviceSheet(
                     color = Color.White.copy(alpha = 0.6f),
                     modifier = Modifier.padding(top = 6.dp),
                 )
+                if (discoveryTimedOut) {
+                    Text(
+                        text = "确认电视已开启投屏/多屏互动功能后点『重新搜索』",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color.White.copy(alpha = 0.6f),
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
             } else {
                 Column(modifier = Modifier.padding(top = 10.dp)) {
                     devices.forEach { device ->
