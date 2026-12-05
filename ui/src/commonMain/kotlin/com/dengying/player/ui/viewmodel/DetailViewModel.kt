@@ -1280,10 +1280,6 @@ class DetailViewModel(
     /** 内嵌播放的当前集真实序号（切全屏时带过去） */
     private var inlineEpisodeIndex = 0
 
-    /** 内嵌播放的地址与请求头（切全屏时带过去，避免重新解析） */
-    private var inlineUrl = ""
-    private var inlineHeaders = ""
-
     private var inlineSaveTick = 0
 
     /** 内嵌播放上次成功落盘的位置；`-1` = 当前集还没写过 */
@@ -2070,12 +2066,38 @@ class DetailViewModel(
         val s =
             com.dengying.player.playback.PlaybackSession
                 .currentState()
-        if (!s.hasSession) return
-        if (s.vodId != curVodId || s.source != curSource) {
+        val sameItem = s.hasSession &&
+            s.vodId == curVodId &&
+            s.source == curSource &&
+            s.episodeIndex == inlineEpisodeIndex
+        if (!sameItem) {
+            // 【真机 2026-11-30】会话被别的条目占着（历史里点过别片）、或干脆没有会话时，
+            // 旧实现直接 return —— 详情页内嵌全屏的「投屏」变成静默空转：
+            // 点了没任何反馈，用户只会得出"投屏坏了"。
+            //
+            // 这里不再依赖 `inlineUrl`（它在单会话架构下从未被赋值，整棵树里始终为空，
+            // 照它判空等于永远 return）：直接让 playEpisode 用本页自己的线路与集序号
+            // 重新解析地址，再升级到播放页。代价是一次解析，换来投屏键在详情态永远有出口。
+            val pos = if (inlineLastSavedPositionMs >= 0) inlineLastSavedPositionMs else 0L
             PlaybackProbe.note(
                 "fullscreen-cast-escalate",
-                "skipped vodId=${s.vodId}/$curVodId source=${s.source}/$curSource",
+                "fallback-page-line pos=$pos ep=$inlineEpisodeIndex",
             )
+            playEpisode(
+                realIdx = inlineEpisodeIndex,
+                startAtMs = pos,
+            )
+            // 【一次性意图：进播放页就把投屏面板打开】
+            // 用户在详情页点的是「投屏」，升级到播放页只完成了一半——
+            // 若不在落地时自动展开面板，他还得在播放页再点一次同一个键，
+            // 这一跳就白跳了。记在 CastOpenIntent 上，由播放页 init 消费一次并清空。
+            // 必须写在 playEpisode 之后：它内部才更新 ep 列表，序号口径以它为准。
+            CastOpenIntent.record(
+                vodId = curVodId,
+                source = curSource,
+                episodeIndex = inlineEpisodeIndex,
+            )
+            exitScreenFullscreen()
             return
         }
         PlaybackProbe.note(
@@ -2087,6 +2109,14 @@ class DetailViewModel(
             startAtMs = s.curTime,
             overrideUrl = s.url,
             overrideHeaders = s.headers,
+        )
+        // 同上：详情页的投屏键升级后，播放页要直接把面板打开（一次性意图）。
+        // 这条分支走 adopt，播放页会接管现有会话，落地即投屏态，面板本不该再弹——
+        // 但用户点的就是「投屏」，先展开面板让他确认/换设备，比默默回到已投屏态更符合预期。
+        CastOpenIntent.record(
+            vodId = curVodId,
+            source = curSource,
+            episodeIndex = s.episodeIndex,
         )
         // 从播放页返回详情时落回竖屏内嵌形态，避免「返回后横屏铺满 + 详情内容
         // 挤在旁边」的错版（方向由 NavGraph 的 fullscreen.exit() 兜底收敛）。
