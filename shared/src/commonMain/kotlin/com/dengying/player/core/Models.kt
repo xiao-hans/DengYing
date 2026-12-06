@@ -11,6 +11,16 @@ data class VideoItem(
     val vod_id: Long = 0,
     val vod_name: String = "",
     val vod_pic: String = "",
+    /** 横版海报（豆瓣 cover_url / 推荐位 large）；空串 = 回落到 [vod_pic] */
+    val vod_pic_land: String = "",
+    /** 豆瓣 card_subtitle 原串（如 `2026 / 美国 / 科幻 惊悚 / 导演 / 演员`），整串直传 */
+    val vod_subtitle: String = "",
+    /** 评分文本；空串 = 无评分（不显示 0 分） */
+    val vod_rating: String = "",
+    /** 类型角标（豆瓣取 card_subtitle 第三段第一个类型，如 `科幻`）；空串 = 不显示 */
+    val vod_genre: String = "",
+    /** 附加状态角标，如 `新上架`；空串 = 不显示 */
+    val vod_badge: String = "",
     /** 更新状态，如 "更新至40集" */
     val vod_remarks: String? = null,
     val vod_year: String? = null,

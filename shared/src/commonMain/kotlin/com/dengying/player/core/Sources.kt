@@ -285,6 +285,16 @@ object CmsSources {
             api = "https://cj.lziapi.com/api.php/provide/vod/",
             speed = 5, direct = false, enabled = true, tier = 2,
         ),
+        // 首页发现流：只提供豆瓣元信息与海报，不参与搜索/详情；点开由 UI 走同名资源搜索
+        CmsSource(
+            key = "douban_home", name = "豆瓣热榜",
+            api = "https://frodo.douban.com",
+            speed = 4, direct = false, enabled = true, tier = 1,
+            protocol = SourceProtocol.Douban,
+            caps = SourceCaps(search = false, category = false, detail = false, token = false, home = true),
+            playGap = "仅提供元信息与海报，不含播放地址；点开走同名资源搜索",
+            note = "2026-11-29 复核：frodo subject_collection / recommend 均 200，详情接口本机 200；仅首页发现流，首页不拉详情，不参与搜索聚合",
+        ),
         // m3u8 为非标码点流（待解码分支），分片直连 000
         // 2026-10-27 复核：ac=list 200 / total=124790，列表端点活着；分片问题未解决，维持停用。
         CmsSource(
@@ -376,7 +386,8 @@ object CmsSources {
             note = "2026-10-04 实测：Java LCG 签名链全通（搜索→/voddetail/4570→/vodplay/4570-1-1→HId 解码得 m3u8）；" +
                 "2026-10-27 复核把「三入口全死」是**误测**——400「Failure」正是**不带签名**时的固定返回（清单 §1.11 实测口径），站点活着；" +
                 "2026-10-31 复核（对照 AH 清单第四轮）：带上 LCG 三件套签名后三层全 200 真数据，d(HId) 解码 m3u8 实拉 81 分片，端到端定级 T3。" +
-                "硬条件：api.dbokutv.com 直连 TLS 握手超时，必须走代理（设备全局代理可用时即可播；无代理时按源健康度自然降级，不影响其它源）",
+                "2026-12-06 复核：api.dbokutv.com 本机直连 TLS 握手 1.6–2.8s，可达，但比其它源慢约 1 个数量级；" +
+                "历史记录里曾观察到直连握手超时、必须走代理的个例，该个例未复现。代码里没有 duboku 专属代理分支。",
         ),
         CmsSource(
             key = "ah_qiyou", name = "奇优",

@@ -4,6 +4,7 @@ import com.dengying.player.data.net.HlsUtil
 import com.dengying.player.data.net.NetPriority
 import com.dengying.player.data.source.adapters.AhHomeAdapter
 import com.dengying.player.data.source.adapters.CmsAdapter
+import com.dengying.player.data.source.adapters.DoubanHomeAdapter
 import com.dengying.player.data.source.adapters.DubokuAdapter
 import com.dengying.player.data.source.adapters.GuapiAdapter
 import com.dengying.player.data.source.adapters.JuzhiAdapter
@@ -31,9 +32,11 @@ import com.dengying.player.core.HomeSection
 import com.dengying.player.core.HomeTab
 import com.dengying.player.core.VideoItem
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import com.dengying.player.platform.Clock
 import com.dengying.player.platform.PlatformLock
 import com.dengying.player.platform.ioDispatcher
@@ -41,7 +44,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeoutOrNull
@@ -50,6 +55,19 @@ import com.dengying.player.core.CmsSources
 import com.dengying.player.core.FetchResult
 import com.dengying.player.core.PlayResolveResult
 import com.dengying.player.core.SourceProtocol
+import com.dengying.player.player.PlaybackProbe
+
+/**
+ * 首波搜索源的启动顺序（权重从高到低）。
+ *
+ * 依据 `docs/04-验证记录.md:12204-12221` 的 10 次真机采样首中率：
+ * ah_duboku 5/10、jyzy 3/10、tv189 1/10、baofeng 1/10。
+ * 首波 8 源争 6 个前台闸位，先启动的源才能整波并行；
+ * 历史首中率高的排前面，能更早拿到可播放结果。
+ */
+val HOME_BRIDGE_FIRST_WAVE_ORDER: List<String> = listOf(
+    "ah_duboku", "jyzy", "tv189", "baofeng", "hhzy", "huyazy", "lzi", "ah_wencai",
+)
 
 /**
  * 源接入聚合客户端（多协议分派）
@@ -76,8 +94,14 @@ import com.dengying.player.core.SourceProtocol
 class SourceRepository {
 
     /** 跨源候选每凑够 N 个新结果就回调一次，让详情页提前上屏、不用等最慢源 */
-    private companion object {
+    companion object {
         const val ALT_BATCH_NOTIFY_SIZE = 2
+        internal var nowMsForTest: () -> Long = { Clock.nowMs() }
+        internal var searchForTest: (suspend (CmsSource, String, Boolean) -> FetchResult)? = null
+        internal var onExpandForTest: (() -> Unit)? = null
+        internal var fetchClassesForTest: (suspend (CmsSource) -> List<CmsClass>)? = null
+        internal var fetchListForTest: (suspend (CmsSource, Int?, Int) -> FetchResult)? = null
+        internal var categoryWarmupDelayMsForTest: Long = 8_000L
     }
 
     /**
@@ -95,6 +119,9 @@ class SourceRepository {
      * 用 [SupervisorJob] 而非普通 Job：补齐失败不该连坐整个仓库。
      */
     private val bgScope = CoroutineScope(SupervisorJob() + ioDispatcher)
+
+    @kotlin.concurrent.Volatile
+    private var categoryWarmupJob: kotlinx.coroutines.Job? = null
 
     // ---------------- FR-601：源启用覆盖层 ----------------
 
@@ -185,6 +212,7 @@ class SourceRepository {
     /** 单源：按分类取列表（CMS 家族与 Tv189 支持分类） */
     suspend fun fetchList(source: CmsSource, typeId: Int?, page: Int): FetchResult {
         if (!source.caps.category) return unsupported(source, "分类浏览")
+        fetchListForTest?.let { return it(source, typeId, page) }
         return when (source.protocol) {
             SourceProtocol.Cms, SourceProtocol.Api2233 -> CmsAdapter.list(source, typeId, page)
             SourceProtocol.Tv189 -> Tv189Adapter.list(source, typeId, page)
@@ -212,6 +240,7 @@ class SourceRepository {
             // 已弃用）；comeFrom=NEW_CPMS 只搜自营可播库
             SourceProtocol.Tv189 -> Tv189Adapter.search(source, keyword)
             SourceProtocol.Xptv -> XptvAdapter.search(source, keyword)
+            SourceProtocol.Douban -> unsupported(source, "搜索")
         }
     }
 
@@ -228,6 +257,8 @@ class SourceRepository {
             SourceProtocol.Cms, SourceProtocol.Api2233 -> CmsAdapter.detail(source, vodId)
             SourceProtocol.Xptv -> XptvAdapter.detail(source, vodId, vodUri)
             SourceProtocol.Shanzha -> null   // 该源只支持搜索（上游 502）
+            // 首页源不承接详情，点开由 UI 走同名搜索桥接
+            SourceProtocol.Douban -> null
         }
 
     /**
@@ -262,6 +293,34 @@ class SourceRepository {
     private var searchSessionSeq: Int = 0
 
     /**
+     * 上一轮聚合搜索挂在自己 scope 上的任务（超时后仍要在后台补发批次）。
+     *
+     * 【只在换关键词时取消】同词重搜不能取消上一轮：`HomeBridgeFlights` 按
+     * TitleKey 去重（HomeBridgeCache.kt:74-75），取消会让所有等待者一起收到
+     * CancellationException（同文件 :83-86）。换词说明用户已经离开上一部片，
+     * 那时才允许回收后台任务。
+     */
+    private val searchSessionJobs = ArrayList<Job>()
+    private var searchSessionKeyword: String? = null
+
+    /** 开新会话：递增序号（作废旧回调）；仅关键词变化时取消上一轮后台任务。 */
+    private fun beginSearchSession(keyword: String): Int {
+        val norm = keyword.trim()
+        if (searchSessionKeyword != norm) {
+            searchSessionJobs.forEach { it.cancel() }
+            searchSessionJobs.clear()
+            searchSessionKeyword = norm
+        }
+        return ++searchSessionSeq
+    }
+
+    /** 登记本会话的后台任务；同词多轮会并存，换词时统一取消。 */
+    private fun registerSearchSession(job: Job) {
+        searchSessionJobs.removeAll { it.isCompleted }
+        searchSessionJobs.add(job)
+    }
+
+    /**
      * 多源聚合搜索（流式）。
      *
      * 架构：
@@ -275,8 +334,16 @@ class SourceRepository {
         sources: List<CmsSource>,
         keyword: String,
         onPartial: ((List<VideoItem>) -> Unit)? = null,
-    ): List<VideoItem> = coroutineScope {
-        val session = ++searchSessionSeq
+    ): List<VideoItem> {
+        val session = beginSearchSession(keyword)
+        val sessionJob = SupervisorJob()
+        registerSearchSession(sessionJob)
+        // 【为什么不用调用方的 coroutineScope】到点只返回快照，慢源要继续跑完
+        // 并把最后一批补上屏。挂在调用方 scope 上时，调用方一收口就把它们全取消，
+        // 结果永远停在「最快的那几个源」（与 alt 候选同一教训，见 :1232-1259）。
+        // 只摘掉 Job、保留调用方的 dispatcher：与改造前的调度语义一致
+        // （测试里仍是虚拟时钟的 TestDispatcher，生产里仍是原主线程/IO 语义）。
+        val scope = CoroutineScope(sessionJob + currentCoroutineContext().minusKey(Job))
 
         val enabled = sources
             .filter { isSourceEnabled(it) && it.caps.search }
@@ -289,12 +356,29 @@ class SourceRepository {
 
         val merged = ArrayList<VideoItem>()
         val seen = HashSet<String>()
+        // 慢源在后台线程继续追加，快照可能被并发读取：读写同锁，回调放锁外
+        val mergedLock = PlatformLock()
+        var lastNotified = 0
+        fun publish(force: Boolean = false) {
+            val snap = mergedLock.withLock {
+                if (merged.isEmpty() || (!force && merged.size == lastNotified)) {
+                    null
+                } else {
+                    lastNotified = merged.size
+                    ArrayList(merged)
+                }
+            }
+            if (snap != null) onPartial?.invoke(SearchRelevance.rank(snap, keyword))
+        }
         val clock = PageClock(Clock.nowMs())
+        val timeoutMs = clock.remaining(Clock.nowMs())
 
         val tasks = enabled.map { s ->
-            async {
+            scope.async {
                 val r = try {
                     search(s, keyword)
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     FetchResult(RequestOutcome.RequestFailed, sourceName = s.name)
                 }
@@ -304,41 +388,201 @@ class SourceRepository {
                 // 迟到守卫：会话已过期（新搜索已发起）→ 本结果作废，不 ingest 不回调
                 if (session != searchSessionSeq) return@async
 
-                var added = 0
-                if (r.hasData) {
-                    for (it in r.items) {
-                        // FR-204：折叠键统一由 TitleKey 构造
-                        val k = TitleKey.ofRaw(it.vod_name, it.vod_year)
-                        if (seen.contains(k)) continue
-                        seen.add(k)
-                        merged.add(it)
-                        added++
+                val added = mergedLock.withLock {
+                    var n = 0
+                    if (r.hasData) {
+                        for (it in r.items) {
+                            // FR-204：折叠键统一由 TitleKey 构造
+                            val k = TitleKey.ofRaw(it.vod_name, it.vod_year)
+                            if (seen.contains(k)) continue
+                            seen.add(k)
+                            merged.add(it)
+                            n++
+                        }
                     }
+                    n
                 }
-                if (added > 0) {
-                    // 每批结果都按相关度重排：后续源出现更匹配的结果时必须进头部，
-                    // 首位永远是当前已见结果里最符合关键词的。旧结果被挤到后面属于
-                    // 搜索相关度收紧，不是插队；只把完全相同的结果保持原顺序。
-                    SearchRelevance.rank(merged, keyword).also { ranked ->
-                        merged.clear()
-                        merged.addAll(ranked)
-                    }
-                    onPartial?.invoke(merged.toList())
-                }
+                // 每批结果都按相关度重排：后续源出现更匹配的结果时必须进头部，
+                // 首位永远是当前已见结果里最符合关键词的。旧结果被挤到后面属于
+                // 搜索相关度收紧，不是插队；只把完全相同的结果保持原顺序。
+                if (added > 0) publish()
             }
         }
 
-        // 总预算兜底：到点不再等剩余源（其结果丢弃，避免无限等死源）
-        val all = async { tasks.awaitAll() }
-        val timeout = async {
-            delay(clock.remaining(Clock.nowMs()))
+        val all = scope.async { tasks.awaitAll() }
+        // 总预算兜底：到点只结束等待，不再取消源任务（取消会把后台补发一起掐掉）
+        val finished = try {
+            withTimeoutOrNull(timeoutMs) {
+                all.await()
+                true
+            } ?: false
+        } catch (e: CancellationException) {
+            // 只有「换词回收上一轮」才允许把这里打断；调用方自己取消必须继续传播
+            if (!currentCoroutineContext().isActive) throw e
+            false
         }
-        kotlinx.coroutines.selects.select<Unit> {
-            all.onAwait { }
-            timeout.onAwait { }
+        // 返回副本：后台仍在跑的源还会往 merged 里追加，不能让调用方拿到会被改的列表
+        val snapshot = mergedLock.withLock { ArrayList(merged) }
+        if (!finished) {
+            scope.launch {
+                try {
+                    all.await()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // 慢源异常不影响已经返回的快照；补发一次最终批次即可
+                }
+                publish(force = true)
+            }
         }
         // 最终结果同样按相关度重排。merged 仍保持到达顺序——那是稳定排序的同分次级键。
-        SearchRelevance.rank(merged, keyword)
+        return SearchRelevance.rank(snapshot, keyword)
+    }
+
+    /**
+     * 首页卡进详情的桥接专用分波搜索。
+     *
+     * 首波只放高优源并启用 quick 模式；[expandDelayMs] 到点后无论首波是否命中，
+     * 都补搜剩余启用源。两波共用去重集合与会话守卫，早到的结果仍逐批回调。
+     */
+    suspend fun searchAllTiered(
+        sources: List<CmsSource>,
+        keyword: String,
+        onPartial: (List<VideoItem>) -> Unit,
+        firstWaveKeys: Set<String>,
+        expandDelayMs: Long = 2_000L,
+    ): List<VideoItem> {
+        val session = beginSearchSession(keyword)
+        val sessionJob = SupervisorJob()
+        registerSearchSession(sessionJob)
+        // 不挂调用方 coroutineScope：到点必须只返回快照，慢源继续跑完并补发批次。
+        // 挂在调用方 scope 上会被 `searchHomeBridge` 的 `finally { searchJob.cancel() }`
+        // 一起取消，第二批结果和迟到命中就永远上不了屏。
+        // 只摘掉 Job、保留调用方的 dispatcher（原因同 [searchAll]）。
+        val scope = CoroutineScope(sessionJob + currentCoroutineContext().minusKey(Job))
+        val enabled = sources
+            .filter { isSourceEnabled(it) && it.caps.search }
+            .sortedWith(
+                compareBy<CmsSource> { it.tier }
+                    .thenByDescending { healthOf(it.key)?.score ?: 0 }
+                    .thenBy { it.speed }
+            )
+        // 首波按历史首中率排序（docs/04-验证记录.md:12204-12221）：
+        // 8 源只有 6 个前台闸位，先启动的整波并行，后 2 个要等空位。
+        // sortedBy 是稳定排序，未列入权重表的源保持 tier/health/speed 原序排在后面。
+        val orderIndex = HOME_BRIDGE_FIRST_WAVE_ORDER.withIndex().associate { (i, key) -> key to i }
+        val firstWave = enabled
+            .filter { it.key in firstWaveKeys }
+            .sortedBy { orderIndex[it.key] ?: Int.MAX_VALUE }
+        val lateWave = enabled.filter { it.key !in firstWaveKeys }
+        val clock = PageClock(nowMsForTest())
+        val merged = ArrayList<VideoItem>()
+        val seen = HashSet<String>()
+        // 超时返回后慢源仍在后台追加；快照读取与写入必须过同一把锁
+        val mergedLock = PlatformLock()
+        var lastNotified = 0
+        fun publish(force: Boolean = false) {
+            val snap = mergedLock.withLock {
+                if (merged.isEmpty() || (!force && merged.size == lastNotified)) {
+                    null
+                } else {
+                    lastNotified = merged.size
+                    SearchRelevance.rank(ArrayList(merged), keyword)
+                }
+            }
+            if (snap != null) onPartial(snap)
+        }
+
+        PlaybackProbe.note(
+            "home-bridge-wave",
+            "first=${firstWave.size} total=${enabled.size} expand=${expandDelayMs}ms",
+        )
+
+        suspend fun searchAndIngest(source: CmsSource, firstWaveSource: Boolean = false) {
+            if (firstWaveSource) {
+                PlaybackProbe.note("home-bridge-first-start", "key=${source.key}")
+            }
+            val startedAt = nowMsForTest()
+            val result = try {
+                searchForTest?.invoke(source, keyword, true) ?: search(source, keyword, quick = true)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                FetchResult(RequestOutcome.RequestFailed, sourceName = source.name)
+            }
+            if (firstWaveSource) {
+                PlaybackProbe.note(
+                    "home-bridge-first-src",
+                    "key=${source.key} elapsed=${nowMsForTest() - startedAt}",
+                )
+            }
+            noteOutcome(source.key, result.outcome.toHealthSignal())
+            if (session != searchSessionSeq || !result.hasData) return
+            val added = mergedLock.withLock {
+                var n = 0
+                for (item in result.items) {
+                    val key = TitleKey.ofRaw(item.vod_name, item.vod_year)
+                    if (!seen.add(key)) continue
+                    merged.add(item)
+                    n++
+                }
+                n
+            }
+            if (added > 0) publish()
+        }
+
+        val firstTasks = firstWave.map { source ->
+            scope.async { searchAndIngest(source, firstWaveSource = true) }
+        }
+        val timeoutMs = clock.remaining(nowMsForTest())
+        val firstDone = scope.async {
+            // 首波只要有一个源在预算内没回来，awaitAll() 就不会返回，这条探针也就永远不打印。
+            // 用 withTimeoutOrNull 兜底：无论全部完成还是超时都留一条记录；已完成的源数
+            // 看 home-bridge-first-src 的条数。
+            val completed = withTimeoutOrNull(timeoutMs) { firstTasks.awaitAll() } != null
+            PlaybackProbe.note(
+                "home-bridge-wave",
+                "first-done elapsed=${clock.elapsed(nowMsForTest())}ms " +
+                    "completed=$completed total=${firstWave.size}",
+            )
+        }
+        // 两波都挂在自有 scope 上：预算到点只结束等待，不取消在途请求。
+        // 扩源波放 Background：2s 扩源时若首波刚好在 2.1-2.5s 命中，15 个补搜源不得把
+        // 紧随其后的 detail() 与下一张卡的首波挤进前台 FIFO 队尾（MuMu 实测曾堵 5-7s）。
+        val expandTasks = scope.async {
+            delay(expandDelayMs.coerceAtLeast(0L))
+            onExpandForTest?.invoke()
+            lateWave.map { source -> scope.async(NetPriority.Background) { searchAndIngest(source) } }
+        }
+        val all = scope.async {
+            firstDone.await()
+            expandTasks.await().awaitAll()
+        }
+        val finished = try {
+            withTimeoutOrNull(timeoutMs) {
+                all.await()
+                true
+            } ?: false
+        } catch (e: CancellationException) {
+            // 换词回收上一轮时允许提前返回已有快照；调用方自己的取消继续传播
+            if (!currentCoroutineContext().isActive) throw e
+            false
+        }
+        val snapshot = mergedLock.withLock { ArrayList(merged) }
+        if (!finished) {
+            // 超时返回后仍要把两波跑完，并用最终快照再补一次 onPartial
+            scope.launch {
+                try {
+                    all.await()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // 单源异常不影响最终快照
+                }
+                publish(force = true)
+            }
+        }
+        return SearchRelevance.rank(snapshot, keyword)
     }
 
     /**
@@ -470,13 +714,14 @@ class SourceRepository {
         val task = async {
             // Tv189 的分类表是静态映射（categoryId 为前端硬编码常量），不发网络请求；
             // 仍走缓存路径写入，与其他源行为一致（负缓存/TTL 语义照常生效）
-            val classes = if (source.protocol == SourceProtocol.Tv189) {
-                Tv189Adapter.classes()
-            } else if (source.protocol == SourceProtocol.Xptv) {
-                XptvAdapter.classes()
-            } else {
-                CmsAdapter.classes(source)
-            }
+            val classes = fetchClassesForTest?.invoke(source)
+                ?: if (source.protocol == SourceProtocol.Tv189) {
+                    Tv189Adapter.classes()
+                } else if (source.protocol == SourceProtocol.Xptv) {
+                    XptvAdapter.classes()
+                } else {
+                    CmsAdapter.classes(source)
+                }
             if (classes.isNotEmpty()) {
                 // 快照在锁内取，磁盘写入在锁外做——写盘是挂起操作，不能持锁。
                 val snapshot = classLock.withLock {
@@ -590,6 +835,7 @@ class SourceRepository {
      */
     private suspend fun homeTabsOf(source: CmsSource): List<HomeTab> = when (source.protocol) {
         SourceProtocol.Api2233 -> AhHomeAdapter.homeTabs()
+        SourceProtocol.Douban -> DoubanHomeAdapter.homeTabs()
         else -> Tv189Adapter.homeTabs(source)
     }
 
@@ -600,6 +846,7 @@ class SourceRepository {
     ): List<HomeSection> =
         when (source.protocol) {
             SourceProtocol.Api2233 -> AhHomeAdapter.homeSections(source, path, onPartial)
+            SourceProtocol.Douban -> DoubanHomeAdapter.homeSections(source, path, onPartial)
             else -> Tv189Adapter.homeSections(source, path)
         }
 
@@ -701,8 +948,9 @@ class SourceRepository {
                         compareByDescending<CmsSource> { healthOf(it.key)?.score ?: 0 }
                             .thenBy { it.speed }
                     )
+                    val tierCtx = if (out.isNotEmpty()) NetPriority.Background else kotlin.coroutines.EmptyCoroutineContext
                     for (s in ordered) {
-                        running += async { resolveOne(s, categoryName, aliases) }
+                        running += async(tierCtx) { resolveOne(s, categoryName, aliases) }
                     }
                     tierIdx++
                 }
@@ -796,8 +1044,9 @@ class SourceRepository {
         // t=0 就启动会把首屏列表请求全部挤到闸门后排queue——真机实测首屏
         // 26s 一无所获、且无任何网络失败日志（请求根本没发出）。延迟 3s =
         // 首屏列表请求已占坑后再补齐，两者不再抢闸门。
-        bgScope.launch {
-            kotlinx.coroutines.delay(3_000)
+        categoryWarmupJob?.cancel()
+        categoryWarmupJob = bgScope.launch(NetPriority.Background) {
+            kotlinx.coroutines.delay(categoryWarmupDelayMsForTest)
             runCatching { resolveTypeIds(sources, categoryName, 999) }
         }
 
@@ -840,7 +1089,9 @@ class SourceRepository {
                     val window = ListBatch.windowFor(firstEmitted, gateLimit, pendingCount + running.size)
                     while (running.size < window) {
                         val t = progressLock.withLock { queue.removeFirstOrNull() } ?: break
-                        running += async {
+                        // 首批卡片上屏后，剩余子分类补齐降为后台档，避免挤占详情页预解析的前台空位
+                        val ctx = if (firstEmitted) NetPriority.Background else kotlin.coroutines.EmptyCoroutineContext
+                        running += async(ctx) {
                             val r = fetchList(t.source, t.typeId, page)
                             // FR-107：分类列表结果同样记健康分。
                             // 死源在分类路径上的失败对健康表可见，才会被排到后面。
@@ -958,9 +1209,6 @@ class SourceRepository {
      */
     suspend fun findAltSources(
         sources: List<CmsSource>,
-        // 结果里保留当前源本身（详情页要用它渲染选中态 chip），过滤交给调用方；
-        // 这个参数只为保持调用方语义，暂不参与搜索。
-        @Suppress("UNUSED_PARAMETER")
         currentSourceKey: String,
         title: String,
         onBatch: ((List<AltCandidate>) -> Unit)? = null,
@@ -968,6 +1216,8 @@ class SourceRepository {
     ): List<AltCandidate> {
         val norm = title.replace(Regex("[（(].*?[)）]"), "").trim()
         if (norm.isEmpty()) return emptyList()
+        // 用户已进详情等待跨源播放源：取消待跑/在途的全量分类表预热，把后台闸位让给跨源搜索
+        categoryWarmupJob?.cancel()
 
         // 最终结论的唯一出口：外部回调 + 唤醒 [awaitCompleteAltSources] 的等待者。
         fun finishFinal(list: List<AltCandidate>) {
@@ -1046,7 +1296,11 @@ class SourceRepository {
                 var lastNotified = 0
                 fun publish(force: Boolean = false) {
                     val snap = outLock.withLock {
-                        if (out.isEmpty() || (!force && out.size - lastNotified < ALT_BATCH_NOTIFY_SIZE)) {
+                        // 首个非当前源候选一到就立刻上屏，不再等齐第 2 个或被当前源占掉首推门槛
+                        val firstAltReady =
+                            lastNotified == 0 &&
+                                (currentSourceKey.isEmpty() || out.any { it.sourceKey != currentSourceKey })
+                        if (out.isEmpty() || (!force && !firstAltReady && out.size - lastNotified < ALT_BATCH_NOTIFY_SIZE)) {
                             null
                         } else {
                             lastNotified = out.size
@@ -1069,7 +1323,7 @@ class SourceRepository {
                     // 上，超时会把它们全部取消，候选数就永远停在「快的那几个」。
                     altScope.async(NetPriority.Background) {
                         val r = try {
-                            search(s, q, quick = true)
+                            searchForTest?.invoke(s, q, true) ?: search(s, q, quick = true)
                         } catch (e: Exception) {
                             return@async
                         }

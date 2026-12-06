@@ -24,7 +24,7 @@ internal object DiscoverUrlCache {
         store.put(key, url, headers, previewOnly)
 
     // 进程级单例；容量与 LRU 行为在 [UrlCacheStore] 里，便于单测。
-    private val store = UrlCacheStore()
+    internal val store = UrlCacheStore()
 }
 
 /** 有容量上限的「地址 → 可播信息」表，最近命中/写入的排在后面，超出容量淘汰最旧。 */

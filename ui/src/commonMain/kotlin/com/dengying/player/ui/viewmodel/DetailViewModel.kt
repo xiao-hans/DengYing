@@ -18,7 +18,9 @@ import com.dengying.player.core.chooseDefaultLineIndex
 import com.dengying.player.core.parsePlayLines
 import com.dengying.player.data.download.DownloadCenter
 import com.dengying.player.data.json.JsonX
+import com.dengying.player.data.net.NetPriority
 import com.dengying.player.data.source.SourceRepository
+import com.dengying.player.data.source.adapters.DoubanHomeParser
 import com.dengying.player.data.store.Store
 import com.dengying.player.domain.playback.HistoryWritePolicy
 import com.dengying.player.domain.playback.ResumeDecide
@@ -32,12 +34,15 @@ import com.dengying.player.ui.UiDeps
 import com.dengying.player.ui.navigation.Routes
 import com.dengying.player.ui.pages.DiscoverHandoff
 import com.dengying.player.ui.pages.DiscoverPlaybackRules
+import com.dengying.player.ui.pages.DiscoverUrlCache
 import com.dengying.player.ui.prefs.PlaybackPrefs
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
 /**
@@ -79,6 +84,8 @@ class DetailViewModel(
     private val autoPlayRequested: Boolean,
     /** 发现页平滑交接：发现页预览引擎当前已播到的位置；-1 = 无交接。 */
     private val handoffStartAtMs: Long = -1L,
+    /** 豆瓣首页卡年份；0 = 未提供，桥接时走标题兜底。 */
+    private val bridgeYear: Int = 0,
     private val repo: SourceRepository,
     private val store: Store,
     private val engineHost: PlayerEngineHost,
@@ -232,17 +239,12 @@ class DetailViewModel(
      * `preIdx=-1` → 交接地址没交给会话 → 进详情闪一次"正在解析播放地址…"）。
      * 必须先于 init。
      */
-    private var preResolved: Pair<String, String>? = null
-    private var preResolving = false
-    private var preResolveIdx = -1
+    private val preResolveSlot = PreResolveSlot(DiscoverUrlCache.store)
 
-    /**
-     * 预解析代际：每次换源/换线路自增。
-     *
-     * 旧代际的解析结果回来时必须丢弃——否则换源后点第 1 集，会拿到上一个源
-     * 解析出的地址（表现是"点了播的是别的片/一直缓冲"）。
-     */
-    private var preResolveSeq = 0
+    /** 剧集点击/切源序号：用户等待在途预解析期间若发生切源/再点，旧起播回调必须丢弃 */
+    private var pendingPlaySeq = 0
+
+    private var homeBridgeRequest: Long? = null
 
     init {
         if (live) {
@@ -262,6 +264,8 @@ class DetailViewModel(
                 live = true,
             )
             enterScreenFullscreen()
+        } else if (source == DoubanHomeParser.SOURCE_KEY) {
+            loadHomeBridge()
         } else {
             loadDetail()
         }
@@ -332,6 +336,84 @@ class DetailViewModel(
         }
     }
 
+    /**
+     * 豆瓣首页卡只有元信息，没有可播地址，也没有详情能力。
+     *
+     * 点击后路由直接进入本页；这里用片名跨源找一条同名可播线路，命中后
+     * 原地切到该源加载详情。匹配过程只表现为详情页自己的骨架/加载态，
+     * 不再在首页弹「正在匹配片源」。
+     */
+    private fun loadHomeBridge() {
+        PlaybackProbe.note("detail-home-bridge", "start")
+        state = state.copy(loading = true, errMsg = "")
+        fun applyHomeBridgeHit(hit: VideoItem, cacheLabel: String) {
+            val hitSource = hit._source
+            if (hitSource.isNullOrBlank()) {
+                PlaybackProbe.note("detail-home-bridge", "hit=true source=missing cache=$cacheLabel")
+                state = state.copy(loading = false, errMsg = "匹配到的片源缺少来源标识")
+                return
+            }
+            PlaybackProbe.note("detail-home-bridge", "hit=true source=$hitSource cache=$cacheLabel")
+            curSource = hitSource
+            curVodId = hit.vod_id
+            curName = hit.vod_name
+            curPic = hit.vod_pic
+            curVodUri = hit.vod_uri ?: ""
+            resumeEp = -1
+            state =
+                state.copy(
+                    sourceKey = hitSource,
+                    item = null,
+                    lines = emptyList(),
+                    lineIdx = 0,
+                    loading = true,
+                    errMsg = "",
+                )
+            loadDetail(refetchAlts = true)
+        }
+        homeBridgeRequest = HomeBridgeRequests.start(viewModelScope) { request ->
+            val title = curName.trim()
+            if (title.isEmpty()) {
+                state = state.copy(loading = false, errMsg = "片名为空，无法匹配片源")
+                return@start
+            }
+
+            val cached = HomeBridgeCache.get(title, bridgeYear)
+            val repository = repo
+            var bridgeResult: Deferred<VideoItem?>? = null
+            val hit =
+                cached
+                    ?: run {
+                        val result = HomeBridgeSearch.flights.request(title, bridgeYear) { onPartial ->
+                            repository.searchAllTiered(
+                                sources = repository.effectiveSources(),
+                                keyword = title,
+                                onPartial = onPartial,
+                                firstWaveKeys = HOME_BRIDGE_FIRST_WAVE,
+                            )
+                        }
+                        bridgeResult = result
+                        awaitHomeBridge(result, HOME_BRIDGE_TIMEOUT_MS)
+                    }
+            if (!HomeBridgeRequests.isCurrent(request)) return@start
+            if (hit == null) {
+                PlaybackProbe.note("detail-home-bridge", "hit=false")
+                var applied = false
+                bridgeResult?.attach { lateHit ->
+                    if (applied || !HomeBridgeRequests.isCurrent(request)) return@attach
+                    if (curName.trim() != title) return@attach
+                    applied = true
+                    applyHomeBridgeHit(lateHit, "late")
+                }
+                // 先挂晚到回填、再落终态：晚到命中可以覆盖这条错误提示，
+                // 但 4s 内没有结果时页面必须退出 loading，不能永久转圈。
+                state = state.copy(loading = false, errMsg = "未找到可播片源，请返回搜索")
+                return@start
+            }
+            applyHomeBridgeHit(hit, if (cached == null) "miss" else "hit")
+        }
+    }
+
     fun loadDetail(refetchAlts: Boolean = true) {
         // 过期响应守卫：换源会再调一次本函数，旧协程可能在之后才返回，
         // 若不认账就会把**上一部片**的详情写到新源的状态上。
@@ -340,6 +422,17 @@ class DetailViewModel(
         PlaybackProbe.note("detail-open", "key=${UiDeps.detailCacheKey(curSource, curVodId)}")
         state = state.copy(loading = true, errMsg = "")
         viewModelScope.launch {
+            var altsLaunched = false
+            fun launchAltsIfNeeded() {
+                if (altsLaunched) return
+                altsLaunched = true
+                if (refetchAlts) {
+                    viewModelScope.launch { loadAltSources() }
+                } else {
+                    PlaybackProbe.note("detail-sources-refetch", "skip=true")
+                }
+            }
+
             try {
                 // 不跨源兜底：源 key 已不在清单（改源/改名）时直接报错，
                 // 避免用同号 vod_id 取到别的片子（FR-305）
@@ -359,11 +452,7 @@ class DetailViewModel(
                             errMsg = "${src.name} 仅支持搜索，未开放详情。请从其他源打开同一部片",
                             loading = false,
                         )
-                    if (refetchAlts) {
-                        viewModelScope.launch { loadAltSources() }
-                    } else {
-                        PlaybackProbe.note("detail-sources-refetch", "skip=true")
-                    }
+                    launchAltsIfNeeded()
                     return@launch
                 }
 
@@ -374,12 +463,53 @@ class DetailViewModel(
                 // 拿到新结果再覆盖一次；两者内容相同则无可见变化。
                 val cacheKey = UiDeps.detailCacheKey(curSource, curVodId)
                 val cached = deps.detailCache.get(cacheKey)
+                val hasCachedPlayable = hasPlayableCachedDetail(cached)
+                var localIoLaunched = false
+
+                fun launchLocalIo() {
+                    if (localIoLaunched) return
+                    localIoLaunched = true
+                    // 【收藏态/历史态：挪到内容显示之后，且两者并发】
+                    // 它们各自要读一次本地存储并全量解析 JSON（Store.kt:221 / :410）。
+                    // 之前串行排在 loading=false 之前，用户盯着整屏转圈等两次磁盘 IO；
+                    // 而这两项只影响一个星标和剧集高亮，晚到几十毫秒无感。
+                    launch {
+                        val tFav = Clock.nowMs()
+                        val f = store.isFavorite(curVodId, curSource)
+                        val favMs = Clock.nowMs() - tFav
+                        if (seq == detailSeq) state = state.copy(faved = f)
+                        PlaybackProbe.note("detail-local-io", "fav_ms=$favMs")
+                    }
+                    launch {
+                        val tHis = Clock.nowMs()
+                        val h = store.getLastEpisode(curVodId, curSource)
+                        val hisMs = Clock.nowMs() - tHis
+                        if (seq == detailSeq) state = state.copy(lastHistory = h)
+                        PlaybackProbe.note("detail-local-io", "his_ms=$hisMs")
+                    }
+                }
+
                 if (cached != null) {
                     PlaybackProbe.note("detail-cache-hit", "key=$cacheKey")
                     applyDetail(cached, seq)
+                    if (hasCachedPlayable) {
+                        // 命中完整缓存：立即退掉 loading、并并发启动收藏/历史 IO 与跨源搜索，
+                        // 不被 SWR 的 fetchDetail() 串行挡住 1.3–1.9 秒。
+                        state = state.copy(loading = false)
+                        launchLocalIo()
+                        launchAltsIfNeeded()
+                        tryAutoPlay()
+                    }
                 }
 
-                val item = repo.fetchDetail(src, curVodId, curVodUri)
+                val item =
+                    if (hasCachedPlayable) {
+                        withContext(NetPriority.Background) {
+                            repo.fetchDetail(src, curVodId, curVodUri)
+                        }
+                    } else {
+                        repo.fetchDetail(src, curVodId, curVodUri)
+                    }
                 if (seq != detailSeq) return@launch
                 PlaybackProbe.note(
                     "detail-net",
@@ -413,40 +543,16 @@ class DetailViewModel(
                         )
                 }
 
-                // 【收藏态/历史态：挪到内容显示之后，且两者并发】
-                // 它们各自要读一次本地存储并全量解析 JSON（Store.kt:221 / :410）。
-                // 之前串行排在 loading=false 之前，用户盯着整屏转圈等两次磁盘 IO；
-                // 而这两项只影响一个星标和剧集高亮，晚到几十毫秒无感。
-                launch {
-                    val tFav = Clock.nowMs()
-                    val f = store.isFavorite(curVodId, curSource)
-                    val favMs = Clock.nowMs() - tFav
-                    if (seq == detailSeq) state = state.copy(faved = f)
-                    PlaybackProbe.note("detail-local-io", "fav_ms=$favMs")
-                }
-                launch {
-                    val tHis = Clock.nowMs()
-                    val h = store.getLastEpisode(curVodId, curSource)
-                    val hisMs = Clock.nowMs() - tHis
-                    if (seq == detailSeq) state = state.copy(lastHistory = h)
-                    PlaybackProbe.note("detail-local-io", "his_ms=$hisMs")
-                }
+                launchLocalIo()
             } catch (e: Exception) {
                 if (seq == detailSeq) state = state.copy(errMsg = "详情加载失败")
             }
             if (seq != detailSeq) return@launch
 
-            // 【候选搜索放在详情之后】曾与详情同时发起（"并发而不是串行"），
-            // 但真机实测（docs/04 §16.34）：一次进详情会扇出 13 个候选源 × 2 个端点
-            // ≈ 26 个请求，把链路带宽占满，主详情反而从 ~400ms 涨到 1~3s。
-            // 候选是「多给几个换线选项」的锦上添花，晚 1 秒无感；详情是用户正在等的那一屏。
-            // 放在这里（try/catch 之后）而不是 try 内：详情失败时更该给出候选，
-            // 那条路径同样要走到。
-            if (refetchAlts) {
-                viewModelScope.launch { loadAltSources() }
-            } else {
-                PlaybackProbe.note("detail-sources-refetch", "skip=true")
-            }
+            // 【候选搜索放在详情之后（无完整缓存时）】曾与冷启详情同时发起，
+            // 但真机实测（docs/04 §16.34）会抢主详情带宽；当命中完整缓存时
+            // 上面已并发提前启动，此处幂等跳过。
+            launchAltsIfNeeded()
 
             state = state.copy(loading = false)
             // FR-309：刷新剧集状态
@@ -500,7 +606,7 @@ class DetailViewModel(
         // 起播时同媒体幂等路径接管预览引擎，不解链、不重建 MediaSource，
         // 画面才会连续地从卡片位置平移到详情播放位。
         if (!adoptDiscoverHandoff() && !currentSourceHasPlayGap() &&
-            preResolved == null && !preResolving
+            preResolveSlot.resolved == null && !preResolveSlot.resolving
         ) {
             startPreResolve()
         }
@@ -544,13 +650,12 @@ class DetailViewModel(
         com.dengying.player.playback.PlaybackSession.engineOrNull()?.let {
             PlaybackProbe.note("detail-handoff-with-session", "eng=${it.hashCode()}")
         }
-        preResolved = h.url to h.headers
-        preResolveIdx = 0
+        preResolveSlot.seedHandoff(h.url, h.headers, episodeIdx = 0)
         handoffPending = true
         adoptedFromDiscovery = true
         PlaybackProbe.note(
             "detail-adopt-handoff",
-            "len=${h.url.length} pos=${h.positionMs} idx=$preResolveIdx",
+            "len=${h.url.length} pos=${h.positionMs} idx=${preResolveSlot.idx}",
         )
         return true
     }
@@ -619,7 +724,8 @@ class DetailViewModel(
                     if (final) "alt-final" else "alt-batch",
                     "title=$expectedTitle n=${mapped.size}",
                 )
-                state = state.copy(altSources = mapped, altLoading = false)
+                val hasAltCandidate = final || mapped.any { it.sourceKey != curSource }
+                state = state.copy(altSources = mapped, altLoading = !hasAltCandidate)
                 prefetchAltDetails(mapped)
                 if (final) {
                     altListFinal = true
@@ -680,7 +786,7 @@ class DetailViewModel(
                     CmsSources.byKey(it.sourceKey)?.let { s -> capsOf(s).detail } == true
             }
         if (targets.isEmpty()) return
-        viewModelScope.launch {
+        viewModelScope.launch(NetPriority.Background) {
             val gate = Semaphore(ALT_PREFETCH_CONCURRENCY)
             for (a in targets) {
                 launch { gate.withPermit { prefetchOne(a) } }
@@ -937,10 +1043,9 @@ class DetailViewModel(
         }
         // 旧源上正在跑的选源循环作废，否则它醒过来会接着旧 targets 再跳一次
         pickSeq++
-        // 旧源的预解析结果作废
-        preResolveSeq++
-        preResolved = null
-        preResolving = false
+        pendingPlaySeq++
+        // 旧源的预解析结果与在途句柄作废
+        preResolveSlot.invalidate()
         // 候选列表按片名跨源共享：换源不重搜（见 loadDetail(refetchAlts)），
         // 所以 [altListFinal] 保持有效，chip 不会在换源后短暂消失。
         curSource = target.sourceKey
@@ -997,9 +1102,8 @@ class DetailViewModel(
     fun selectLine(idx: Int) {
         // FR-316：手动选线优先，之后详情刷新不得覆盖
         linePickedByUser = true
-        preResolveSeq++
-        preResolved = null
-        preResolving = false
+        pendingPlaySeq++
+        preResolveSlot.invalidate()
         state = state.copy(lineIdx = idx)
         // FR-309：不同线路的剧集数可能不同，切线路后重算状态
         refreshEpState()
@@ -1081,25 +1185,23 @@ class DetailViewModel(
     private fun startPreResolve() {
         val eps = currentEps()
         if (eps.isEmpty()) return
-        if (preResolving) return
-        preResolving = true
-        preResolveIdx = 0
-        val gen = preResolveSeq
-        viewModelScope.launch {
-            try {
-                val t0 = Clock.nowMs()
-                val r = resolveForInline(eps[0].url, quiet = true)
+        preResolveSlot.start(
+            scope = viewModelScope,
+            source = curSource,
+            vodId = curVodId,
+            episodeIdx = 0,
+            cacheEligible = !linePickedByUser,
+            onDone = { ok, elapsed, cacheHit ->
                 PlaybackProbe.note(
                     "pre-resolve",
-                    "ok=${r != null} elapsed=${Clock.nowMs() - t0}",
+                    "ok=$ok elapsed=$elapsed cache=${if (cacheHit) "hit" else "miss"}",
                 )
-                // 换源/换线后旧结果作废，不能写回给新线路用
-                if (gen == preResolveSeq) preResolved = r
-            } catch (e: Exception) {
+            },
+            onFailed = { e ->
                 PlaybackProbe.note("pre-resolve-failed", e::class.simpleName ?: "Exception")
-            } finally {
-                if (gen == preResolveSeq) preResolving = false
-            }
+            },
+        ) {
+            resolveForInline(eps[0].url, quiet = true)
         }
     }
 
@@ -1386,35 +1488,72 @@ class DetailViewModel(
             PlaybackProbe.note("inline-local-file", "idx=$realIdx len=${localUrl.length}")
         }
 
-        // 会话重置续播恢复标志（新集新会话语义）
-        inlinePositionRestored = false
-        // 【交接集不恢复历史进度】画面已经在播发现页那一刻的位置了；再让
-        // [restoreInlinePosition] 按历史/第 0 秒恢复一次，用户会看到画面被拽回去。
-        // 交接集直接沿用引擎里的位置，等于把"恢复"这一步也算做完了。
-        if (handoffMs >= 0L || restart) inlinePositionRestored = true
-        // 【历史条目按集记账】这里曾漏赋值，导致内嵌播放无论点哪集都写 episodeIndex=0；
-        // 续播/alt 拉流也同用一个序号，必须与本次点击的集一致。
-        inlineEpisodeIndex = realIdx
-        inlineSaveTick = 0
-        inlineLastSavedPositionMs = -1L
+        val myPlaySeq = ++pendingPlaySeq
+        fun startPlaybackSession(
+            preUrl: String?,
+            preHdrs: String,
+        ) {
+            // 会话重置续播恢复标志（新集新会话语义）
+            inlinePositionRestored = false
+            // 【交接集不恢复历史进度】画面已经在播发现页那一刻的位置了；再让
+            // [restoreInlinePosition] 按历史/第 0 秒恢复一次，用户会看到画面被拽回去。
+            // 交接集直接沿用引擎里的位置，等于把"恢复"这一步也算做完了。
+            if (handoffMs >= 0L || restart) inlinePositionRestored = true
+            // 【历史条目按集记账】这里曾漏赋值，导致内嵌播放无论点哪集都写 episodeIndex=0；
+            // 续播/alt 拉流也同用一个序号，必须与本次点击的集一致。
+            inlineEpisodeIndex = realIdx
+            inlineSaveTick = 0
+            inlineLastSavedPositionMs = -1L
 
-        com.dengying.player.playback.PlaybackSession.play(
-            repo = repo,
-            rawUrl = if (isLocal) localUrl else ep.url,
-            // 新全屏顶栏自己拼「片名 + 集名」，这里只留片名，否则真机出现
-            // 「恶魔纹章 第01集 第01集」双份集名。旧播放页/投屏仍用 vodName。
-            title = it.vod_name,
-            vodName = it.vod_name,
-            vodId = curVodId,
-            source = curSource,
-            vodUri = curVodUri,
-            episodeIndex = realIdx,
-            episodeName = ep.name,
-            preResolved = if (!isLocal && realIdx == preResolveIdx) preResolved?.first else null,
-            preHeaders = if (!isLocal && realIdx == preResolveIdx) preResolved?.second ?: "" else "",
-            localFile = isLocal,
-            startAtMs = handoffMs,
-        )
+            com.dengying.player.playback.PlaybackSession.play(
+                repo = repo,
+                rawUrl = if (isLocal) localUrl else ep.url,
+                // 新全屏顶栏自己拼「片名 + 集名」，这里只留片名，否则真机出现
+                // 「恶魔纹章 第01集 第01集」双份集名。旧播放页/投屏仍用 vodName。
+                title = it.vod_name,
+                vodName = it.vod_name,
+                vodId = curVodId,
+                source = curSource,
+                vodUri = curVodUri,
+                episodeIndex = realIdx,
+                episodeName = ep.name,
+                preResolved = preUrl,
+                preHeaders = preHdrs,
+                localFile = isLocal,
+                startAtMs = handoffMs,
+            )
+        }
+
+        if (!isLocal) {
+            val ready =
+                preResolveSlot.readyFor(realIdx)
+                    ?: preResolveSlot.cachedFor(curSource, curVodId, realIdx, cacheEligible = !linePickedByUser)
+            if (ready != null) {
+                startPlaybackSession(ready.first, ready.second)
+                return
+            }
+            val inflight = preResolveSlot.activeInFlightFor(realIdx)
+            if (inflight != null) {
+                PlaybackProbe.note("inline-await-preresolve", "idx=$realIdx")
+                inlineState =
+                    inlineState.copy(
+                        active = true,
+                        title = it.vod_name,
+                        episodeName = ep.name,
+                        episodeIndex = realIdx,
+                        status = "正在解析播放地址…",
+                        errMsg = "",
+                    )
+                viewModelScope.launch {
+                    val resolved = runCatching { inflight.await() }.getOrNull()
+                    if (myPlaySeq != pendingPlaySeq || cleared) return@launch
+                    startPlaybackSession(resolved?.first, resolved?.second ?: "")
+                }
+                return
+            }
+        }
+
+        startPlaybackSession(null, "")
     }
 
     /**
@@ -2209,6 +2348,8 @@ class DetailViewModel(
      * 现在不再依赖任何"引擎引用是否为空"的推断，直接问会话："全屏页接管了吗？"
      */
     fun releaseInline() {
+        homeBridgeRequest?.let(HomeBridgeRequests::cancel)
+        homeBridgeRequest = null
         val previewForDiscovery = engineHost.previewEngineIfAny()
         val handoffToDiscovery =
             adoptedFromDiscovery &&
@@ -2219,8 +2360,8 @@ class DetailViewModel(
         bindInlineEngine(null)
         inlineSurfaceAttached = false
         previewDisplayEngine = null
-        preResolved = null
-        preResolveIdx = -1
+        pendingPlaySeq++
+        preResolveSlot.invalidate()
 
         // 注销本页表面（无条件——详情页确实不再显示了）
         if (surfaceRegistered) {
@@ -2404,6 +2545,8 @@ class DetailViewModel(
      * 这里只补最后一段。仍遵守 3 秒门槛，且写失败只进探针不弹错。
      */
     override fun onCleared() {
+        homeBridgeRequest?.let(HomeBridgeRequests::cancel)
+        homeBridgeRequest = null
         super.onCleared()
         cleared = true
         if (curVodId == 0L || curSource.isEmpty()) {

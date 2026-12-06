@@ -47,6 +47,9 @@ import com.dengying.player.ui.layout.AdaptiveSpec
 import com.dengying.player.ui.theme.Palette
 import kotlinx.coroutines.delay
 
+private const val SPLIT_GRID_COLUMNS = 2
+private const val HERO_LIMIT = 6
+
 /**
  * 首页版块 → 首屏结构。
  *
@@ -63,12 +66,19 @@ internal fun buildHomeFeedLayout(sections: List<HomeSection>): HomeFeedLayout {
     if (sections.isEmpty()) return HomeFeedLayout(emptyList(), emptyList(), emptyList())
     val hotIndex = sections.indexOfFirst { it.title == HOME_HOT_TITLE }.let { if (it >= 0) it else 0 }
     val hot = sections[hotIndex].items
-    // Banner 只轮 3 张，其余进双列宫格：12 条热播正好铺满一屏半，且不和 Banner 重复。
-    val hero = hot.take(3)
+    // Banner 轮 6 张，其余进双列宫格；两者不重复。
+    val hero = hot.take(HERO_LIMIT)
     val grid = hot.drop(hero.size)
     val rails = sections.filterIndexed { i, s -> i != hotIndex && s.items.isNotEmpty() }
     return HomeFeedLayout(hero = hero, grid = grid, rails = rails)
 }
+
+/** 宽屏并排只在 Banner 与宫格都非空时成立；否则退回竖排，避免半栏空白。 */
+internal fun canSplitHeroGrid(
+    heroWithGrid: Boolean,
+    heroCount: Int,
+    gridCount: Int,
+): Boolean = heroWithGrid && heroCount > 0 && gridCount > 0
 
 /**
  * 推荐页新布局（对齐 AH 首页的信息层级，保留灯影的深色玻璃质感）。
@@ -91,15 +101,47 @@ internal fun HomeFeedView(
     contentMax: Dp = Dp.Infinity,
     heroMax: Dp = Dp.Infinity,
     railCardWidth: Dp = 112.dp,
+    // 宽屏：Banner 与热播宫格左右并排；默认竖排等于改前行为。
+    heroWithGrid: Boolean = false,
 ) {
     val layout = buildHomeFeedLayout(sections)
+    val splitHeroGrid = canSplitHeroGrid(heroWithGrid, layout.hero.size, layout.grid.size)
     LazyColumn(
         state = state,
         modifier = Modifier.fillMaxSize().widthIn(max = contentMax),
         contentPadding = PaddingValues(start = sidePadding, end = sidePadding, top = topPadding, bottom = bottomPadding),
         verticalArrangement = Arrangement.spacedBy(18.dp),
     ) {
-        if (layout.hero.isNotEmpty()) {
+        if (splitHeroGrid) {
+            item(key = "hero-grid") {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    Box(Modifier.weight(0.58f), contentAlignment = Alignment.Center) {
+                        HeroCarousel(
+                            items = layout.hero,
+                            onOpen = onOpen,
+                            modifier = Modifier.fillMaxWidth().widthIn(max = heroMax),
+                            cardPadding = 0.dp,
+                        )
+                    }
+                    Column(Modifier.weight(0.42f)) {
+                        SectionHeader(
+                            title = HOME_HOT_TITLE,
+                            count = layout.hero.size + layout.grid.size,
+                            horizontalPadding = 0.dp,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        HotGridRows(
+                            items = layout.grid,
+                            columns = SPLIT_GRID_COLUMNS,
+                            onOpen = onOpen,
+                        )
+                    }
+                }
+            }
+        } else if (layout.hero.isNotEmpty()) {
             item(key = "hero") {
                 // 超宽屏把 Hero 夹到 900dp 并居中：1280dp 全宽会让 16:9 的 Banner
                 // 高到 720dp，一屏只剩一张图。手机宽度不足 900dp，不受影响。
@@ -112,15 +154,16 @@ internal fun HomeFeedView(
                 }
             }
         }
-        if (layout.grid.isNotEmpty()) {
+        if (!splitHeroGrid && layout.grid.isNotEmpty()) {
             item(key = "hot-header") {
                 SectionHeader(title = HOME_HOT_TITLE, count = layout.hero.size + layout.grid.size)
             }
             items(layout.grid.chunked(columns.coerceAtLeast(1)), key = { row -> "hot-${row.first().vod_id}" }) { row ->
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp),
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     for (v in row) {
@@ -162,6 +205,7 @@ private fun HeroCarousel(
     items: List<VideoItem>,
     onOpen: (VideoItem) -> Unit,
     modifier: Modifier = Modifier,
+    cardPadding: Dp = 18.dp,
 ) {
     val pager = rememberPagerState { items.size }
     LaunchedEffect(items.size) {
@@ -179,26 +223,31 @@ private fun HeroCarousel(
         ) { page ->
             HeroCard(
                 v = items[page],
-                modifier = Modifier.padding(horizontal = 18.dp),
+                modifier = Modifier.padding(horizontal = cardPadding),
                 onClick = { onOpen(items[page]) },
             )
         }
         if (items.size > 1) {
             Row(
-                modifier = Modifier
-                    .align(Alignment.CenterHorizontally)
-                    .padding(top = 8.dp),
+                modifier =
+                    Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .padding(top = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
                 for (i in items.indices) {
                     Box(
-                        modifier = Modifier
-                            .size(width = if (i == pager.currentPage) 14.dp else 5.dp, height = 5.dp)
-                            .clip(RoundedCornerShape(3.dp))
-                            .background(
-                                if (i == pager.currentPage) Palette.Brand
-                                else Palette.TextSecondary.copy(alpha = 0.35f)
-                            ),
+                        modifier =
+                            Modifier
+                                .size(width = if (i == pager.currentPage) 14.dp else 5.dp, height = 5.dp)
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(
+                                    if (i == pager.currentPage) {
+                                        Palette.Brand
+                                    } else {
+                                        Palette.TextSecondary.copy(alpha = 0.35f)
+                                    },
+                                ),
                     )
                 }
             }
@@ -207,44 +256,59 @@ private fun HeroCarousel(
 }
 
 @Composable
-private fun HeroCard(v: VideoItem, modifier: Modifier = Modifier, onClick: () -> Unit) {
+private fun HeroCard(
+    v: VideoItem,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
     Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .aspectRatio(16f / 9f)
-            .clip(RoundedCornerShape(22.dp))
-            .clickable(onClick = onClick),
+        modifier =
+            modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+                .clip(RoundedCornerShape(22.dp))
+                .clickable(onClick = onClick),
     ) {
         Poster(
-            url = v.vod_pic,
+            url = landPic(v),
             title = v.vod_name,
             modifier = Modifier.fillMaxSize(),
             cornerRadius = 22,
         )
         Box(
-            modifier = Modifier
-                .fillMaxSize()
-                // 固定黑色渐变是图片上的文字遮罩；下方白字只叠在这层遮罩上，不跟随主题
-                .background(
-                    Brush.verticalGradient(
-                        0f to Color.Transparent,
-                        0.45f to Color.Black.copy(alpha = 0.10f),
-                        1f to Color.Black.copy(alpha = 0.86f),
-                    )
-                ),
+            modifier =
+                Modifier
+                    .fillMaxSize()
+                    // 固定黑色渐变是图片上的文字遮罩；下方白字只叠在这层遮罩上，不跟随主题
+                    .background(
+                        Brush.verticalGradient(
+                            0f to Color.Transparent,
+                            0.45f to Color.Black.copy(alpha = 0.10f),
+                            1f to Color.Black.copy(alpha = 0.86f),
+                        ),
+                    ),
         )
-        if (!v.vod_remarks.isNullOrBlank()) {
+        val genre = posterTypeBadge(v)
+        if (genre.isNotEmpty()) {
             Badge(
-                text = v.vod_remarks.orEmpty(),
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
+                text = genre,
+                modifier =
+                    Modifier
+                    .align(Alignment.TopStart)
                     .padding(12.dp),
             )
         }
-        Column(
+        PosterStatusBadges(
+            v = v,
             modifier = Modifier
-                .align(Alignment.BottomStart)
-                .padding(horizontal = 16.dp, vertical = 14.dp),
+                .align(Alignment.TopEnd)
+                .padding(12.dp),
+        )
+        Column(
+            modifier =
+                Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
         ) {
             Text(
                 text = v.vod_name,
@@ -254,7 +318,7 @@ private fun HeroCard(v: VideoItem, modifier: Modifier = Modifier, onClick: () ->
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            val meta = metaLine(v)
+            val meta = heroMeta(v)
             if (meta.isNotEmpty()) {
                 Text(
                     text = meta,
@@ -271,7 +335,11 @@ private fun HeroCard(v: VideoItem, modifier: Modifier = Modifier, onClick: () ->
 
 /** 16:9 双列卡：封面在上，片名 + 一句数据侧副标题在下。 */
 @Composable
-private fun HotGridCard(v: VideoItem, modifier: Modifier, onClick: () -> Unit) {
+private fun HotGridCard(
+    v: VideoItem,
+    modifier: Modifier,
+    onClick: () -> Unit,
+) {
     GlassSurface(
         modifier = modifier,
         shape = RoundedCornerShape(16.dp),
@@ -281,22 +349,32 @@ private fun HotGridCard(v: VideoItem, modifier: Modifier, onClick: () -> Unit) {
         Column(modifier = Modifier.clickable(onClick = onClick)) {
             Box(modifier = Modifier.fillMaxWidth()) {
                 Poster(
-                    url = v.vod_pic,
+                    url = landPic(v),
                     title = v.vod_name,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(16f / 9f),
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(16f / 9f),
                     cornerRadius = 16,
                 )
-                if (!v.vod_remarks.isNullOrBlank()) {
+                val genre = posterTypeBadge(v)
+                if (genre.isNotEmpty()) {
                     Badge(
-                        text = v.vod_remarks.orEmpty(),
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(6.dp),
+                        text = genre,
+                        modifier =
+                            Modifier
+                                .align(Alignment.TopStart)
+                                .padding(6.dp),
                         compact = true,
                     )
                 }
+                PosterStatusBadges(
+                    v = v,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp),
+                    compact = true,
+                )
             }
             Text(
                 text = v.vod_name,
@@ -307,7 +385,7 @@ private fun HotGridCard(v: VideoItem, modifier: Modifier, onClick: () -> Unit) {
                 modifier = Modifier.padding(start = 9.dp, end = 9.dp, top = 7.dp),
             )
             Text(
-                text = tagline(v),
+                text = hotSubtitle(v),
                 style = MaterialTheme.typography.labelSmall,
                 color = Palette.TextSecondary,
                 maxLines = 1,
@@ -318,22 +396,70 @@ private fun HotGridCard(v: VideoItem, modifier: Modifier, onClick: () -> Unit) {
     }
 }
 
+@Composable
+private fun HotGridRows(
+    items: List<VideoItem>,
+    columns: Int,
+    onOpen: (VideoItem) -> Unit,
+) {
+    val cols = columns.coerceAtLeast(1)
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        for (row in items.chunked(cols)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                for (v in row) {
+                    HotGridCard(v = v, modifier = Modifier.weight(1f), onClick = { onOpen(v) })
+                }
+                repeat(cols - row.size) { Spacer(Modifier.weight(1f)) }
+            }
+        }
+    }
+}
+
 /** 分类 rail 的竖版小卡。 */
 @Composable
-private fun RailCard(v: VideoItem, cardWidth: Dp, onClick: () -> Unit) {
+private fun RailCard(
+    v: VideoItem,
+    cardWidth: Dp,
+    onClick: () -> Unit,
+) {
     Column(
-        modifier = Modifier
-            .width(cardWidth)
-            .clickable(onClick = onClick),
+        modifier =
+            Modifier
+                .width(cardWidth)
+                .clickable(onClick = onClick),
     ) {
-        Poster(
-            url = v.vod_pic,
-            title = v.vod_name,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(AdaptiveSpec.posterHeight(cardWidth.value).dp),
-            cornerRadius = 14,
-        )
+        Box(modifier = Modifier.fillMaxWidth()) {
+            Poster(
+                url = v.vod_pic,
+                title = v.vod_name,
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .height(AdaptiveSpec.posterHeight(cardWidth.value).dp),
+                cornerRadius = 14,
+            )
+            val genre = posterTypeBadge(v)
+            if (genre.isNotEmpty()) {
+                Badge(
+                    text = genre,
+                    modifier =
+                        Modifier
+                            .align(Alignment.TopStart)
+                            .padding(6.dp),
+                    compact = true,
+                )
+            }
+            PosterStatusBadges(
+                v = v,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp),
+                compact = true,
+            )
+        }
         Text(
             text = v.vod_name,
             style = MaterialTheme.typography.bodySmall,
@@ -357,18 +483,24 @@ private fun RailCard(v: VideoItem, cardWidth: Dp, onClick: () -> Unit) {
 }
 
 @Composable
-private fun SectionHeader(title: String, count: Int? = null) {
+private fun SectionHeader(
+    title: String,
+    count: Int? = null,
+    horizontalPadding: Dp = 14.dp,
+) {
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 14.dp),
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = horizontalPadding),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
-            modifier = Modifier
-                .width(3.dp)
-                .height(15.dp)
-                .background(Palette.Brand, RoundedCornerShape(2.dp)),
+            modifier =
+                Modifier
+                    .width(3.dp)
+                    .height(15.dp)
+                    .background(Palette.Brand, RoundedCornerShape(2.dp)),
         )
         Spacer(Modifier.width(7.dp))
         Text(
@@ -391,15 +523,20 @@ private fun SectionHeader(title: String, count: Int? = null) {
 }
 
 @Composable
-private fun Badge(text: String, modifier: Modifier = Modifier, compact: Boolean = false) {
+private fun Badge(
+    text: String,
+    modifier: Modifier = Modifier,
+    compact: Boolean = false,
+) {
     Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(6.dp))
-            .background(Color.Black.copy(alpha = 0.55f))
-            .padding(
-                horizontal = if (compact) 5.dp else 7.dp,
-                vertical = if (compact) 2.dp else 3.dp,
-            ),
+        modifier =
+            modifier
+                .clip(RoundedCornerShape(6.dp))
+                .background(Color.Black.copy(alpha = 0.55f))
+                .padding(
+                    horizontal = if (compact) 5.dp else 7.dp,
+                    vertical = if (compact) 2.dp else 3.dp,
+                ),
     ) {
         Text(
             text = text,
@@ -410,18 +547,112 @@ private fun Badge(text: String, modifier: Modifier = Modifier, compact: Boolean 
     }
 }
 
-/** Banner 用：类型 · 年份 · 首个地区（空字段跳过）。 */
-private fun metaLine(v: VideoItem): String = listOf(v.type_name, v.vod_year, primaryArea(v))
-    .mapNotNull { it?.takeIf(String::isNotBlank) }
-    .joinToString(" · ")
+/** 横版图优先；豆瓣 collection 的 cover_url 缺失时回落竖版。 */
+private fun landPic(v: VideoItem): String = v.vod_pic_land.ifBlank { v.vod_pic }
 
-/** 宫格副标题：类型 · 年份；更新状态已在封面徽章里，不重复。 */
+/**
+ * 海报右上角角标：来源集数/更新状态优先，其次豆瓣评分。
+ * 豆瓣首页没有 CMS 的 `vod_remarks` 时，用评分补回原来的角标位。
+ */
+internal fun posterBadge(v: VideoItem): String =
+    v.vod_remarks?.takeIf { it.isNotBlank() }
+        ?: v.vod_rating.takeIf { it.isNotBlank() }?.let { "豆瓣 $it" }
+        ?: ""
+
+/** 类型角标放左上角；没有类型字段时不占位。 */
+internal fun posterTypeBadge(v: VideoItem): String = v.vod_genre.trim()
+
+/** 右上角状态角标：新上架在上，集数/热播/评分在下；去重避免同一句显示两次。 */
+internal fun posterStatusBadges(v: VideoItem): List<String> =
+    listOfNotNull(
+        v.vod_badge.trim().takeIf { it.isNotEmpty() },
+        posterBadge(v).takeIf { it.isNotEmpty() },
+    ).distinct()
+
+@Composable
+private fun PosterStatusBadges(
+    v: VideoItem,
+    modifier: Modifier = Modifier,
+    compact: Boolean = false,
+) {
+    val badges = posterStatusBadges(v)
+    if (badges.isEmpty()) return
+    Column(
+        modifier = modifier,
+        horizontalAlignment = Alignment.End,
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        badges.forEach { Badge(text = it, compact = compact) }
+    }
+}
+
+/** `card_subtitle` 的斜杠分段：`2026 / 美国 / 科幻 / 导演 / 演员`。 */
+private fun segment(
+    text: String,
+    index: Int,
+): String =
+    text
+        .split('/')
+        .getOrNull(index)
+        ?.trim()
+        .orEmpty()
+
+private fun firstTwoSegments(text: String): String =
+    text
+        .split('/')
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .take(2)
+        .joinToString(" / ")
+
+/** 简介只取第一行第一句，避免 Banner 被长文撑成多行。 */
+private fun brief(text: String?): String {
+    val line = text?.lineSequence()?.map { it.trim() }?.firstOrNull { it.isNotEmpty() } ?: return ""
+    val end = line.indexOfFirst { it in "。！？!?" }
+    return if (end > 0) line.substring(0, end) else line
+}
+
+/** Banner 用：类型 + 一句简介；没有简介时退回类型 · 年份 · 地区。 */
+private fun heroMeta(v: VideoItem): String {
+    val blurb = brief(v.vod_content)
+    if (blurb.isEmpty()) {
+        val detail =
+            firstTwoSegments(v.vod_subtitle).ifEmpty {
+                listOf(v.vod_year, primaryArea(v))
+                    .mapNotNull { it?.takeIf(String::isNotBlank) }
+                    .joinToString(" / ")
+            }
+        return listOf(v.type_name, detail)
+            .mapNotNull { it?.takeIf(String::isNotBlank) }
+            .joinToString(" · ")
+    }
+    return listOfNotNull(v.type_name?.takeIf(String::isNotBlank), blurb)
+        .joinToString(" · ")
+}
+
+/** 宫格副标题：优先数据侧 `card_subtitle` 首段，缺失时回落类型 · 年份。 */
+private fun hotSubtitle(v: VideoItem): String = segment(v.vod_subtitle, 0).ifEmpty { tagline(v) }
+
+/** 宫格兜底副标题：类型 · 年份；更新状态已在封面徽章里，不重复。 */
 private fun tagline(v: VideoItem): String =
     listOf(v.type_name, v.vod_year).mapNotNull { it?.takeIf(String::isNotBlank) }.joinToString(" · ")
 
-/** Rail 副标题：年份 · 首个地区；分类名已由版块标题表达。 */
-private fun railMeta(v: VideoItem): String =
-    listOf(v.vod_year, primaryArea(v)).mapNotNull { it?.takeIf(String::isNotBlank) }.joinToString(" · ")
+/**
+ * Rail 副标题：评分（有则前置）+ `card_subtitle` 首两段；分类名已由版块标题表达。
+ * 没有集数角标时评分已进右上角，不再在这里重复。
+ */
+private fun railMeta(v: VideoItem): String {
+    val detail =
+        firstTwoSegments(v.vod_subtitle).ifEmpty {
+            listOf(v.vod_year, primaryArea(v)).mapNotNull { it?.takeIf(String::isNotBlank) }.joinToString(" · ")
+        }
+    val ratingInMeta = if (!v.vod_remarks.isNullOrBlank()) v.vod_rating else ""
+    return listOf(ratingInMeta, detail).mapNotNull { it.takeIf(String::isNotBlank) }.joinToString(" · ")
+}
 
 private fun primaryArea(v: VideoItem): String? =
-    v.vod_area?.split('/')?.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+    v.vod_area
+        ?.split('/')
+        ?.firstOrNull()
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }

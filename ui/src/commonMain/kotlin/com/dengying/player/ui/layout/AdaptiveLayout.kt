@@ -29,6 +29,7 @@ internal enum class WidthClass { Compact, Medium, Expanded, Wide }
  * @property fullscreenPrimaryDp 全屏主控键边长。
  * @property fullscreenSecondaryDp 全屏次控键边长。
  * @property detailTwoPane 详情页是否使用双栏。
+ * @property homeSplitPanes 首页 Banner 与热播宫格是否左右并排（宽屏且非竖屏手机）。
  */
 internal data class AdaptiveSpec(
     val widthDp: Float,
@@ -46,6 +47,7 @@ internal data class AdaptiveSpec(
     val fullscreenPrimaryDp: Float,
     val fullscreenSecondaryDp: Float,
     val detailTwoPane: Boolean,
+    val homeSplitPanes: Boolean,
 ) {
     val isCompact: Boolean get() = widthClass == WidthClass.Compact
 
@@ -91,6 +93,7 @@ internal data class AdaptiveSpec(
             fullscreenPrimaryDp = 44f,
             fullscreenSecondaryDp = 40f,
             detailTwoPane = false,
+            homeSplitPanes = false,
         )
 
         fun from(widthDp: Float, heightDp: Float): AdaptiveSpec {
@@ -162,6 +165,7 @@ internal data class AdaptiveSpec(
                 fullscreenPrimaryDp = fullscreenPrimaryDp,
                 fullscreenSecondaryDp = fullscreenSecondaryDp,
                 detailTwoPane = large,
+                homeSplitPanes = (widthClass == WidthClass.Expanded || widthClass == WidthClass.Wide) && !portraitPhone,
             )
         }
 

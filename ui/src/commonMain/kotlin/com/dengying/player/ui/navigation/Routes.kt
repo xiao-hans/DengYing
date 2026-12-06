@@ -57,9 +57,14 @@ object Routes {
         autoPlay: Boolean = false,
         /** 发现页平滑交接：当前已播到的位置（ms）。-1 = 无交接，详情页按自身逻辑播。 */
         startAtMs: Long = -1L,
+        /** 豆瓣首页卡年份；0 = 源站未提供，桥接时只按标题精确匹配。 */
+        year: Int = 0,
     ): String =
         "$DETAIL?vodId=$vodId&source=${enc(source)}&name=${enc(name)}&pic=${enc(pic)}" +
-            "&vodUri=${enc(vodUri)}&resumeEpisode=$resumeEpisode&autoPlay=$autoPlay&startAtMs=$startAtMs"
+            "&vodUri=${enc(vodUri)}&resumeEpisode=$resumeEpisode&autoPlay=$autoPlay&startAtMs=$startAtMs" +
+            // 年份只有豆瓣首页卡才有；0 表示源站未提供，不写进路由，
+            // 其余入口（收藏/历史/搜索/发现）保持原有路由形态。
+            (if (year > 0) "&year=$year" else "")
 
     fun livePlayer(url: String, name: String, source: String, headers: String = ""): String =
         "$LIVE_PLAYER?url=${enc(url)}&name=${enc(name)}&source=${enc(source)}&headers=${enc(headers)}"

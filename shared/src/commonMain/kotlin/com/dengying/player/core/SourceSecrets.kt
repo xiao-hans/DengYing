@@ -40,6 +40,26 @@ object SourceSecrets {
     const val MINO_UA: String =
         "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36"
 
+    // ==================== 豆瓣 frodo 首页 ====================
+
+    /**
+     * 微信小程序「豆瓣」的公开 apikey（frodo 不校验签名，只校验客户端形态）。
+     *
+     * 2026-11-29 P0 复核：`subject_collection` 与 `recommend` 端点带此参数均 200；
+     * 细节见 `docs/19` / `docs/04` §16.123。
+     */
+    const val DOUBAN_APIKEY: String = "0ac44ae016490db2204ce0a042db2916"
+
+    /** 微信小程序 UA：frodo 按 UA 识别小程序客户端，桌面 UA 会被拒绝。 */
+    const val DOUBAN_MINI_UA: String =
+        "Mozilla/5.0 (Windows NT 6.1; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) " +
+            "Chrome/53.0.2785.116 Safari/537.36 MicroMessenger/7.0.9.501 " +
+            "NetType/WIFI MiniProgramEnv/Windows WindowsWechat"
+
+    /** 小程序 page-frame Referer；与 apikey、UA 一起构成 frodo 的客户端识别三元组。 */
+    const val DOUBAN_REFERER: String =
+        "https://servicewechat.com/wx2f9b06c1de1ccfca/84/page-frame.html"
+
     // ==================== 加密体协议常量（ADR-0006 附表登记） ====================
 
     /** 桔子（橘汁）：请求体 AES 密钥与二级签名密钥 */

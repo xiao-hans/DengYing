@@ -214,7 +214,7 @@ fun DengYingNavHost(
         composable(
             route = "${Routes.DETAIL}?vodId={vodId}&source={source}&name={name}&pic={pic}" +
                 "&vodUri={vodUri}&resumeEpisode={resumeEpisode}&autoPlay={autoPlay}" +
-                "&startAtMs={startAtMs}",
+                "&startAtMs={startAtMs}&year={year}",
             arguments = listOf(
                 navArgument("vodId") { type = NavType.LongType; defaultValue = 0L },
                 navArgument("source") { type = NavType.StringType; defaultValue = "" },
@@ -224,6 +224,7 @@ fun DengYingNavHost(
                 navArgument("resumeEpisode") { type = NavType.IntType; defaultValue = -1 },
                 navArgument("autoPlay") { type = NavType.BoolType; defaultValue = false },
                 navArgument("startAtMs") { type = NavType.LongType; defaultValue = -1L },
+                navArgument("year") { type = NavType.IntType; defaultValue = 0 },
             ),
         ) { entry ->
             val a = entry.arguments
@@ -241,6 +242,7 @@ fun DengYingNavHost(
                 resumeEpisode = a?.intArg("resumeEpisode") ?: -1,
                 autoPlay = a?.boolArg("autoPlay") ?: false,
                 startAtMs = a?.longArg("startAtMs") ?: -1L,
+                year = a?.intArg("year") ?: 0,
                 onBack = { nav.popBackStack() },
                 onOpenPlayer = { route -> nav.navigate(route) },
                 pageActive = isTopEntry,

@@ -1,4 +1,5 @@
 package com.dengying.player.domain.search
+import com.dengying.player.core.VideoItem
 
 /**
  * 标题折叠键 `TitleKey`（FR-204、FR-304）—— 纯函数，不依赖 Android
@@ -170,4 +171,35 @@ object TitleKey {
 
     /** 折叠键：年份以**字符串**给出（CMS 协议的原样形态） */
     fun ofRaw(title: String?, yearText: String?): String = of(title, parseYear(yearText))
+    /** 从条目字段读取年份：先取 CMS 的 `vod_year`，缺失时回落到豆瓣卡副标题首段。 */
+    fun yearOf(item: VideoItem): Int {
+        val explicit = parseYear(item.vod_year)
+        if (explicit > 0) return explicit
+        val subtitleYear = parseYear(item.vod_subtitle.split('/').firstOrNull())
+        return if (subtitleYear > 0) subtitleYear else 0
+    }
+
+    /**
+     * 豆瓣首页卡跨源桥接专用键。
+     *
+     * 只放宽本桥接的片名形态差异：标点/符号、季号、片名末尾年份；
+     * 显示层折叠、分页去重和历史续播仍用 [of]，不能混入这些规则。
+     */
+    fun bridgeKey(title: String?, year: Int? = null): String {
+        var normalized = normalizeTitle(title)
+        val trailingYear = Regex("(?:19|20)\\d{2}$").find(normalized)?.value?.toIntOrNull()
+        val effectiveYear = trailingYear ?: year?.takeIf { it > 0 }
+        if (trailingYear != null) normalized = normalized.removeSuffix(trailingYear.toString()).trim()
+        val seasonWord = Regex("第[一二三四五六七八九十百]+季|[一二三四五六七八九十百]+季|第\\d+季|\\d+季$")
+            .find(normalized)?.value
+        if (seasonWord != null) {
+            normalized = normalized.replace(seasonWord, "")
+            normalized = Regex("[^\\p{L}\\p{N}]+").replace(normalized, "")
+        }
+        normalized = Regex("[^\\p{L}\\p{N}]+").replace(normalized, "")
+        normalized = Regex("(?:第)?[一二三四五六七八九十百]+季$").replace(normalized, "")
+        normalized = Regex("(?:第)?\\d+季$").replace(normalized, "")
+        val y = effectiveYear?.takeIf { it > 0 }?.toString() ?: "-"
+        return "$normalized\u0001$y"
+    }
 }

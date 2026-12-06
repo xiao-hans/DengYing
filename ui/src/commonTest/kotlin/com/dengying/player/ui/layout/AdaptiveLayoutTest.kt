@@ -55,6 +55,7 @@ class AdaptiveLayoutTest {
         assertEquals(44f, phone.fullscreenPrimaryDp)
         assertEquals(40f, phone.fullscreenSecondaryDp)
         assertFalse(phone.detailTwoPane)
+        assertFalse(phone.homeSplitPanes)
     }
 
     @Test
@@ -70,6 +71,7 @@ class AdaptiveLayoutTest {
         assertEquals(44f, medium.fullscreenPrimaryDp)
         assertEquals(40f, medium.fullscreenSecondaryDp)
         assertFalse(medium.detailTwoPane)
+        assertFalse(medium.homeSplitPanes)
 
         val expanded = AdaptiveSpec.from(840f, 800f)
         assertEquals(5, expanded.gridColumns)
@@ -79,6 +81,7 @@ class AdaptiveLayoutTest {
         assertEquals(960f, expanded.heroMaxDp)
         assertEquals(144f, expanded.railCardDp)
         assertTrue(expanded.detailTwoPane)
+        assertTrue(expanded.homeSplitPanes)
 
         val wide = AdaptiveSpec.from(1280f, 800f)
         assertEquals(6, wide.gridColumns)
@@ -88,6 +91,7 @@ class AdaptiveLayoutTest {
         assertEquals(960f, wide.heroMaxDp)
         assertEquals(160f, wide.railCardDp)
         assertTrue(wide.detailTwoPane)
+        assertTrue(wide.homeSplitPanes)
     }
 
     @Test

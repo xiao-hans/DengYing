@@ -44,6 +44,9 @@ enum class SourceProtocol {
 
     /** XPTV csp 脚本型站点：HTML 内嵌 __NUXT_DATA__，播放链需二次解析 */
     Xptv,
+
+    /** 豆瓣 frodo 首页：只提供发现流元信息，不含播放地址 */
+    Douban,
 }
 
 /** 源能力位 —— 聚合层按能力挑选源，缺能力不参与对应路径 */

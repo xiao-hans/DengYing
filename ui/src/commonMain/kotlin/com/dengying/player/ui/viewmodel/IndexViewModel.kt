@@ -17,11 +17,13 @@ import com.dengying.player.core.CmsSource
 import com.dengying.player.core.CmsSources
 import com.dengying.player.core.HomeSection
 import com.dengying.player.core.HomeTab
+import com.dengying.player.core.SourceProtocol
 import com.dengying.player.ui.UiDeps
 import com.dengying.player.core.DiscoverItem
 import com.dengying.player.core.DoubanRankingTag
 import com.dengying.player.core.VideoItem
 import com.dengying.player.data.source.discover.DiscoverAdapter
+import com.dengying.player.domain.page.DetailCacheRules
 import com.dengying.player.domain.page.ListBatch
 import com.dengying.player.domain.search.DiscoverRules
 import com.dengying.player.domain.search.TitleKey
@@ -58,6 +60,12 @@ class IndexViewModel(
     /** 每个分类当前在跑的预取协程，后台刷新换片单时要能停掉上一轮 */
     private val prefetchJobs = HashMap<Int, Job>()
 
+    /**
+     * 豆瓣卡片 -> 可播命中的会话内 LRU。
+     *
+     * 只缓存成功命中的正片，不缓存空结果：一次 4 秒超时后用户再点同一张卡
+     * 仍应重新尝试当时可能变慢的源，而不是直接跳搜索页。
+     */
     /** 单个分类的内容状态。 */
     data class CatState(
         val items: List<VideoItem> = emptyList(),
@@ -88,6 +96,8 @@ class IndexViewModel(
         val homeTabs: List<HomeTab> = emptyList(),
         /** 「推荐」页当前选中的 tab path；空串 = 尚未选中 */
         val homeTabPath: String = "",
+        /** 「推荐」页当前实际生效的首页源 key；空串 = 尚未加载 */
+        val homeSourceKey: String = "",
     )
 
     data class UiState(
@@ -141,17 +151,29 @@ class IndexViewModel(
     private val sectionsByPath = HashMap<String, List<HomeSection>>()
 
     /** 推荐页的天翼源；未启用时返回 null，由调用方给引导文案而不是空白页 */
-    private fun tv189Source() = CmsSources.byKey("tv189")?.takeIf { it.enabled }
+    private fun tv189Source() = enabledHomeSource("tv189")
+
+    /** 豆瓣 frodo 首页源：只提供发现流，不含播放地址。 */
+    private fun doubanSource() = enabledHomeSource("douban_home")?.takeIf { it.caps.home }
+
+    /** 蓝光4k 首页：由 AhHomeAdapter 按分类现场合成。 */
+    private fun ahHomeSource() = enabledHomeSource("ah_ap2233")?.takeIf { it.caps.home }
+
+    /** 首页选源统一走源覆盖层，不用编译期静态 enabled。 */
+    private fun enabledHomeSource(key: String) = CmsSources.byKey(key)?.takeIf(repo::isSourceEnabled)
 
     /**
-     * 推荐页首选首页源。
+     * 推荐页首选首页源：豆瓣 → 蓝光4k → 天翼视讯。
      *
-     * 首选「蓝光4k」（ah_ap2233）：它的首页由 AhHomeAdapter 按分类现场合成，
-     * 封面与年份完整、版块结构接近 AH 原版。该源未启用或合成失败时，
-     * [fetchHomeFeed] 自动回落到天翼视讯的 jsondata。
+     * 豆瓣提供与 AH 同形的发现流（Banner + 热播宫格 + 四条竖版 rail），
+     * 但只有元信息；蓝光4k / 天翼继续作为内容与播放链的兜底。
      */
-    private fun homeSource() = CmsSources.byKey("ah_ap2233")?.takeIf { it.enabled && it.caps.home }
-        ?: tv189Source()
+    private fun homeSource() = doubanSource() ?: ahHomeSource() ?: tv189Source()
+
+    /** 首页跨源回落链（首选源由调用方另传，这里只给后备）。 */
+    private fun homeFallbackSources() = listOfNotNull(ahHomeSource(), tv189Source())
+
+    private fun providerOf(src: CmsSource) = if (src.protocol == SourceProtocol.Douban) "douban" else "cms"
 
     private data class HomeFeed(
         val source: CmsSource,
@@ -163,8 +185,8 @@ class IndexViewModel(
     /**
      * 拉推荐页首页内容，带一次跨源回落。
      *
-     * 主源 tabs 为空时继续试天翼；有 tabs 但没版块时也继续试天翼，
-     * 只有两边都拿不到任何 tabs 才返回 null。返回值里的 source 是实际生效的源，
+     * 主源 tabs 为空时继续试后备源；有 tabs 但没版块时也继续试后备源，
+     * 只有整条链都拿不到任何 tabs 才返回 null。返回值里的 source 是实际生效的源，
      * 后续缓存 key 与详情预取都以它为准。
      */
     private suspend fun fetchHomeFeed(
@@ -176,7 +198,12 @@ class IndexViewModel(
         var last: HomeFeed? = null
         val start = com.dengying.player.platform.Clock.nowMs()
         var attempt = 0
-        for (src in listOfNotNull(primary, tv189Source()).distinctBy { it.key }) {
+        val chain = (listOf(primary) + homeFallbackSources()).distinctBy { it.key }
+        PlaybackProbe.note(
+            "index-home-chain",
+            "reason=$reason chain=${chain.joinToString(">") { it.key }}",
+        )
+        for (src in chain) {
             attempt++
             val tabsAt = com.dengying.player.platform.Clock.nowMs()
             val tabs = repo.fetchHomeTabs(src, force = force)
@@ -199,6 +226,10 @@ class IndexViewModel(
                 "reason=$reason src=${src.key} attempt=$attempt tabs_ms=$tabsMs " +
                     "sections_ms=$sectionsMs sections=${sections.size} " +
                     "elapsed=${com.dengying.player.platform.Clock.nowMs() - start}",
+            )
+            PlaybackProbe.note(
+                "home-provider",
+                "reason=$reason src=${src.key} provider=${providerOf(src)} sections=${sections.size}",
             )
             if (sections.isNotEmpty()) return feed
         }
@@ -321,11 +352,12 @@ class IndexViewModel(
         items: List<VideoItem>,
         waitForFirstPlayableUrl: Boolean = false,
     ) {
-        val targets = items.asSequence()
-            .filter { it._source != null && it.vod_id > 0 }
-            .filter { detailCache.get(UiDeps.detailCacheKey(it._source!!, it.vod_id)) == null }
-            .take(PREFETCH_DETAIL_MAX)
-            .toList()
+        val targets = selectPrefetchTargets(
+            items = items,
+            detailCache = detailCache,
+            maxCount = PREFETCH_DETAIL_MAX,
+            isSourceEnabled = repo::isSourceEnabled,
+        )
         if (targets.isEmpty()) return
         // 后台刷新换了片单会再调一次本函数：必须先停掉上一轮，否则两轮并行 = 12 个
         // 后台请求抢同一份带宽，恰好拖慢用户正要点的那个详情。
@@ -339,11 +371,11 @@ class IndexViewModel(
             }
             for (it in targets) {
                 val src = CmsSources.byKey(it._source ?: continue) ?: continue
-                if (!src.enabled) continue
+                if (!DetailCacheRules.supportsDetailCache(src) || !repo.isSourceEnabled(src)) continue
                 try {
                     val t0 = com.dengying.player.platform.Clock.nowMs()
                     val d = repo.fetchDetail(src, it.vod_id, it.vod_uri ?: "")
-                    if (d != null) detailCache.put(UiDeps.detailCacheKey(src.key, it.vod_id), d)
+                    if (d != null) putMergedDetailCache(detailCache, src.key, it.vod_id, d)
                     PlaybackProbe.note(
                         "detail-prefetch",
                         "key=${src.key}/${it.vod_id} ok=${d != null}" +
@@ -393,6 +425,7 @@ class IndexViewModel(
             }
             // 无论陈旧与否都后台刷新——反正不阻塞用户，
             // 且"内容变了"是唯一值得替换的条件（见 refreshInBackground）
+            seedDetailCacheInto(detailCache, cached)
             refreshInBackground(idx, seq, cat, forDiscover)
             prefetchDetails(idx, cached, waitForFirstPlayableUrl = forDiscover)
             return
@@ -423,7 +456,9 @@ class IndexViewModel(
                         "index-first-batch",
                         "cat=$cat n=${partial.size} elapsed=${firstBatchAt - t0}",
                     )
+                    seedDetailCacheInto(detailCache, partial)
                     setCat(idx) { it.copy(items = partial, loading = false, errMsg = "") }
+                    prefetchDetails(idx, partial, waitForFirstPlayableUrl = forDiscover)
                 })
                 // 丢弃过期响应（同一分类又发起了更新的请求）
                 if (!isLatest(idx, seq)) return@launch
@@ -435,6 +470,7 @@ class IndexViewModel(
                 )
 
                 if (res.hasData) {
+                    seedDetailCacheInto(detailCache, res.items)
                     setCat(idx) {
                         it.copy(
                             items = res.items,
@@ -496,6 +532,7 @@ class IndexViewModel(
                 if (!res.hasData || res.items.isEmpty()) return@launch
                 val changed = res.items.map { it.vod_id } != state.cat(idx).items.map { it.vod_id }
                 PlaybackProbe.note("index-bg-refresh", "cat=$cat changed=$changed")
+                seedDetailCacheInto(detailCache, res.items)
                 if (changed) {
                     setCat(idx) {
                         it.copy(
@@ -555,6 +592,7 @@ class IndexViewModel(
                     )
                     // 【收起加载条】用户要的是「刷新完成」这个信号，不是「整页拉完」。
                     // 首批够填首屏就先撤加载条，剩余条目继续在后台并入。
+                    seedDetailCacheInto(detailCache, partial)
                     setCat(idx) {
                         it.copy(
                             items = partial,
@@ -565,6 +603,7 @@ class IndexViewModel(
                             loadingMore = false,
                         )
                     }
+                    prefetchDetails(idx, partial)
                 })
                 if (!isLatest(idx, seq)) return@launch
                 PlaybackProbe.note(
@@ -574,6 +613,7 @@ class IndexViewModel(
                         " n=${res.items.size}",
                 )
                 if (res.hasData) {
+                    seedDetailCacheInto(detailCache, res.items)
                     setCat(idx) {
                         it.copy(
                             items = res.items,
@@ -591,6 +631,7 @@ class IndexViewModel(
                         )
                     }
                     cache.put(cat, 1, res.items)
+                    prefetchDetails(idx, res.items)
                 } else {
                     setCat(idx) {
                         it.copy(
@@ -685,6 +726,7 @@ class IndexViewModel(
                     it.copy(
                         homeTabs = feed.tabs,
                         homeTabPath = feed.tab.path,
+                        homeSourceKey = feed.source.key,
                         sections = sections,
                         items = emptyList(),
                         loading = false,
@@ -693,8 +735,10 @@ class IndexViewModel(
                         errMsg = if (sections.isEmpty()) "版块暂时没有内容" else "",
                     )
                 }
+                val recommendItems = sections.flatMap { it.items }
+                seedDetailCacheInto(detailCache, recommendItems)
                 // 版块卡片同样预取详情：推荐页是第一入口，点进去的频次最高
-                prefetchDetails(idx, sections.flatMap { it.items })
+                prefetchDetails(idx, recommendItems)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -721,7 +765,7 @@ class IndexViewModel(
     fun selectHomeTab(idx: Int, tab: HomeTab) {
         val cur = state.cat(idx)
         if (cur.homeTabPath == tab.path) return
-        val src = tv189Source() ?: return
+        val src = enabledHomeSource(cur.homeSourceKey) ?: homeSource() ?: return
         val path = tab.path
         setCat(idx) { it.copy(homeTabPath = path) }
         val cached = sectionsByPath["${src.key}|$path"]
@@ -795,6 +839,7 @@ class IndexViewModel(
                     it.copy(
                         homeTabs = feed.tabs,
                         homeTabPath = feed.tab.path,
+                        homeSourceKey = feed.source.key,
                         sections = sections,
                         errMsg = if (sections.isEmpty()) "版块暂时没有内容" else "",
                         refining = false,
@@ -856,7 +901,7 @@ class IndexViewModel(
         val cat = state.categories[idx]
         val nextPage = s.page + 1
         setCat(idx) { it.copy(loadingMore = true) }
-        viewModelScope.launch {
+        viewModelScope.launch(NetPriority.Background) {
             try {
                 val t0 = com.dengying.player.platform.Clock.nowMs()
                 // 【首批即上屏】翻页同理：子分类一个个落地，凑够门槛就先并进列表，
@@ -923,3 +968,128 @@ class IndexViewModel(
         }
     }
 }
+
+internal fun putMergedDetailCache(
+    detailCache: LruCache<String, VideoItem>,
+    sourceKey: String,
+    vodId: Long,
+    item: VideoItem,
+) {
+    val key = UiDeps.detailCacheKey(sourceKey, vodId)
+    val existing = detailCache.get(key)
+    val merged = DetailCacheRules.mergeForCache(existing, item)
+    if (merged !== existing) {
+        detailCache.put(key, merged)
+    }
+}
+
+/**
+ * 同步将列表/版块中可承接详情的条目播种进 [detailCache]（计划 22 §2 C1）。
+ * 写入经过 [DetailCacheRules.mergeForCache]，不覆盖已有完整剧集的缓存条目。
+ */
+internal fun seedDetailCacheInto(
+    detailCache: LruCache<String, VideoItem>,
+    items: List<VideoItem>,
+) {
+    for (item in items) {
+        val srcKey = item._source ?: continue
+        if (item.vod_id <= 0) continue
+        val src = CmsSources.byKey(srcKey) ?: continue
+        if (!DetailCacheRules.supportsDetailCache(src)) continue
+        putMergedDetailCache(detailCache, srcKey, item.vod_id, item)
+    }
+}
+
+/**
+ * 筛选需要后台预取详情的卡片：排除不承接详情的源（如 `SourceProtocol.Douban`）与停用源，
+ * 并跳过缓存里已有非空 `vod_play_url` 的条目，让真实前 N 张分类卡进入预取。
+ */
+internal fun selectPrefetchTargets(
+    items: List<VideoItem>,
+    detailCache: LruCache<String, VideoItem>,
+    maxCount: Int,
+    isSourceEnabled: (CmsSource) -> Boolean,
+): List<VideoItem> =
+    items.asSequence()
+        .filter { it._source != null && it.vod_id > 0 }
+        .filter { item ->
+            val src = CmsSources.byKey(item._source!!) ?: return@filter false
+            DetailCacheRules.supportsDetailCache(src) && isSourceEnabled(src)
+        }
+        .filter { item ->
+            detailCache.get(UiDeps.detailCacheKey(item._source!!, item.vod_id))
+                ?.vod_play_url.isNullOrBlank()
+        }
+        .take(maxCount)
+        .toList()
+
+/**
+ * 豆瓣首页只有元信息，点开时用同名搜索挑一条可播结果。
+ *
+ * 优先同名正片；搜索里常见的「预告 / 花絮」不当作正片。若只剩预告，
+ * 返回 null 让界面回搜索页，避免把预告片详情当成电影正片。
+ */
+internal fun pickHomeBridgeHit(
+    hits: List<VideoItem>,
+    title: String,
+    year: Int? = null,
+): VideoItem? =
+    pickHomeBridgeHitStrict(hits, title, year) ?: pickHomeBridgeHitByTitle(hits, title)
+internal fun pickHomeBridgeHitStrict(
+    hits: List<VideoItem>,
+    title: String,
+    year: Int? = null,
+): VideoItem? {
+    val wanted = TitleKey.bridgeKey(title, year)
+    val playable =
+        hits.filter {
+            !it.vod_play_url.isNullOrBlank() && !looksLikeTrailer(it.vod_name)
+        }
+    return playable.firstOrNull {
+        // 年份可能只写在片名后缀里（如「信息与职责 2024」），此时 yearOf 为 0；
+        // bridgeKey 已把片名末尾年份折叠进键，故不再单独要求 yearOf > 0。
+        year != null && year > 0 &&
+            TitleKey.bridgeKey(it.vod_name, TitleKey.yearOf(it)) == wanted
+    }
+}
+
+/** 只认精确同名正片；用于跨源搜索提前返回，不能拿近似结果抢跑。 */
+internal fun pickExactPlayable(
+    hits: List<VideoItem>,
+    title: String,
+    year: Int? = null,
+): VideoItem? =
+    pickExactPlayableStrict(hits, title, year) ?: pickHomeBridgeHitByTitle(hits, title)
+internal fun pickExactPlayableStrict(
+    hits: List<VideoItem>,
+    title: String,
+    year: Int? = null,
+): VideoItem? {
+    val wanted = TitleKey.bridgeKey(title, year)
+    return hits.firstOrNull {
+        !it.vod_play_url.isNullOrBlank() &&
+            !looksLikeTrailer(it.vod_name) &&
+            year != null && year > 0 &&
+            TitleKey.bridgeKey(it.vod_name, TitleKey.yearOf(it)) == wanted
+    }
+}
+/** 严格年轮无命中时只按精确片名兜底，不比较年份。 */
+private fun pickHomeBridgeHitByTitle(hits: List<VideoItem>, title: String): VideoItem? {
+    val wanted = TitleKey.bridgeKey(title)
+    return hits.firstOrNull {
+        !it.vod_play_url.isNullOrBlank() &&
+            !looksLikeTrailer(it.vod_name) &&
+            TitleKey.bridgeKey(it.vod_name) == wanted
+    }
+}
+
+internal const val HOME_BRIDGE_TIMEOUT_MS = 4000L
+
+internal val HOME_BRIDGE_FIRST_WAVE =
+    setOf("jyzy", "huyazy", "hhzy", "baofeng", "tv189", "lzi", "ah_wencai", "ah_duboku")
+
+private fun looksLikeTrailer(name: String): Boolean =
+    listOf(
+        "预告", "花絮", "特辑", "解说", "片段", "抢先版", "枪版",
+        "幕后", "彩蛋", "番外", "短片", "第0集", "0集",
+    ).any(name::contains)

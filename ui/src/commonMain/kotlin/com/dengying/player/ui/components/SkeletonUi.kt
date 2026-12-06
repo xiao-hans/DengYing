@@ -170,6 +170,7 @@ fun HomeFeedSkeleton(
     contentMax: Dp = Dp.Infinity,
     heroMax: Dp = Dp.Infinity,
     railCardWidth: Dp = 112.dp,
+    heroWithGrid: Boolean = false,
 ) {
     val block = rememberSkeletonColor()
     LazyColumn(
@@ -178,27 +179,66 @@ fun HomeFeedSkeleton(
         verticalArrangement = Arrangement.spacedBy(16.dp),
         userScrollEnabled = false,
     ) {
-        item(key = "sk-hero") {
-            // Hero 与真实版式一致：超宽屏夹到 900dp 并居中。
-            Box(Modifier.fillMaxWidth(), contentAlignment = androidx.compose.ui.Alignment.Center) {
-                SkeletonBlock(
-                    block,
-                    Modifier
-                        .padding(horizontal = 14.dp)
-                        .widthIn(max = heroMax)
-                        .fillMaxWidth()
-                        .aspectRatio(16f / 9f),
-                    radius = 22.dp,
-                )
+        if (heroWithGrid) {
+            item(key = "sk-hero-grid") {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    SkeletonBlock(
+                        block,
+                        Modifier.weight(0.58f).aspectRatio(16f / 9f),
+                        radius = 22.dp,
+                    )
+                    Column(Modifier.weight(0.42f)) {
+                        SkeletonBlock(block, Modifier.fillMaxWidth(0.55f).height(15.dp), radius = 3.dp)
+                        Spacer(Modifier.height(10.dp))
+                        repeat(3) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                repeat(2) {
+                                    Column(Modifier.weight(1f)) {
+                                        SkeletonBlock(block, Modifier.fillMaxWidth().aspectRatio(16f / 9f), radius = 16.dp)
+                                        SkeletonBlock(
+                                            block,
+                                            Modifier.fillMaxWidth(0.8f).padding(top = 6.dp).height(11.dp),
+                                            radius = 3.dp,
+                                        )
+                                        SkeletonBlock(
+                                            block,
+                                            Modifier.fillMaxWidth(0.45f).padding(top = 4.dp).height(9.dp),
+                                            radius = 3.dp,
+                                        )
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(10.dp))
+                        }
+                    }
+                }
             }
-        }
-        items(2) { _ ->
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                repeat(columns) {
-                    SkeletonBlock(block, Modifier.weight(1f).height(128.dp), radius = 16.dp)
+        } else {
+            item(key = "sk-hero") {
+                // Hero 与真实版式一致：超宽屏夹到 900dp 并居中。
+                Box(Modifier.fillMaxWidth(), contentAlignment = androidx.compose.ui.Alignment.Center) {
+                    SkeletonBlock(
+                        block,
+                        Modifier
+                            .padding(horizontal = 14.dp)
+                            .widthIn(max = heroMax)
+                            .fillMaxWidth()
+                            .aspectRatio(16f / 9f),
+                        radius = 22.dp,
+                    )
+                }
+            }
+            items(2) { _ ->
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    repeat(columns) {
+                        SkeletonBlock(block, Modifier.weight(1f).height(128.dp), radius = 16.dp)
+                    }
                 }
             }
         }

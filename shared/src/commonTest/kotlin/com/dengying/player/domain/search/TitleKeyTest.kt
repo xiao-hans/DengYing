@@ -129,4 +129,53 @@ class TitleKeyTest {
         // 规范化只碰空白/引号/全半角/大小写，不改动文字内容
         assertEquals(TitleKey.normalizeTitle("《东京热》"), "东京热")
     }
+
+    @Test
+    fun `bridge_key_folds_punctuation_season_and_year_suffix`() {
+        assertEquals(
+            TitleKey.bridgeKey("名侦探柯南：万圣节的新娘", null),
+            TitleKey.bridgeKey("名侦探柯南 万圣节的新娘", null),
+        )
+        assertEquals(
+            TitleKey.bridgeKey("目击者约瑟芬 第一季", null),
+            TitleKey.bridgeKey("目击者约瑟芬", null),
+        )
+        assertEquals(
+            TitleKey.bridgeKey("信息与职责 2019", null),
+            TitleKey.bridgeKey("信息与职责", 2019),
+        )
+    }
+
+    @Test
+    fun bridge_key_year_absent_renders_dash() {
+        val absent = TitleKey.bridgeKey("可能的爱", null)
+        val year2026 = TitleKey.bridgeKey("可能的爱", 2026)
+        assertEquals("可能的爱\u0001-", absent)
+        assertEquals("可能的爱\u00012026", year2026)
+        assertNotEquals(absent, year2026)
+    }
+
+    @Test
+    fun canonical_folding_still_separates_years() {
+        assertNotEquals(
+            TitleKey.ofRaw("复仇联盟", "2012"),
+            TitleKey.ofRaw("复仇联盟", "2019"),
+        )
+    }
+
+    @Test
+    fun `canonical_key_keeps_existing_title_contract`() {
+        assertNotEquals(
+            TitleKey.ofRaw("庆余年 第二季", "2019"),
+            TitleKey.ofRaw("庆余年第二季", "2019"),
+        )
+        assertEquals(
+            TitleKey.bridgeKey("庆余年 第二季", 2019),
+            TitleKey.bridgeKey("庆余年第二季", 2019),
+        )
+        assertNotEquals(
+            TitleKey.ofRaw("复仇者联盟", "2012"),
+            TitleKey.ofRaw("复仇者联盟", "2019"),
+        )
+    }
 }

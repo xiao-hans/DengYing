@@ -72,6 +72,7 @@ import androidx.compose.ui.unit.dp
 import com.dengying.player.core.CmsSources
 import com.dengying.player.core.DiscoverItem
 import com.dengying.player.core.VideoItem
+import com.dengying.player.domain.search.TitleKey
 import com.dengying.player.data.net.HlsUtil
 import com.dengying.player.player.PlayerEngine
 import com.dengying.player.ui.UiDepsHolder
@@ -243,6 +244,16 @@ fun IndexScreen(
         androidx.compose.foundation.pager
             .rememberPagerState { 4 }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
+
+    fun detailRoute(v: VideoItem) =
+        Routes.detail(
+            vodId = v.vod_id,
+            source = v._source ?: "",
+            name = v.vod_name,
+            pic = v.vod_pic,
+            vodUri = v.vod_uri ?: "",
+            year = TitleKey.yearOf(v),
+        )
     // 首页下拉刷新的转圈要画在玻璃顶栏之上，而顶栏在 GlassPage 的 overlay 层，
     // 所以 state 提到外层，由首页那一页的下拉手势写入、overlay 读取。
     // 必须在这里 remember：手势只会更新它拿到的那一个 state，换一个实例 overlay 就永远读到 0。
@@ -392,7 +403,7 @@ fun IndexScreen(
                                 cs = cs,
                                 topPadding = topPad,
                                 bottomPadding = bottomReserve,
-                                onOpenDetail = onOpenDetail,
+                                onOpen = { v -> onOpenDetail(detailRoute(v)) },
                                 onRetry = { vm.loadData(0) },
                                 state = listState,
                                 columns = spec.feedColumns,
@@ -400,6 +411,7 @@ fun IndexScreen(
                                 contentMax = contentMax,
                                 heroMax = heroMax,
                                 railCardWidth = spec.railCardDp.dp,
+                                heroWithGrid = spec.homeSplitPanes,
                             )
                         }
                     }
@@ -650,7 +662,7 @@ private const val DISCOVER_MAX_WIDTH_DP = 720f
  * 「推荐」页：首页版块流（FR-612）。
  *
  * 【形态】对齐 AH 首页：Banner 轮播 → 热播双列宫格 → 分类横滑 rail。
- * 数据由 AhHomeAdapter 从 ah_ap2233 现场合成，失败时回落到 tv189 jsondata。
+ * 数据优先来自豆瓣，失败时依次回落到 AH 和 tv189。
  * 结构见 [HomeFeedView]；v5 起首页不放频道 chips（用户明确要求）。
  *
  * 【与聚合分类页互不干扰】此页吃 [IndexViewModel.CatState.sections]（结构化
@@ -661,7 +673,7 @@ private fun RecommendPage(
     cs: IndexViewModel.CatState,
     topPadding: Dp,
     bottomPadding: Dp,
-    onOpenDetail: (String) -> Unit,
+    onOpen: (VideoItem) -> Unit,
     onRetry: () -> Unit,
     state: androidx.compose.foundation.lazy.LazyListState,
     columns: Int,
@@ -669,6 +681,7 @@ private fun RecommendPage(
     contentMax: Dp,
     heroMax: Dp,
     railCardWidth: Dp,
+    heroWithGrid: Boolean,
 ) {
     when {
         // 首拉中：骨架与真实版块同尺寸，避免加载完成时跳动
@@ -681,6 +694,7 @@ private fun RecommendPage(
                 contentMax = contentMax,
                 heroMax = heroMax,
                 railCardWidth = railCardWidth,
+                heroWithGrid = heroWithGrid,
             )
         }
 
@@ -723,17 +737,8 @@ private fun RecommendPage(
                 contentMax = contentMax,
                 heroMax = heroMax,
                 railCardWidth = railCardWidth,
-                onOpen = { v ->
-                    onOpenDetail(
-                        Routes.detail(
-                            vodId = v.vod_id,
-                            source = v._source ?: "",
-                            name = v.vod_name,
-                            pic = v.vod_pic,
-                            vodUri = v.vod_uri ?: "",
-                        ),
-                    )
-                },
+                heroWithGrid = heroWithGrid,
+                onOpen = onOpen,
             )
         }
     }
@@ -798,11 +803,14 @@ private fun PageContent(
                 if (!cs.hasMore) return@LaunchedEffect
                 androidx.compose.runtime
                     .snapshotFlow {
-                        state.layoutInfo.visibleItemsInfo
-                            .lastOrNull()
-                            ?.index ?: -1
-                    }.collect { last ->
-                        if (last >= cs.items.size - 6 && !cs.loading) onNearEnd()
+                        val last =
+                            state.layoutInfo.visibleItemsInfo
+                                .lastOrNull()
+                                ?.index ?: -1
+                        val scrolled = state.firstVisibleItemIndex > 0 || state.firstVisibleItemScrollOffset > 0
+                        last to scrolled
+                    }.collect { (last, scrolled) ->
+                        if (scrolled && last >= cs.items.size - 6 && !cs.loading && !cs.loadingMore) onNearEnd()
                     }
             }
             androidx.compose.foundation.lazy.grid.LazyVerticalGrid(
@@ -827,6 +835,7 @@ private fun PageContent(
                                 name = cs.items[i].vod_name ?: "",
                                 pic = cs.items[i].vod_pic ?: "",
                                 vodUri = cs.items[i].vod_uri ?: "",
+                                year = TitleKey.yearOf(cs.items[i]),
                             ),
                         )
                     })
@@ -837,14 +846,25 @@ private fun PageContent(
                             modifier =
                                 Modifier
                                     .fillMaxWidth()
-                                    .padding(vertical = 12.dp),
+                                    .padding(vertical = 14.dp),
                             contentAlignment = Alignment.Center,
                         ) {
-                            if (cs.loading) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.height(16.dp),
-                                    strokeWidth = 2.dp,
-                                )
+                            if (cs.loadingMore) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = Palette.TextSecondary,
+                                    )
+                                    Text(
+                                        text = "正在加载更多…",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = Palette.TextSecondary,
+                                    )
+                                }
                             }
                         }
                     }
@@ -1372,8 +1392,8 @@ private fun DiscoverPane(
     // 预热 3 张。旧实现固定预热下标 0..2：首屏中心卡排在其后时，预热组先抢走
     // Semaphore(2) 的两个许可，中心项反而最后就绪（真机 probe net-queue）。
     // 仍限 2 并发、不新增出网配额。
-    LaunchedEffect(feedKey, feed.size >= 3) {
-        if (feed.size < 3) return@LaunchedEffect
+    LaunchedEffect(feedKey, feed.size >= 3, active) {
+        if (!active || feed.size < 3) return@LaunchedEffect
         val center = snapshotFlow { playingIdx }.first { it >= 0 }
         (0 until feed.size)
             .filter { it != center }
@@ -1382,11 +1402,14 @@ private fun DiscoverPane(
             .forEach { idx ->
                 if (resolved[idx] == null && idx !in inFlight) {
                     inFlight.add(idx)
-                    launch {
-                        resolveSlots.withPermit {
-                            resolved[idx] = resolveChainOf(idx) ?: Triple("", "", false)
+                    launch(com.dengying.player.data.net.NetPriority.Background) {
+                        try {
+                            resolveSlots.withPermit {
+                                resolved[idx] = resolveChainOf(idx) ?: Triple("", "", false)
+                            }
+                        } finally {
+                            inFlight.remove(idx)
                         }
-                        inFlight.remove(idx)
                     }
                 }
             }
@@ -1395,8 +1418,8 @@ private fun DiscoverPane(
     // 【可见即解析】v5.4 核心：别等中心项落定才开始解析——跨源兜底一条就要
     // 1-3s，落定再解析用户要干等 10s（实测 probe：net-queue 排队 5.5s）。
     // 可见项（一屏 ~2.5 部）提前全链解析，中心项落定时结果多半已在袋里 → 即刻起播。
-    LaunchedEffect(feedKey, feed.isNotEmpty()) {
-        if (feed.isEmpty()) return@LaunchedEffect
+    LaunchedEffect(feedKey, feed.isNotEmpty(), active) {
+        if (!active || feed.isEmpty()) return@LaunchedEffect
         snapshotFlow {
             listState.layoutInfo.visibleItemsInfo
                 .map { it.index }
@@ -1419,11 +1442,14 @@ private fun DiscoverPane(
                     if (idx < feed.size && resolved[idx] == null && idx !in inFlight) {
                         inFlight.add(idx)
                         launch {
-                            resolveSlots.withPermit {
-                                val r = resolveChainOf(idx)
-                                resolved[idx] = r ?: Triple("", "", false)
+                            try {
+                                resolveSlots.withPermit {
+                                    val r = resolveChainOf(idx)
+                                    resolved[idx] = r ?: Triple("", "", false)
+                                }
+                            } finally {
+                                inFlight.remove(idx)
                             }
-                            inFlight.remove(idx)
                         }
                     }
                 }

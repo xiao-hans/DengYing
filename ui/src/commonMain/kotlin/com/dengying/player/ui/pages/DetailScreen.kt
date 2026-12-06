@@ -29,7 +29,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -119,6 +118,8 @@ fun DetailScreen(
     autoPlay: Boolean,
     /** 发现页平滑交接：已播位置（ms）。-1 = 无交接。 */
     startAtMs: Long = -1L,
+    /** 豆瓣首页卡年份；0 = 未提供。只参与桥接匹配，不进 VM key。 */
+    year: Int = 0,
     onBack: () -> Unit,
     onOpenPlayer: (String) -> Unit,
     /**
@@ -157,6 +158,7 @@ fun DetailScreen(
             resumeEpisode = resumeEpisode,
             autoPlayRequested = autoPlay,
             handoffStartAtMs = startAtMs,
+            bridgeYear = year,
             repo = deps.sources,
             store = deps.store,
             engineHost = deps.engineHost,
@@ -497,9 +499,6 @@ fun DetailScreen(
                         .padding(if (adaptiveSpec.detailTwoPane) AdaptiveSpec.DETAIL_OUTER_MARGIN_DP.dp else 0.dp),
                 ) {
                     SkeletonInfoBlock(name = name, pic = pic)
-                }
-                Box(Modifier.fillMaxWidth().padding(top = 24.dp), Alignment.Center) {
-                    CircularProgressIndicator(color = Palette.Brand, strokeWidth = 3.dp)
                 }
             }
 

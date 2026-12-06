@@ -9,6 +9,11 @@ interface VideoItem {
   id: number;
   name: string;
   pic: string;
+  picLand: string;
+  subtitle: string;
+  rating: string;
+  genre: string;
+  badge: string;
   remarks: string;
   year: string;
   area: string;
