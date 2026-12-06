@@ -73,8 +73,8 @@ harmony/  鸿蒙壳工程（DevEco Studio / hvigor），不参与 Gradle 构建
 
 ## 当前状态
 
-当前版本 **1.4.3 / 1000403**（Android / iOS / 鸿蒙三端版本声明一致）。
+当前版本 **1.5.0 / 1000500**（Android / iOS / 鸿蒙三端版本声明一致）。
 
-- **Android**：功能完整（搜索 / 详情 / 播放 / 收藏 / 历史 / GMS 投屏），Release APK 可构建；`:shared:jvmTest` 718 例、`:shared:testDebugUnitTest` 173 例、`:ui:testDebugUnitTest` 88 例、`:app:testDebugUnitTest` 41 例全绿（2026-11-24 实测）。响应式布局重做、全屏选集抽屉与底栏重排后，2026-11-27 实测 `:ui:testDebugUnitTest`、`:ui:compileDebugKotlinAndroid`、`:app:assembleDebug` 均构建成功；`EpisodePanelTest` 4 例全绿。同日根据用户截图反馈修正全屏三键尺寸，并让全屏顶栏/控制栏铺满屏幕宽度、贴住左右边缘；MuMu 国内版模拟器完成 Compact/Medium/Wide 与全屏控件布局检查，新增抽屉的真机交互、物理平板与 640dp 横屏布局未验证。
-- **iOS**：已并入本工程，Windows 侧仅验证 klib 编译；framework 链接、Xcode 构建、模拟器与真机运行未验证，需 macOS。
-- **鸿蒙**：编译、链接、`.so` 导出、HAP 安装启动已打通；首页分类与搜索经 NAPI 接入并实测。详情、播放、收藏、发现/排行尚未接入，Compose 业务首帧仍未上屏，当前运行的是 NAPI 探针页。
+- **Android**：功能完整（豆瓣首页、跨源桥接、六分类与详情秒开、搜索、播放、收藏、历史、离线下载、GMS 投屏），Release APK 已用固定证书构建；2026-12-06 实测 `:shared:jvmTest` 777 例、`:shared:testDebugUnitTest` 181 例、`:ui:testDebugUnitTest` 158 例、`:app:testDebugUnitTest` 41 例全绿，`:app:assembleRelease` 成功；MuMu 模拟器与物理真机 vivo V2419A 完成首页、分类秒开、播放源并发首包与内嵌全片起播验证（GMS 投屏链路与 Release 包现场运行未单独验证）。
+- **iOS**：已并入本工程，Windows 侧验证 `:ui:compileKotlinIosArm64` 与 `:ui:compileKotlinIosSimulatorArm64`（klib 级编译）通过；framework 链接、Xcode 构建、模拟器与真机运行未验证，需 macOS。
+- **鸿蒙**：`:ui:linkDebugSharedOhosX64` 与 `:ui:linkDebugSharedOhosArm64` 链接通过，可打未签名 HAP；首页分类与搜索经 NAPI 接入并实测，详情、播放、收藏、发现/排行尚未接入 ArkTS 壳，当前运行的是 NAPI 探针页。
