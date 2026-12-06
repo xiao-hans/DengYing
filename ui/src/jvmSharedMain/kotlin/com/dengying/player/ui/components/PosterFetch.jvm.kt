@@ -31,9 +31,11 @@ actual object PosterFetch {
         var conn: HttpURLConnection? = null
         try {
             conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 8000
+                connectTimeout = 6000
                 readTimeout = 8000
                 instanceFollowRedirects = true
+                // 配合应用启动安装的 HttpResponseCache 复用图床磁盘缓存；API 侧 HttpTransport 已显式 useCaches = false
+                useCaches = true
                 setRequestProperty(
                     "User-Agent",
                     "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36",

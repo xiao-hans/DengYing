@@ -30,6 +30,8 @@ import androidx.compose.material3.Text
 import androidx.compose.ui.graphics.Color
 import com.dengying.player.platform.PlatformLock
 import com.dengying.player.ui.theme.Palette
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * 内存缓存上限。海报是可重建的派生数据，磁盘缓存要处理失效与容量，收益不抵复杂度。
@@ -102,14 +104,18 @@ private object PosterCache {
  * 豆瓣图床不受影响（全程 80–92 ms），说明这是源站图床的特性，不是我们的调度问题。
  * 海报是装饰性资源，一点可接受，一屏首图晚 1.3 秒不可接受。
  */
-private const val POSTER_CONCURRENCY = 3
+private const val POSTER_PER_HOST_CONCURRENCY = 3
+private const val POSTER_GLOBAL_CONCURRENCY = 9
 
 /**
- * 单飞去重 + 并发限流 + 缓存回填。
+ * 单飞去重 + 按域名与全局并发限流 + 缓存回填。
  *
  * 调度语义整体在 [PosterLoader]（那里可测），本文件只负责「先查缓存、没有再取」。
  */
-private val loader = PosterLoader<ImageBitmap>(POSTER_CONCURRENCY) { url ->
+private val loader = PosterLoader<ImageBitmap>(
+    concurrency = POSTER_GLOBAL_CONCURRENCY,
+    perHostConcurrency = POSTER_PER_HOST_CONCURRENCY,
+) { url ->
     fetchAndDecode(url)?.also { PosterCache.put(url, it) }
 }
 
@@ -136,7 +142,7 @@ private suspend fun fetchAndDecode(url: String): ImageBitmap? {
             ?: if (url.startsWith("https://")) PosterFetch.fetch("http://" + url.substring(8)) else null
         if (bytes == null || bytes.isEmpty()) return null
 
-        val image = PosterDecoder.decode(bytes) ?: return null
+        val image = withContext(Dispatchers.Default) { PosterDecoder.decode(bytes) } ?: return null
         return image
     } catch (e: Exception) {
         // 单张海报失败不影响整屏：显示占位即可
@@ -175,16 +181,6 @@ fun Poster(
         }
     }
 
-    val breathing by rememberInfiniteTransition(label = "poster-loading").animateFloat(
-        initialValue = 0.35f,
-        targetValue = 0.75f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(900),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "poster-loading-alpha",
-    )
-
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(cornerRadius.dp)),
@@ -199,11 +195,26 @@ fun Poster(
                 modifier = Modifier.fillMaxSize(),
             )
             url.isEmpty() || failed -> PosterFallback(title = title)
-            else -> Box(
-                Modifier.fillMaxSize().background(Palette.TextSecondary.copy(alpha = breathing * 0.32f)),
-            )
+            else -> PosterLoadingPlaceholder()
         }
     }
+}
+
+/** 仅在海报下载期间运行呼吸动画，图片就绪后不再空转每帧重组。 */
+@Composable
+private fun PosterLoadingPlaceholder() {
+    val breathing by rememberInfiniteTransition(label = "poster-loading").animateFloat(
+        initialValue = 0.35f,
+        targetValue = 0.75f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(900),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "poster-loading-alpha",
+    )
+    Box(
+        Modifier.fillMaxSize().background(Palette.TextSecondary.copy(alpha = breathing * 0.32f)),
+    )
 }
 
 @Composable

@@ -156,4 +156,106 @@ class PosterLoaderTest {
         assertEquals("bytes-of-ok.png", loader.load("ok.png"), "一张失败不应影响后续下载")
         kotlin.test.assertTrue(failed.isFailure || failed.getOrNull() == null)
     }
+
+    @Test
+    fun `单域名不超 perHostConcurrency，多域名可并行达全局上限`() = runTest {
+        val perHostLimit = 2
+        val globalLimit = 6
+        var globalRunning = 0
+        var maxGlobalSeen = 0
+        val hostRunning = HashMap<String, Int>()
+        val maxHostSeen = HashMap<String, Int>()
+        val barrier = CompletableDeferred<Unit>()
+        var entered = 0
+        val reachedGlobal = CompletableDeferred<Unit>()
+
+        val loader = PosterLoader<String>(
+            concurrency = globalLimit,
+            perHostConcurrency = perHostLimit,
+        ) { url ->
+            val host = posterHost(url)
+            globalRunning++
+            maxGlobalSeen = maxOf(maxGlobalSeen, globalRunning)
+            val hr = (hostRunning[host] ?: 0) + 1
+            hostRunning[host] = hr
+            maxHostSeen[host] = maxOf(maxHostSeen[host] ?: 0, hr)
+            entered++
+            if (entered >= globalLimit) reachedGlobal.complete(Unit)
+            barrier.await()
+            hostRunning[host] = (hostRunning[host] ?: 1) - 1
+            globalRunning--
+            url
+        }
+
+        val jobs = listOf("a.example", "b.example", "c.example").flatMap { host ->
+            (1..4).map { i -> async { loader.load("https://$host/$i.jpg") } }
+        }
+        reachedGlobal.await()
+        barrier.complete(Unit)
+        jobs.awaitAll()
+
+        assertEquals(globalLimit, maxGlobalSeen, "多域名总并发应能达到全局上限")
+        for (host in listOf("a.example", "b.example", "c.example")) {
+            assertEquals(perHostLimit, maxHostSeen[host], "单域名 $host 不应超过每域并发上限")
+        }
+    }
+
+    @Test
+    fun `慢域名只占每域上限不会饿死快域名`() = runTest {
+        val slowStarted = CompletableDeferred<Unit>()
+        var slowActive = 0
+        val releaseSlow = CompletableDeferred<Unit>()
+        val loader = PosterLoader<String>(
+            concurrency = 6,
+            perHostConcurrency = 2,
+        ) { url ->
+            if (posterHost(url) == "slow.example") {
+                slowActive++
+                if (slowActive == 2) slowStarted.complete(Unit)
+                releaseSlow.await()
+            }
+            "ok-$url"
+        }
+
+        val slowJobs = (1..5).map { i -> async { loader.load("https://slow.example/$i.jpg") } }
+        slowStarted.await()
+
+        val fastResults = (1..3).map { i -> async { loader.load("https://fast.example/$i.jpg") } }.awaitAll()
+        assertEquals(
+            listOf(
+                "ok-https://fast.example/1.jpg",
+                "ok-https://fast.example/2.jpg",
+                "ok-https://fast.example/3.jpg",
+            ),
+            fastResults,
+        )
+
+        releaseSlow.complete(Unit)
+        slowJobs.awaitAll()
+    }
+
+    @Test
+    fun `单域名请求取消后同时释放域名与全局许可`() = runTest {
+        val started = CompletableDeferred<Unit>()
+        val loader = PosterLoader<String>(
+            concurrency = 4,
+            perHostConcurrency = 1,
+        ) { url ->
+            if (url.endsWith("/stuck.jpg")) {
+                started.complete(Unit)
+                CompletableDeferred<Unit>().await()
+            }
+            "ok-$url"
+        }
+
+        val stuck = async { loader.load("https://img.example/stuck.jpg") }
+        started.await()
+        stuck.cancel()
+        yield()
+
+        assertEquals(
+            "ok-https://img.example/next.jpg",
+            loader.load("https://img.example/next.jpg"),
+        )
+    }
 }

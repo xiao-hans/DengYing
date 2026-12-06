@@ -24,12 +24,17 @@ import kotlinx.coroutines.sync.withPermit
  * - 下载者协程被取消时，等待者不会永远挂起（见 `finally` 里的兜底 `complete`）。
  */
 internal class PosterLoader<T : Any>(
-    /** 并发上限：同时在飞的下载数 */
-    concurrency: Int,
+    /** 全局并发上限：同时在飞的下载总数 */
+    private val concurrency: Int,
+    /** 单域名并发上限：防止同一图床在服务端排队，默认等于全局上限 */
+    private val perHostConcurrency: Int = concurrency,
     /** 真正取数据；失败返回 null，不得抛异常 */
     private val decode: suspend (String) -> T?,
 ) {
     private val semaphore = Semaphore(concurrency)
+
+    /** 按域名分桶的信号量，避免单图床排队同时也不挤占全局名额 */
+    private val hostSemaphores = HashMap<String, Semaphore>()
 
     /** 正在下载的 URL（避免同一张图被多个 Composable 同时拉） */
     private val inflight = HashSet<String>()
@@ -42,6 +47,15 @@ internal class PosterLoader<T : Any>(
      * 但**不能**和 `semaphore` 的等待混在一起（否则一次慢下载会卡住别的 URL 的登记）。
      */
     private val lock = PlatformLock()
+
+    private fun hostSemaphoreFor(url: String): Semaphore? {
+        if (perHostConcurrency >= concurrency) return null
+        val host = posterHost(url)
+        if (host.isEmpty()) return null
+        return lock.withLock {
+            hostSemaphores.getOrPut(host) { Semaphore(perHostConcurrency) }
+        }
+    }
 
     /**
      * 取一张图。
@@ -69,7 +83,15 @@ internal class PosterLoader<T : Any>(
         }
 
         try {
-            val value = semaphore.withPermit { decode(url) }
+            // 先拿域名许可再拿全局许可，防止慢域名把全局名额占满导致其他域名饿死
+            val hostSem = hostSemaphoreFor(url)
+            val value = if (hostSem != null) {
+                hostSem.withPermit {
+                    semaphore.withPermit { decode(url) }
+                }
+            } else {
+                semaphore.withPermit { decode(url) }
+            }
             mine.complete(value)
             return value
         } finally {
@@ -84,4 +106,11 @@ internal class PosterLoader<T : Any>(
             }
         }
     }
+}
+
+/** 提取海报 URL 的小写主机名，供单域名并发分桶使用。 */
+internal fun posterHost(url: String): String {
+    val afterScheme = url.substringAfter("://", "")
+    if (afterScheme.isEmpty()) return ""
+    return afterScheme.substringBefore('/').substringBefore('?').substringBefore('#').lowercase()
 }

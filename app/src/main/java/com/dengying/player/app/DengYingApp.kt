@@ -99,6 +99,21 @@ class DengYingApp : Application(), UiDeps {
         super.onCreate()
         instance = this
 
+        // 扩充 HttpURLConnection 空闲连接池（默认仅 5 槽，后台补齐 12+ 个 API 域会把图床 Keep-Alive 挤掉）
+        if (System.getProperty("http.maxConnections").isNullOrBlank()) {
+            System.setProperty("http.maxConnections", "24")
+        }
+        // 原生 HTTP 磁盘缓存：图床海报返回 Cache-Control: max-age=604800, immutable；
+        // API 侧 HttpTransport 已显式 useCaches = false，不会串用。
+        runCatching {
+            if (android.net.http.HttpResponseCache.getInstalled() == null) {
+                android.net.http.HttpResponseCache.install(
+                    java.io.File(cacheDir, "poster_http"),
+                    32L * 1024L * 1024L,
+                )
+            }
+        }
+
         // 播放链路探针：写应用私有目录。**不依赖日志**——实测 vivo 会全量过滤
         // 本应用日志，排查时读不到任何自打日志。
         com.dengying.player.player.PlaybackProbe.init(filesDir.absolutePath)
