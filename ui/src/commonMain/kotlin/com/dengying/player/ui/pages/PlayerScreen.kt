@@ -29,6 +29,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.dengying.player.playback.cast.CastDevice
 import com.dengying.player.ui.components.InlinePlayer
 import com.dengying.player.ui.layout.LocalAdaptiveSpec
 import com.dengying.player.ui.platform.PlatformBackHandler
@@ -147,6 +148,19 @@ fun PlayerScreen(
                     .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
                     .padding(horizontal = 12.dp, vertical = 7.dp),
             )
+        } else if (s.castMsg.isNotEmpty() && s.errMsg.isEmpty() && !s.showCastSheet) {
+            // 投屏失败或源不可投时，理由必须落在屏幕上。
+            // 上游只把结果写进 castMsg、没有消费者，界面上就是「点投屏没任何反应」。
+            Text(
+                text = s.castMsg,
+                style = MaterialTheme.typography.labelMedium,
+                color = Color.White,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 24.dp)
+                    .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+            )
         }
 
         if (s.errMsg.isEmpty()) {
@@ -193,6 +207,20 @@ fun PlayerScreen(
                 modifier = Modifier.fillMaxSize(),
             )
         }
+
+        // 面板必须放在 InlinePlayer 之后：Box 里后画的在上层。
+        // 放在前面会被全屏视频层整个盖住——状态正确、日志正常，屏幕上却什么都没有。
+        if (s.showCastSheet) {
+            CastDeviceSheet(
+                devices = s.castDevices,
+                message = s.castMsg,
+                discoveryTimedOut = s.castDiscoveryTimedOut,
+                onSelect = { vm.onCastDeviceSelected(it) },
+                onRetry = { vm.onCastClick() },
+                onDismiss = { vm.dismissCastSheet() },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
     }
 }
 
@@ -205,5 +233,123 @@ private fun ActionChip(text: String, onClick: () -> Unit) {
             .padding(horizontal = 20.dp, vertical = 10.dp),
     ) {
         Text(text = text, style = MaterialTheme.typography.bodyMedium, color = Color.White)
+    }
+}
+
+/**
+ * 投屏设备选择面板（FR-420）。
+ *
+ * ## 为什么必须补这块
+ *
+ * `PlayerViewModel` 里 `onCastClick / onCastDeviceSelected / dismissCastSheet` 与
+ * `showCastSheet / castDevices` 这套状态机一直存在，但**上游从未渲染过它** ——
+ * 点「投屏」只是把状态置成"搜索中"，界面上什么都没出现，用户看到的就是"点了没反应"。
+ * 没有这个面板，任何通道（Google Cast / DLNA）都不可能选中设备。
+ *
+ * ## 交互口径
+ *
+ *  - 空列表 == 正在搜索：给一句「正在搜索设备…」和同 Wi-Fi 的提示，而不是一片空白；
+ *  - 空列表 + [discoveryTimedOut] == 搜完了也没结果：换成终态「未找到投屏设备」，
+ *    并给出下一步动作（确认电视的投屏开关，再点「重新搜索」）。没有这一档时，
+ *    「电视没开」「不在同一网络」这两种最常见的情形都只能看到一个不会自己结束的转圈文案；
+ *  - 有设备：点一行即 `onCastDeviceSelected`，会话建立后由 ViewModel 关掉面板；
+ *  - 右上「重新搜索」重启一轮发现；「关闭」只收起面板，不结束已建立的会话。
+ */
+@Composable
+private fun CastDeviceSheet(
+    devices: List<CastDevice>,
+    message: String,
+    discoveryTimedOut: Boolean,
+    onSelect: (String) -> Unit,
+    onRetry: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier.background(Color.Black.copy(alpha = 0.72f)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            modifier = Modifier
+                .widthIn(max = 420.dp)
+                .background(Color(0xFF1B1B1F), RoundedCornerShape(18.dp))
+                .padding(horizontal = 20.dp, vertical = 18.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "选择投屏设备",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Color.White,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = "关闭",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = Color.White.copy(alpha = 0.65f),
+                    modifier = Modifier
+                        .clickable(onClick = onDismiss)
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                )
+            }
+
+            if (devices.isEmpty()) {
+                Text(
+                    // 【不能永远停在「正在搜索」】超时后必须换成终态，否则用户无法区分
+                    // 「还在搜」和「这台电视根本搜不到」，只能一直盯着一个不会结束的提示。
+                    text = if (discoveryTimedOut) "未找到投屏设备" else "正在搜索设备…",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Color.White,
+                    modifier = Modifier.padding(top = 16.dp),
+                )
+                Text(
+                    text = "请确保手机与电视连接在同一个 Wi-Fi",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color.White.copy(alpha = 0.6f),
+                    modifier = Modifier.padding(top = 6.dp),
+                )
+                if (discoveryTimedOut) {
+                    Text(
+                        text = "确认电视已开启投屏/多屏互动功能后点『重新搜索』",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color.White.copy(alpha = 0.6f),
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
+            } else {
+                Column(modifier = Modifier.padding(top = 10.dp)) {
+                    devices.forEach { device ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onSelect(device.id) }
+                                .padding(vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = device.name,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (message.isNotEmpty()) {
+                Text(
+                    text = message,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color.White.copy(alpha = 0.75f),
+                    modifier = Modifier.padding(top = 10.dp),
+                )
+            }
+
+            Row(modifier = Modifier.padding(top = 14.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                ActionChip("重新搜索") { onRetry() }
+                ActionChip("关闭") { onDismiss() }
+            }
+        }
     }
 }
