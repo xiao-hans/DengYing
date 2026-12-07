@@ -191,4 +191,10 @@ android {
     buildFeatures {
         buildConfig = false
     }
+
+    testOptions {
+        // androidUnitTest 里跑的是 `PlayerViewModelCastTest` 这类纯状态机用例：
+        // 走得到 `android.util.Log` 等桩方法时返回默认值即可，不需要真 Android 运行时。
+        unitTests.isReturnDefaultValues = true
+    }
 }

@@ -7,7 +7,7 @@ A local video player with no ads, no account, and no tracking — one Kotlin cod
 ## 功能
 
 - 无广告、无账号、无埋点，本地播放
-- 搜索、详情、播放、收藏、历史、投屏（Android）
+- 搜索、详情、播放、收藏、历史、投屏（Android：DLNA + Google Cast）
 - 一套代码三端共用：Android 出 APK，iOS 出 framework，鸿蒙出 native 库
 
 ## 快速开始
@@ -23,7 +23,7 @@ A local video player with no ads, no account, and no tracking — one Kotlin cod
 
 | target | 产物 | 壳 |
 |---|---|---|
-| `androidTarget` | `app-debug.apk` | `app/`（Activity、ExoPlayer 装配、投屏） |
+| `androidTarget` | `app-debug.apk` | `app/`（Activity、ExoPlayer 装配、DLNA / GMS 投屏） |
 | `iosArm64` / `iosSimulatorArm64` | `DengYing.framework` | `iosApp/`（SwiftUI + Xcode） |
 | `ohosArm64` / `ohosX64` | `libdengyui.so` | `harmony/`（ArkTS + DevEco/hvigor） |
 
@@ -60,7 +60,7 @@ export DEVECO_SDK_HOME="D:/DevEco Studio/sdk"
 ## 项目结构
 
 ```
-app/      Android 壳：Activity、ExoPlayer 装配、GMS 投屏
+app/      Android 壳：Activity、ExoPlayer 装配、DLNA / GMS 投屏
 shared/   跨平台逻辑：core / domain / data / player / platform
 ui/       跨平台 Compose UI：pages / components / navigation / theme / viewmodel
 iosApp/   iOS 壳工程（Xcode），Run Script 调 :ui:embedAndSignAppleFrameworkForXcode
@@ -75,6 +75,8 @@ harmony/  鸿蒙壳工程（DevEco Studio / hvigor），不参与 Gradle 构建
 
 当前版本 **1.5.0 / 1000500**（Android / iOS / 鸿蒙三端版本声明一致）。
 
-- **Android**：功能完整（豆瓣首页、跨源桥接、六分类与详情秒开、搜索、播放、收藏、历史、离线下载、GMS 投屏），Release APK 已用固定证书构建；2026-12-06 实测 `:shared:jvmTest` 777 例、`:shared:testDebugUnitTest` 181 例、`:ui:testDebugUnitTest` 158 例、`:app:testDebugUnitTest` 41 例全绿，`:app:assembleRelease` 成功；MuMu 模拟器与物理真机 vivo V2419A 完成首页、分类秒开、播放源并发首包与内嵌全片起播验证（GMS 投屏链路与 Release 包现场运行未单独验证）。
+- **Android**：功能完整（豆瓣首页、跨源桥接、六分类与详情秒开、搜索、播放、收藏、历史、离线下载、DLNA + GMS 投屏），Release APK 已用固定证书构建；2026-12-06 实测 `:shared:jvmTest` 777 例、`:shared:testDebugUnitTest` 181 例、`:ui:testDebugUnitTest` 158 例、`:app:testDebugUnitTest` 41 例全绿，`:app:assembleRelease` 成功；MuMu 模拟器与物理真机 vivo V2419A 完成首页、分类秒开、播放源并发首包与内嵌全片起播验证（DLNA + GMS 投屏链路与 Release 包现场运行未单独验证）。
+  - DLNA 投屏通道：SSDP 发现、设备描述解析、AVTransport 播放控制与状态轮询；与 GMS Cast 由 `CompositeCastController` 合并成一路，协议判定逻辑可离线单测，socket 与 HTTP 留在 `:app`。
 - **iOS**：已并入本工程，Windows 侧验证 `:ui:compileKotlinIosArm64` 与 `:ui:compileKotlinIosSimulatorArm64`（klib 级编译）通过；framework 链接、Xcode 构建、模拟器与真机运行未验证，需 macOS。
 - **鸿蒙**：`:ui:linkDebugSharedOhosX64` 与 `:ui:linkDebugSharedOhosArm64` 链接通过，可打未签名 HAP；首页分类与搜索经 NAPI 接入并实测，详情、播放、收藏、发现/排行尚未接入 ArkTS 壳，当前运行的是 NAPI 探针页。
+  - **DLNA 投屏通道**（`app/playback/cast/dlna`）：SSDP 发现 + 设备描述解析 + `SetAVTransportURI` / `Play` / `Seek` 下发 + `GetTransportInfo` 每 2 秒轮询状态；与原有 GMS Cast 由 `CompositeCastController` 合并成一路对上。国内电视/投影/机顶盒普遍没有 Cast 认证也不带 Play 服务，此前只走 GMS 的表现是「投屏按钮能点，一台设备都搜不到」。协议判定逻辑放在 `shared/.../cast/dlna`（`Ssdp` / `DlnaDescription` / `DlnaSoap`），可离线单测；socket 与 HTTP 留在 `:app`。**已完成真机联调：vivo V2505A 与电脑端自建 DLNA 渲染器（只验协议、不出画面），同网 10.15.191.0/24 下拉起设备 → SetAVTransportURI → Play → GetTransportInfo 轮询 → Stop 后回手机续播，全链路通过；真实电视 / 盒子 / 投影尚未验证。**
