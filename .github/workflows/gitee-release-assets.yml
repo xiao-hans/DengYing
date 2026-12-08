@@ -170,7 +170,7 @@ jobs:
               fi
               echo "Uploading $NAME ($SIZE bytes)"
               for attempt in 1 2 3; do
-                if curl -fSs --connect-timeout 15 --max-time 300 --retry 1 --retry-delay 5 -H "Expect:" \
+                if curl -4 -fSs --connect-timeout 15 --max-time 300 --retry 1 --retry-delay 5 -H "Expect:" \
                   -X POST "$BASE/releases/$RELEASE_ID/attach_files?access_token=$GITEE_TOKEN" \
                   -F "file=@$FILE"; then
                   echo "Uploaded $NAME"
