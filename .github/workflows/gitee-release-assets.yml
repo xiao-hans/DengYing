@@ -103,21 +103,26 @@ jobs:
             echo "No notes file $NOTES; keep existing release body"
             exit 0
           fi
-          python3 - "$RELEASE_ID" "$NOTES" <<'PY'
+          python3 - "$RELEASE_ID" "$NOTES" "$TAG" <<'PY'
           import json, os, sys, urllib.request
 
-          release_id, notes_path = sys.argv[1], sys.argv[2]
+          release_id, notes_path, tag = sys.argv[1], sys.argv[2], sys.argv[3]
           with open(notes_path, encoding="utf-8") as fh:
               body = fh.read().strip()
           name = body.splitlines()[0].strip() or "Release"
           url = ("https://gitee.com/api/v5/repos/%s/%s/releases/%s?access_token=%s"
                  % (os.environ["GITEE_OWNER"], os.environ["GITEE_REPO"], release_id,
                     os.environ["GITEE_TOKEN"]))
-          payload = json.dumps({"name": name, "body": body}, ensure_ascii=False).encode("utf-8")
+          payload = json.dumps({"tag_name": tag, "name": name, "body": body},
+                               ensure_ascii=False).encode("utf-8")
           req = urllib.request.Request(url, data=payload, method="PATCH",
                                        headers={"Content-Type": "application/json;charset=UTF-8"})
-          with urllib.request.urlopen(req, timeout=60) as resp:
-              data = json.loads(resp.read().decode("utf-8", "replace"))
+          try:
+              with urllib.request.urlopen(req, timeout=60) as resp:
+                  data = json.loads(resp.read().decode("utf-8", "replace"))
+          except urllib.error.HTTPError as exc:
+              detail = exc.read().decode("utf-8", "replace")
+              raise SystemExit("release notes update failed: %s %s" % (exc.code, detail[:300]))
           print("release notes updated: id=%s name=%s" % (data.get("id"), data.get("name")))
           PY
 
