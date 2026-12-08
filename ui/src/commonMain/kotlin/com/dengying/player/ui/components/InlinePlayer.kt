@@ -161,6 +161,8 @@ fun InlinePlayer(
     onCast: (() -> Unit)? = null,
     /** 直播会话：隐藏暂停/上下集/时间，左下显示 LIVE，点击画面不切换播放态。 */
     live: Boolean = false,
+    /** 正在解析新集/切流中：卸载旧视频渲染面，防止上一集继续显示在加载动画下方。 */
+    resolving: Boolean = false,
     /** 影视名与集名分开传入；旧调用未传时回退到 title。 */
     episodeName: String = "",
     /**
@@ -512,7 +514,7 @@ fun InlinePlayer(
         // 先建一个空 PlayerView、等引擎接上再 `key(engine)` 重建一次——多出来
         // 的那次创建会把画面输出从头配一遍（docs/17 §11.5 原因 3）。
         // 空态/错误态/缓冲态由下方分支覆盖，不需要这块视图撑场。
-        if (!hidden && engine != null) {
+        if (shouldMountVideoSurface(hidden = hidden, hasEngine = engine != null, resolving = resolving)) {
             // 【P-06】hidden 时整个渲染面都不进组合（不是只不画浮层）——
             // 视图从组合树移除会同时把播放面从窗口上摘下，不留下任何一帧。
             // 会话不动：回详情页/回全屏时重新挂载即可（引擎是全局单例）。
@@ -582,7 +584,14 @@ fun InlinePlayer(
         // 黑底等第一帧，控制栏照常可用。
 
         // ---- 缓冲态（错误已在上方判过，故不会与错误同屏）----
-        if (buffering || totalTime <= 0) {
+        if (shouldShowLoadingOverlay(
+                buffering = buffering,
+                totalTime = totalTime,
+                isPlaying = isPlaying,
+                live = live,
+                status = status,
+            )
+        ) {
             Box(Modifier.fillMaxSize(), Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     CircularProgressIndicator(

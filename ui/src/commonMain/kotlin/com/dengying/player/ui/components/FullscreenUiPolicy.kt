@@ -80,6 +80,30 @@ internal fun shouldAutoHideControls(
 /** 直播左下角的 LIVE 标记，点播不显示。 */
 internal fun liveBadgeVisible(live: Boolean): Boolean = live
 
+/**
+ * 渲染面是否应挂载到组合树：退出隐藏态或正在切换/解析新集时卸载旧渲染面，
+ * 避免上一集画面留在界面上或 `key(...)` 在切换期被反复重建。
+ */
+internal fun shouldMountVideoSurface(
+    hidden: Boolean,
+    hasEngine: Boolean,
+    resolving: Boolean,
+): Boolean = !hidden && hasEngine && !resolving
+
+/**
+ * 是否显示加载转圈层：
+ * - 点播：`buffering` 或 `status` 非空或尚未拿到总时长（`totalTime <= 0`）
+ * - 直播：直播流时长恒为 0（`C.TIME_UNSET`），不能用 `totalTime <= 0` 判定，
+ *   只在 `buffering` / `status` 非空 / 尚未开播（`!isPlaying`）时显示。
+ */
+internal fun shouldShowLoadingOverlay(
+    buffering: Boolean,
+    totalTime: Long,
+    isPlaying: Boolean,
+    live: Boolean,
+    status: String,
+): Boolean = buffering || status.isNotEmpty() || (!live && totalTime <= 0L) || (live && !isPlaying)
+
 /** 海报失败兜底首字：空白名返回 null（UI 画播放图标）。 */
 internal fun posterFallbackChar(title: String): Char? = title.trim().firstOrNull()
 

@@ -160,6 +160,17 @@ class AvPlayerEngine : PlayerEngine {
         PlaybackProbe.note("engine-pause", "")
     }
 
+    override fun stop() {
+        player.pause()
+        player.replaceCurrentItemWithPlayerItem(null)
+        currentUrl = null
+        lastDurationMs = 0L
+        readyFired = false
+        lastBuffering = null
+        lastPlaying = null
+        PlaybackProbe.note("engine-stop", "")
+    }
+
     override fun seekTo(positionMs: Long) {
         player.seekToTime(secondsToTime(positionMs / 1000.0))
     }

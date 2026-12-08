@@ -101,4 +101,64 @@ class FullscreenUiPolicyTest {
         assertEquals(0xFFL, (first.second ushr 24) and 0xFFL)
         assertTrue(first.first != first.second)
     }
+
+    @Test
+    fun `video surface unmounts while resolving or hidden`() {
+        assertTrue(shouldMountVideoSurface(hidden = false, hasEngine = true, resolving = false))
+        assertFalse(shouldMountVideoSurface(hidden = false, hasEngine = true, resolving = true))
+        assertFalse(shouldMountVideoSurface(hidden = true, hasEngine = true, resolving = false))
+        assertFalse(shouldMountVideoSurface(hidden = false, hasEngine = false, resolving = false))
+    }
+
+    @Test
+    fun `loading overlay hides once live stream is playing despite unknown duration`() {
+        // 直播起播后 duration 为 0，不转圈；缓冲中或尚未开播才转圈
+        assertFalse(
+            shouldShowLoadingOverlay(
+                buffering = false,
+                totalTime = 0L,
+                isPlaying = true,
+                live = true,
+                status = "",
+            )
+        )
+        assertTrue(
+            shouldShowLoadingOverlay(
+                buffering = false,
+                totalTime = 0L,
+                isPlaying = false,
+                live = true,
+                status = "",
+            )
+        )
+        assertTrue(
+            shouldShowLoadingOverlay(
+                buffering = true,
+                totalTime = 0L,
+                isPlaying = true,
+                live = true,
+                status = "",
+            )
+        )
+
+        // 点播：未拿到时长或正在解析时显示，拿到时长且暂停时不显示
+        assertTrue(
+            shouldShowLoadingOverlay(
+                buffering = false,
+                totalTime = 0L,
+                isPlaying = false,
+                live = false,
+                status = "正在解析播放地址…",
+            )
+        )
+        assertFalse(
+            shouldShowLoadingOverlay(
+                buffering = false,
+                totalTime = 120_000L,
+                isPlaying = false,
+                live = false,
+                status = "",
+            )
+        )
+    }
 }
