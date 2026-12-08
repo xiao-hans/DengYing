@@ -78,7 +78,7 @@ runs:
         # 3. 上传。失败重试 3 次；Gitee 偶发 403 限流也在这一步兜。
         for attempt in 1 2 3; do
           CODE=$(curl -sS -o /tmp/gitee-upload.json -w '%{http_code}' -H "Expect:" \
-            --connect-timeout 15 --max-time 900 \
+            --connect-timeout 15 --max-time 300 \
             -X POST "$BASE/releases/$RELEASE_ID/attach_files?access_token=$GITEE_TOKEN" \
             -F "file=@$FILE" || echo 000)
           if [ "$CODE" = "201" ] || [ "$CODE" = "200" ]; then

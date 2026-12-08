@@ -150,8 +150,8 @@ jobs:
           BASE="https://gitee.com/api/v5/repos/$GITEE_OWNER/$GITEE_REPO"
           curl -fSs "$BASE/releases/$RELEASE_ID/attach_files?access_token=$GITEE_TOKEN&per_page=100" \
             -o /tmp/gitee-attachments.json
-          for FILE in release-assets/*; do
-            [ -f "$FILE" ] || continue
+          mapfile -t FILES < <(find release-assets -maxdepth 1 -type f -printf '%s\t%p\n' | sort -n | cut -f2-)
+          for FILE in "${FILES[@]}"; do
             NAME=$(basename "$FILE")
             SIZE=$(stat -c %s "$FILE")
             EXISTING_ID=$(jq -r --arg name "$NAME" '.[] | select(.name == $name and .size == ($size|tonumber)) | .id' --argjson size "$SIZE" /tmp/gitee-attachments.json | head -n1)
@@ -170,7 +170,7 @@ jobs:
               fi
               echo "Uploading $NAME ($SIZE bytes)"
               for attempt in 1 2 3; do
-                if curl -fSs --connect-timeout 15 --max-time 600 --retry 2 --retry-delay 5 -H "Expect:" \
+                if curl -fSs --connect-timeout 15 --max-time 300 --retry 1 --retry-delay 5 -H "Expect:" \
                   -X POST "$BASE/releases/$RELEASE_ID/attach_files?access_token=$GITEE_TOKEN" \
                   -F "file=@$FILE"; then
                   echo "Uploaded $NAME"
