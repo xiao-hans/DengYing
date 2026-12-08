@@ -48,6 +48,57 @@ object TitleKey {
 
     private fun isQuote(c: Char): Boolean = QUOTE_CHARS.indexOf(c) >= 0
 
+    private val ongoingNumberedSuffix = Regex("年番\\s*\\p{Nd}+\\s*(?:\\)|）|\\]|】)?\\s*$")
+    private val ongoingWrappedNumberedSuffix = Regex("(?:\\(|（|\\[|【)\\s*年番\\s*\\p{Nd}+\\s*(?:\\)|）|\\]|】)\\s*$")
+    private val ongoingWrappedSuffix = Regex("(?:\\(|（|\\[|【)\\s*年番\\s*(?:\\)|）|\\]|】)\\s*$")
+    private val ongoingBareSuffix = Regex("[\\s·・:：_/|（）()【】\\[\\]《》「」\"'\\-]年番\\s*$")
+    private val trailingYearPattern = Regex("(?:19|20)\\d{2}$")
+    private val nonAlphaNum = Regex("[^\\p{L}\\p{N}]+")
+    private val trailingSeasonWord = Regex("(?:第)?[一二三四五六七八九十百]+季$|(?:第)?\\d+季$")
+
+    /**
+     * 只剥片名末尾的年番节奏后缀；季号和年份由调用方按需保留。
+     *
+     * 带数字年番无条件剥；裸「年番」必须有括号或前置空白/分隔符，
+     * 避免把「少年番」这类正常片名切掉。
+     */
+    private fun stripOngoingSuffix(input: String): String {
+        val wrappedNumberedMatch = ongoingWrappedNumberedSuffix.find(input)
+        if (wrappedNumberedMatch != null) {
+            return strippedOngoingPrefix(input, wrappedNumberedMatch.range) ?: input
+        }
+        val numberedMatch = ongoingNumberedSuffix.find(input)
+        if (numberedMatch != null) {
+            return strippedOngoingPrefix(input, numberedMatch.range) ?: input
+        }
+        val match = ongoingWrappedSuffix.find(input) ?: ongoingBareSuffix.find(input) ?: return input
+        return strippedOngoingPrefix(input, match.range) ?: input
+    }
+
+    private fun strippedOngoingPrefix(input: String, range: IntRange): String? {
+        val stripped = input.removeRange(range)
+            .trimEnd()
+            .trimEnd(' ', '\u3000', '·', '・', ':', '：', '-', '_', '/', '|')
+        return if (stripped.length < 2) null else stripped
+    }
+
+    /** 首页卡进详情时的搜索词：只剥年番后缀，保留季号与年份。 */
+    fun searchKeyword(title: String?): String {
+        if (title.isNullOrBlank()) return ""
+        val trimmed = title.trim()
+        val stripped = stripOngoingSuffix(trimmed).trim()
+        return if (stripped.length < 2) trimmed else stripped
+    }
+
+    /** 标题兜底优先键：规范化后去尾年份与非字母数字，不剥季号或年番。 */
+    fun bridgeBaseKey(title: String?): String {
+        val normalized = normalizeTitle(title)
+        val withoutYear = trailingYearPattern.find(normalized)
+            ?.let { normalized.removeRange(it.range) }
+            ?: normalized
+        return nonAlphaNum.replace(withoutYear, "")
+    }
+
     /**
      * 把可能有全角字符的字符串归一为半角。
      *
@@ -187,18 +238,16 @@ object TitleKey {
      */
     fun bridgeKey(title: String?, year: Int? = null): String {
         var normalized = normalizeTitle(title)
-        val trailingYear = Regex("(?:19|20)\\d{2}$").find(normalized)?.value?.toIntOrNull()
+        val trailingYear = trailingYearPattern.find(normalized)?.value?.toIntOrNull()
         val effectiveYear = trailingYear ?: year?.takeIf { it > 0 }
         if (trailingYear != null) normalized = normalized.removeSuffix(trailingYear.toString()).trim()
+        normalized = stripOngoingSuffix(normalized)
         val seasonWord = Regex("第[一二三四五六七八九十百]+季|[一二三四五六七八九十百]+季|第\\d+季|\\d+季$")
             .find(normalized)?.value
-        if (seasonWord != null) {
-            normalized = normalized.replace(seasonWord, "")
-            normalized = Regex("[^\\p{L}\\p{N}]+").replace(normalized, "")
-        }
-        normalized = Regex("[^\\p{L}\\p{N}]+").replace(normalized, "")
-        normalized = Regex("(?:第)?[一二三四五六七八九十百]+季$").replace(normalized, "")
-        normalized = Regex("(?:第)?\\d+季$").replace(normalized, "")
+        if (seasonWord != null) normalized = normalized.replace(seasonWord, "")
+        normalized = stripOngoingSuffix(normalized)
+        normalized = nonAlphaNum.replace(normalized, "")
+        normalized = trailingSeasonWord.replace(normalized, "")
         val y = effectiveYear?.takeIf { it > 0 }?.toString() ?: "-"
         return "$normalized\u0001$y"
     }

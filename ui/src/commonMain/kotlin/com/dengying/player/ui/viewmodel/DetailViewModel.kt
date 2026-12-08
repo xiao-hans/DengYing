@@ -25,6 +25,7 @@ import com.dengying.player.data.store.Store
 import com.dengying.player.domain.playback.HistoryWritePolicy
 import com.dengying.player.domain.playback.ResumeDecide
 import com.dengying.player.domain.search.SearchNotice
+import com.dengying.player.domain.search.TitleKey
 import com.dengying.player.platform.Clock
 import com.dengying.player.platform.Log
 import com.dengying.player.platform.ioDispatcher
@@ -382,6 +383,7 @@ class DetailViewModel(
                 state = state.copy(loading = false, errMsg = "片名为空，无法匹配片源")
                 return@start
             }
+            val keyword = TitleKey.searchKeyword(title)
 
             val cached = HomeBridgeCache.get(title, bridgeYear)
             val repository = repo
@@ -392,7 +394,7 @@ class DetailViewModel(
                         val result = HomeBridgeSearch.flights.request(title, bridgeYear) { onPartial ->
                             repository.searchAllTiered(
                                 sources = repository.effectiveSources(),
-                                keyword = title,
+                                keyword = keyword,
                                 onPartial = onPartial,
                                 firstWaveKeys = HOME_BRIDGE_FIRST_WAVE,
                             )
