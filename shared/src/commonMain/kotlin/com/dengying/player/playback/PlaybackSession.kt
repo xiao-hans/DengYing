@@ -94,6 +94,20 @@ object PlaybackSession {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
+    /** 仅测试注入：替换解析链，生产恒为 null。 */
+    internal var resolvePlayChainForTest: (suspend (
+        repo: com.dengying.player.data.source.SourceRepository,
+        raw: String,
+        source: String,
+        vodId: Long,
+        vodName: String,
+        episodeIndex: Int,
+    ) -> PlayChainResult?)? = null
+
+    private var playSeq: Long = 0L
+    private var playJob: kotlinx.coroutines.Job? = null
+    private var previewUpgradeJob: kotlinx.coroutines.Job? = null
+
     private val _state = MutableStateFlow(State())
     val state: StateFlow<State> = _state
 
@@ -194,8 +208,15 @@ object PlaybackSession {
         live: Boolean = false,
     ) {
         val isLocal = localFile || rawUrl.startsWith("file://", ignoreCase = true)
+        val directMedia = live || isLocal
+        val safeStartAtMs = startAtMs.coerceAtLeast(0L)
         // 走到这里 = 用户要播放（点卡片/点集/恢复），意图重置为「播」。
         playIntent = true
+        val reqSeq = ++playSeq
+        playJob?.cancel()
+        playJob = null
+        previewUpgradeJob?.cancel()
+        previewUpgradeJob = null
         // Keep the last settled state before marking this request as Resolving.
         // Replaying the same URL does not call setMedia, so Media3 may not emit a
         // new READY event to clear a speculative Buffering state.
@@ -203,14 +224,14 @@ object PlaybackSession {
         val previousBuffering = _state.value.buffering
         PlaybackProbe.note(
             "session-play",
-            "rawLen=${rawUrl.length} pre=${preResolved?.length ?: 0} vodId=$vodId ep=$episodeIndex start=$startAtMs",
+            "rawLen=${rawUrl.length} pre=${preResolved?.length ?: 0} vodId=$vodId ep=$episodeIndex start=$safeStartAtMs live=$live",
         )
         // 【playGap 门禁】源声明播放链缺口（§15.2：非空 = 该源当前不可播）→
         // 任何入口都不得进入解析/引擎流程，直接以缺口文案失败。放在会话入口
         // 而不是各页面：inline（playInline）与未来一切入口共用本方法，一处拦全拦
         // （docs/04 §16.16.4：ap2233 的加密 token 经 caps.token=false 的直通路径
         // 落进引擎报 2001，用户只看到通用「播放失败」）。
-        if (!isLocal) {
+        if (!directMedia) {
             val gapSrc =
                 com.dengying.player.core.CmsSources
                     .byKey(source)
@@ -233,9 +254,9 @@ object PlaybackSession {
         // totalTime 必须归 0：InlinePlayer 以 totalTime<=0 判定"还没拿到时长"
         // 并显示缓冲态——这正是换集后应该看到的形态。
         val prev = _state.value
-        val directMedia = live || isLocal
         val switchingEpisode =
             !prev.hasSession ||
+                prev.live != live ||
                 prev.vodId != vodId || prev.source != source || prev.episodeIndex != episodeIndex
         // 【发现页交接过门（docs/17 §11.5 原因 1）】即将播放的地址若已经装在
         // 预览引擎里，这次 play 只是「换个宿主视图」，不是重新加载：
@@ -246,11 +267,11 @@ object PlaybackSession {
         // 判定「还没拿到时长」，会立刻画出一个加载圈：画面明明正播着，
         // 用户却先看到一次「重新加载」。
         val upfrontUrl = if (directMedia) rawUrl else preResolved ?: ""
-        val handoffPreview = previewHolding(upfrontUrl)
+        val handoffPreview = if (live) null else previewHolding(upfrontUrl)
         // 【同一条流正在这台引擎上播】再进详情（发现页 → 详情 → 返回 → 再进）时
         // `engine != null` 且 URL 没变：这不是换集，画面是连续的，写 Resolving
         // 会让详情页先闪一帧「正在解析播放地址…」并把 totalTime 清 0。
-        val holding = handoffPreview ?: engineHolding(upfrontUrl)
+        val holding = if (live) null else (handoffPreview ?: engineHolding(upfrontUrl))
         _state.value =
             if (holding != null) {
                 prev.copy(
@@ -290,12 +311,20 @@ object PlaybackSession {
                     episodeName = episodeName,
                     errMsg = "",
                     buffering = false,
-                    curTime = if (switchingEpisode) startAtMs else prev.curTime,
+                    curTime = if (switchingEpisode) safeStartAtMs else prev.curTime,
                     totalTime = if (switchingEpisode) 0L else prev.totalTime,
                 )
             }
 
-        scope.launch {
+        // 换集/切直播/错误重试且没有命中连续持流：立即停掉旧媒体，
+        // 避免上一集在解析期继续播放声音/画面或把延迟回调打进 Resolving 状态。
+        if (holding == null && (switchingEpisode || live || prev.status == Status.Error)) {
+            engine?.stop()
+            lastSetUrl = ""
+            host?.previewEngineIfAny()?.takeIf { it !== engine }?.pause()
+        }
+
+        playJob = scope.launch {
             try {
                 // 1) 地址解析：优先用预解析结果；否则走解析链（含换源兜底）
                 var url = if (directMedia) rawUrl else preResolved ?: ""
@@ -306,23 +335,30 @@ object PlaybackSession {
                 var adoptedPreview: PlayerEngine? = null
                 if (!directMedia && url.isEmpty()) {
                     val resolved = resolveChain(repo, rawUrl, source, vodId, altUrls)
+                    if (reqSeq != playSeq) return@launch
                     if (resolved == null) {
                         _state.value =
                             _state.value.copy(
                                 status = Status.Error,
                                 errMsg = "该线路地址解析失败，候选线路均不可用",
+                                buffering = false,
                             )
                         return@launch
                     }
                     url = resolved.url
                     headers = resolved.headers
                     previewOnly = resolved.previewOnly
-                } else if (!isLocal && url.contains("end=300")) {
+                } else if (!directMedia && url.contains("end=300")) {
                     // 【预解析路径的试看兜底】预解析（详情页后台）拿到的若仍是 tv189
                     // end=300 试看授权链，解析链没参与、previewOnly 信号丢失——
                     // 用 URL 特征补判（全片链 end=总时长秒数，恰好 300s 的片极少）。
                     previewOnly = true
                 }
+
+                if (!directMedia) {
+                    com.dengying.player.data.cache.MediaCache.warmUp()
+                }
+                if (reqSeq != playSeq) return@launch
 
                 // 2) SEC-005：进入网络层前校验
                 //    （Host 白名单用 CMS 源的 api hosts；媒体 CDN 不在名单里，
@@ -339,9 +375,13 @@ object PlaybackSession {
                 // 三套状态各说各话。现在只要「预览引擎里就是这条流」，就把会话
                 // 搬到预览引擎上，旧引擎先暂停（同一时刻只允许一个引擎出声）。
                 val preview =
-                    host
-                        ?.previewEngineIfAny()
-                        ?.takeIf { it.holdingMedia(url) }
+                    if (live) {
+                        null
+                    } else {
+                        host
+                            ?.previewEngineIfAny()
+                            ?.takeIf { it.holdingMedia(url) }
+                    }
                 // 【同一台引擎、地址还在，只是 lastSetUrl 被 stop() 清了】也要接管：
                 // 接管后会话持有的就是这台引擎，`engine !== preview` 恒为 false，
                 // 旧条件会把整段跳过、lastSetUrl 永远不回填 → 下面 sameMedia 判否 →
@@ -362,7 +402,8 @@ object PlaybackSession {
                 // currentUrl 同样是"同一条媒体"的证据。
                 // 【播到结尾必须重装】否则同集重播会停在片尾、放不出画面。
                 val sameMedia =
-                    url.isNotEmpty() &&
+                    !live &&
+                        url.isNotEmpty() &&
                         (lastSetUrl == url || eng.holdingMedia(url)) &&
                         !eng.reachedEnd()
                 // 【接管预览引擎时不要装成"正在缓冲"】
@@ -388,25 +429,33 @@ object PlaybackSession {
                 // 实例时，它会继续解码、继续出声——真机「进详情后视频还在播、控制不住」
                 // 的一半来源就是这个隐形引擎（docs/04 §16.99）。接管成功时不动它。
                 if (adoptedPreview == null) {
-                    host?.previewEngineIfAny()?.let { preview ->
-                        if (preview !== eng) {
-                            preview.pause()
+                    host?.previewEngineIfAny()?.let { previewEng ->
+                        if (previewEng !== eng) {
+                            previewEng.pause()
                             PlaybackProbe.note(
                                 "session-pause-preview",
-                                "previewEng=${preview.hashCode()} mainEng=${eng.hashCode()}",
+                                "previewEng=${previewEng.hashCode()} mainEng=${eng.hashCode()}",
                             )
                         }
                     }
                 }
                 if (!sameMedia) {
-                    PlaybackProbe.note("session-setMedia", "len=${url.length} start=$startAtMs eng=${eng.hashCode()}")
-                    eng.setMedia(url, headers, startAtMs)
+                    PlaybackProbe.note("session-setMedia", "len=${url.length} start=$safeStartAtMs live=$live eng=${eng.hashCode()}")
+                    _state.value =
+                        _state.value.copy(
+                            url = url,
+                            headers = headers,
+                            status = Status.Buffering,
+                            buffering = true,
+                            isPreview = previewOnly,
+                        )
                     lastSetUrl = url
                     failedUrl = ""
+                    eng.setMedia(url, headers, safeStartAtMs, live)
                 } else {
                     PlaybackProbe.note(
                         "session-skip-setMedia",
-                        "same url eng=${eng.hashCode()} pos=${eng.currentPosition} start=$startAtMs",
+                        "same url eng=${eng.hashCode()} pos=${eng.currentPosition} start=$safeStartAtMs",
                     )
                     // 【接管预览引擎时不要 seek】引擎里这一条正播着，位置就是用户
                     // 刚才在发现页看到的那一帧；再 seek 到详情传的进度会黑一帧。
@@ -421,22 +470,22 @@ object PlaybackSession {
                     // 刻的位置，详情解析要花几秒，引擎这会儿已经往前走了 2-3 秒；按旧
                     // 逻辑 seek 回 37.6s 等于把用户看着的画面倒带，并触发一次 BUFFERING。
                     // 引擎正在播同一集 = 播放是连续的，位置以引擎为准，不 seek。
-                    val drift = kotlin.math.abs(eng.currentPosition - startAtMs)
+                    val drift = kotlin.math.abs(eng.currentPosition - safeStartAtMs)
                     val playingNow = eng.isPlaying
-                    if (startAtMs > 0 && adoptedPreview == null && !playingNow && drift > 1500L) {
-                        eng.seekTo(startAtMs)
+                    if (safeStartAtMs > 0 && adoptedPreview == null && !playingNow && drift > 1500L) {
+                        eng.seekTo(safeStartAtMs)
                     }
+                    _state.value =
+                        _state.value.copy(
+                            url = url,
+                            headers = headers,
+                            status =
+                                adoptedStatus
+                                    ?: if (preserveSettledState) previousStatus else Status.Buffering,
+                            buffering = !preserveSettledState,
+                            isPreview = previewOnly,
+                        )
                 }
-                _state.value =
-                    _state.value.copy(
-                        url = url,
-                        headers = headers,
-                        status =
-                            adoptedStatus
-                                ?: if (preserveSettledState) previousStatus else Status.Buffering,
-                        buffering = !preserveSettledState,
-                        isPreview = previewOnly,
-                    )
                 // 【接管预览引擎时不补 play()】它本来就在播；用户自己暂停过就保持暂停。
                 // 旧实现无条件 play() 会把"暂停"顶成"播放"，并让引擎多走一次起播。
                 if (adoptedPreview == null) {
@@ -469,8 +518,9 @@ object PlaybackSession {
                 // 播到尾声再升级（用户中途换集/手动换源会重新走 play()）。
                 if (previewOnly) {
                     val previewUrl = url
+                    val upgradeSeq = reqSeq
                     val waitTrialTail = adoptedPreview != null
-                    scope.launch {
+                    previewUpgradeJob = scope.launch {
                         if (waitTrialTail && !awaitTrialTail(previewUrl)) return@launch
                         val alt =
                             runCatching {
@@ -488,15 +538,15 @@ object PlaybackSession {
                                 }
                             }.getOrNull() ?: return@launch
                         // 期间用户可能换片/换集/离开/自己换了线路——只在仍播着
-                        // 这条试看链时才升级（否则会把用户刚选的片顶掉）。
-                        if (_state.value.url != previewUrl) return@launch
+                        // 这条试看链且属于同一播放代次时才升级。
+                        if (upgradeSeq != playSeq || _state.value.url != previewUrl) return@launch
                         val pos = engine?.currentPosition ?: 0L
                         PlaybackProbe.note(
                             "session-preview-upgrade",
                             "pos=$pos len=${alt.first.length}",
                         )
                         val e2 = ensureEngine()
-                        e2.setMedia(alt.first, alt.second, pos)
+                        e2.setMedia(alt.first, alt.second, pos, live = false)
                         lastSetUrl = alt.first
                         _state.value =
                             _state.value.copy(
@@ -510,7 +560,10 @@ object PlaybackSession {
                         applyIntent(e2)
                     }
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
+                if (reqSeq != playSeq) return@launch
                 PlaybackProbe.note("session-play-fail", "${e::class.simpleName}: ${e.message?.take(100)}")
                 _state.value =
                     _state.value.copy(
@@ -596,15 +649,16 @@ object PlaybackSession {
         vodId: Long,
         altUrls: List<String>,
     ): PlayChainResult? =
-        resolvePlayChain(
-            repo = repo,
-            raw = raw,
-            source = source,
-            vodId = vodId,
-            vodName = _state.value.vodName,
-            episodeIndex = _state.value.episodeIndex,
-            ioDispatcher = ioDispatcher,
-        )
+        resolvePlayChainForTest?.invoke(repo, raw, source, vodId, _state.value.vodName, _state.value.episodeIndex)
+            ?: resolvePlayChain(
+                repo = repo,
+                raw = raw,
+                source = source,
+                vodId = vodId,
+                vodName = _state.value.vodName,
+                episodeIndex = _state.value.episodeIndex,
+                ioDispatcher = ioDispatcher,
+            )
 
     fun pause() {
         PlaybackProbe.note("session-pause", "eng=${engine?.hashCode()}")
@@ -653,10 +707,34 @@ object PlaybackSession {
     /**
      * 结束会话：暂停并清状态（**不释放引擎**——频繁重建 codec 是官方反对的）。
      * 详情页销毁且无全屏页时调用。
+     *
+     * 必须取消在途的解析与试看升级协程，否则旧请求超时/失败后会把后续新页面
+     * （如直播频道）的状态覆盖成 `Status.Error`（"该线路地址解析失败"）。
      */
     fun stop() {
         PlaybackProbe.note("session-stop", "pos=${currentPosition()}")
+        playSeq++
+        playJob?.cancel()
+        playJob = null
+        previewUpgradeJob?.cancel()
+        previewUpgradeJob = null
         engine?.pause()
+        lastSetUrl = ""
+        _state.value = State()
+    }
+
+    /**
+     * 详情页等待预解析而尚未调用 [play] 时的换集清理：
+     * 立即停掉旧媒体并取消在途解析/升级协程。
+     */
+    fun cancelForSwitch() {
+        PlaybackProbe.note("session-cancel-switch", "pos=${currentPosition()}")
+        playSeq++
+        playJob?.cancel()
+        playJob = null
+        previewUpgradeJob?.cancel()
+        previewUpgradeJob = null
+        engine?.stop()
         lastSetUrl = ""
         _state.value = State()
     }
@@ -672,6 +750,18 @@ object PlaybackSession {
 
     /** 由平台壳在 Application 启动时调用一次（见 DengYingApp.onCreate）。 */
     fun init(host: PlayerEngineHost) {
+        if (this.host !== host) {
+            playSeq++
+            playJob?.cancel()
+            playJob = null
+            previewUpgradeJob?.cancel()
+            previewUpgradeJob = null
+            engine = null
+            listenerEngine = null
+            lastSetUrl = ""
+            failedUrl = ""
+            _state.value = State()
+        }
         this.host = host
     }
 
@@ -772,7 +862,13 @@ object PlaybackSession {
         }
         val l =
             object : PlayerListener {
+                private fun ignoreStaleCallback(): Boolean {
+                    val st = _state.value.status
+                    return st == Status.Idle || st == Status.Resolving
+                }
+
                 override fun onReady(durationMs: Long) {
+                    if (ignoreStaleCallback()) return
                     PlaybackProbe.note("session-ready", "dur=$durationMs")
                     failedUrl = ""
                     _state.value =
@@ -785,6 +881,7 @@ object PlaybackSession {
                 }
 
                 override fun onPlaying() {
+                    if (ignoreStaleCallback()) return
                     _state.value = _state.value.copy(status = Status.Playing, buffering = false)
                 }
 
@@ -795,10 +892,12 @@ object PlaybackSession {
                 }
 
                 override fun onBuffering(active: Boolean) {
+                    if (ignoreStaleCallback()) return
                     _state.value = _state.value.copy(buffering = active)
                 }
 
                 override fun onCompleted() {
+                    if (ignoreStaleCallback()) return
                     PlaybackProbe.note("session-completed")
                     _state.value = _state.value.copy(status = Status.Paused)
                 }
@@ -808,6 +907,7 @@ object PlaybackSession {
                     code: Int,
                     message: String,
                 ) {
+                    if (ignoreStaleCallback()) return
                     PlaybackProbe.note("session-error", "kind=$kind code=$code")
                     failedUrl = _state.value.url
                     _state.value =

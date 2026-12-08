@@ -219,6 +219,10 @@ class DetailViewModel(
     var inlineState by mutableStateOf(InlineState())
         private set
 
+    /** 内嵌播放器引擎；为 null 表示未开始播放（必须在 init 之前声明，避免收集器触发时委托尚未初始化） */
+    var inlineEngine: com.dengying.player.player.PlayerEngine? by mutableStateOf(null)
+        private set
+
     /**
      * **预解析**的首集地址（FR-705）。
      *
@@ -316,6 +320,7 @@ class DetailViewModel(
                         episodeName = if (playingEp >= 0) s.episodeName else inlineState.episodeName,
                         episodeIndex = if (playingEp >= 0) s.episodeIndex else inlineState.episodeIndex,
                         live = if (playingEp >= 0) s.live else inlineState.live,
+                        resolving = playingEp >= 0 && s.status == com.dengying.player.playback.PlaybackSession.Status.Resolving,
                         isPlaying = playingEp >= 0 && s.status == com.dengying.player.playback.PlaybackSession.Status.Playing,
                         curTime = if (playingEp >= 0) s.curTime else inlineState.curTime,
                         totalTime = if (playingEp >= 0) s.totalTime else inlineState.totalTime,
@@ -1173,6 +1178,7 @@ class DetailViewModel(
          */
         val episodeIndex: Int = 0,
         val live: Boolean = false,
+        val resolving: Boolean = false,
         val zoomMode: com.dengying.player.ui.platform.VideoZoomMode = com.dengying.player.ui.platform.VideoZoomMode.FIT,
     )
 
@@ -1204,10 +1210,6 @@ class DetailViewModel(
             resolveForInline(eps[0].url, quiet = true)
         }
     }
-
-    /** 内嵌播放器引擎；为 null 表示未开始播放 */
-    var inlineEngine: com.dengying.player.player.PlayerEngine? = null
-        private set
 
     /** 交接窗口里「只显示」的那台预览引擎；守卫重复写 [inlineState]（见 attachInlineSurface） */
     private var previewDisplayEngine: com.dengying.player.player.PlayerEngine? = null
@@ -1516,7 +1518,7 @@ class DetailViewModel(
                 preResolved = preUrl,
                 preHeaders = preHdrs,
                 localFile = isLocal,
-                startAtMs = handoffMs,
+                startAtMs = handoffMs.coerceAtLeast(0L),
             )
         }
 
@@ -1531,9 +1533,15 @@ class DetailViewModel(
             val inflight = preResolveSlot.activeInFlightFor(realIdx)
             if (inflight != null) {
                 PlaybackProbe.note("inline-await-preresolve", "idx=$realIdx")
+                com.dengying.player.playback.PlaybackSession.cancelForSwitch()
                 inlineState =
                     inlineState.copy(
                         active = true,
+                        resolving = true,
+                        isPlaying = false,
+                        curTime = 0L,
+                        totalTime = 0L,
+                        buffering = false,
                         title = it.vod_name,
                         episodeName = ep.name,
                         episodeIndex = realIdx,
@@ -1845,7 +1853,13 @@ class DetailViewModel(
      */
     private val inlineListener =
         object : com.dengying.player.player.PlayerListener {
+            private fun isSwitching(): Boolean =
+                inlineState.resolving ||
+                    com.dengying.player.playback.PlaybackSession.currentState().status ==
+                        com.dengying.player.playback.PlaybackSession.Status.Resolving
+
             override fun onReady(durationMs: Long) {
+                if (isSwitching()) return
                 inlineState =
                     inlineState.copy(
                         totalTime = durationMs,
@@ -1856,6 +1870,7 @@ class DetailViewModel(
             }
 
             override fun onPlaying() {
+                if (isSwitching()) return
                 inlineState = inlineState.copy(isPlaying = true, buffering = false)
                 // 【进度循环只能启动一次】真机踩坑：`onPlaying` 在播放状态抖动时
                 // （`BUFFERING ↔ READY` 振荡导致 `isPlaying` 反复变化）会被反复调用，
@@ -1869,6 +1884,7 @@ class DetailViewModel(
                     viewModelScope.launch {
                         while (true) {
                             kotlinx.coroutines.delay(1000)
+                            if (isSwitching()) continue
                             val e = inlineEngine ?: break
                             if (!e.isPlaying) continue
                             val pos = e.currentPosition
@@ -1885,6 +1901,7 @@ class DetailViewModel(
 
             override fun onPaused() {
                 inlineState = inlineState.copy(isPlaying = false)
+                if (isSwitching()) return
                 // FR-408：暂停补写一次，别等 5 秒周期
                 if (HistoryWritePolicy.shouldWrite(
                         inlineState.curTime,
@@ -1896,10 +1913,12 @@ class DetailViewModel(
             }
 
             override fun onBuffering(active: Boolean) {
+                if (isSwitching()) return
                 inlineState = inlineState.copy(buffering = active)
             }
 
             override fun onCompleted() {
+                if (isSwitching()) return
                 inlineState = inlineState.copy(isPlaying = false)
                 viewModelScope.launch { saveInlineHistory() }
             }
@@ -1909,6 +1928,7 @@ class DetailViewModel(
                 code: Int,
                 message: String,
             ) {
+                if (isSwitching()) return
                 PlaybackProbe.note("inline-error", "kind=$kind code=$code msg=${message.take(80)}")
                 inlineState =
                     inlineState.copy(

@@ -1,6 +1,7 @@
 package com.dengying.player.playback
 
 import android.content.Context
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -8,10 +9,13 @@ import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import com.dengying.player.data.cache.MediaCache
 import com.dengying.player.data.cache.MediaCacheDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.LoadControl
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.exoplayer.upstream.DefaultAllocator
 import com.dengying.player.data.json.JsonX
 import com.dengying.player.player.PlaybackErrorKind
 import com.dengying.player.player.PlaybackProbe
@@ -43,6 +47,9 @@ object PlayerFactory {
     private const val PREVIEW_BUFFER_FOR_PLAYBACK_MS = 2_500
     private const val PREVIEW_BUFFER_AFTER_REBUFFER_MS = 15_000
 
+    /** 直播起播/重缓冲门槛：直播实时窗口远小于 30s，沿用点播 15s/30s 会让首帧极慢。 */
+    internal const val LIVE_BUFFER_FOR_PLAYBACK_MS = 1_500
+    internal const val LIVE_BUFFER_AFTER_REBUFFER_MS = 3_000
 
     /**
      * 建一个 ExoPlayer。
@@ -52,61 +59,27 @@ object PlayerFactory {
      *  - `setWakeMode` 不设：本应用不后台播放（NFR-007），不需要持锁
      *  - 不挂 MediaSession：投屏走独立端口，媒体通知不是本版范围
      */
-    fun create(context: Context, preview: Boolean = false): ExoPlayer =
-        ExoPlayer.Builder(context)
+    fun create(
+        context: Context,
+        preview: Boolean = false,
+        isLive: () -> Boolean = { false },
+    ): ExoPlayer {
+        val minBufferMs = if (preview) PREVIEW_MIN_BUFFER_MS else 30_000
+        val maxBufferMs = 60_000
+        val bufferForPlaybackMs = if (preview) PREVIEW_BUFFER_FOR_PLAYBACK_MS else 15_000
+        val bufferForPlaybackAfterRebufferMs = if (preview) PREVIEW_BUFFER_AFTER_REBUFFER_MS else 30_000
+        return ExoPlayer.Builder(context)
             .setLoadControl(
-                androidx.media3.exoplayer.DefaultLoadControl.Builder()
-                    // 两档数值只在这里落一次：
-                    //  - 预览档：15_000 / 60_000 / 2_500 / 15_000
-                    //  - 正式档：30_000 / 60_000 / 15_000 / 30_000
-                    // 参数语义见下方注释；预览档只改一组数字，约束完全一样。
-                    .setBufferDurationsMs(
-                        if (preview) PREVIEW_MIN_BUFFER_MS else 30_000,
-                        60_000,
-                        if (preview) PREVIEW_BUFFER_FOR_PLAYBACK_MS else 15_000,
-                        if (preview) PREVIEW_BUFFER_AFTER_REBUFFER_MS else 30_000,
-                    )
-                    //
-                    // 初版取 `min=15s / max=30s / 起播门槛=2.5s / 重缓冲门槛=5s`，
-                    // 结果真机探针记录到**各 992 次**的 `BUFFERING ↔ READY` 交替：
-                    // ```
-                    // 992 × STATE_READY
-                    // 992 × STATE_BUFFERING
-                    // ```
-                    // 用户反馈"非常快速地暂停又恢复、一直往复，而且缓冲圆环一直闪"。
-                    //
-                    // **根因**：起播门槛（2.5s）**远低于**最小缓冲量（15s）。
-                    // 播放器攒到 2.5 秒就开播，播完这点缓冲立刻饿死 → 再缓冲 →
-                    // 再攒到 2.5 秒又开播……形成"饿死循环"。
-                    //
-                    // **正确关系**（ExoPlayer 的参数语义，真机报错后确认）：
-                    //   minBufferMs ≥ bufferForPlaybackMs
-                    //   minBufferMs ≥ bufferForPlaybackAfterRebufferMs   ← 第一版漏了这条
-                    //   maxBufferMs ≥ minBufferMs
-                    //
-                    // 第一版设 `min=15s / 重缓冲门槛=30s`，违反第二条，真机直接抛：
-                    // ```
-                    // IllegalArgumentException: minBufferMs cannot be less than
-                    //   bufferForPlaybackAfterRebufferMs
-                    // ```
-                    // 后果是**每次起播都失败**（探针里连续 8 次 `inline-exception`）。
-                    //
-                    // 现在的取值（满足全部约束，且保留"重缓冲门槛更高"的意图）：
-                    //  - `minBufferMs = 30s`：最小缓冲量抬到 30 秒
-                    //  - `bufferForPlaybackMs = 15s`：起播门槛 15 秒（低于下限，
-                    //    起播不必等满 30 秒，兼顾首帧速度）
-                    //  - `bufferForPlaybackAfterRebufferMs = 30s`：**重缓冲门槛 30 秒**，
-                    //    与 minBuffer 同值——饿死一次后要重新攒够才恢复，
-                    //    这是治"高频往复"的关键（初版 2.5s/5s 太激进导致 992 次振荡）
-                    //  - `maxBufferMs = 60s`：给 CDN 抖动留余量（免费源实测 45-357KB/s）
-                    //
-                    // 【只调用一次】上面那次 setBufferDurationsMs 已按 preview 选好
-                    // 两档数值；旧实现紧接着又无条件调用一次正式档，把预览档覆盖掉
-                    // （发现页实际生效的是 30s/60s/15s/30s）。重复调用已删除，两档
-                    // 各只生效一次。
-                    .build()
+                LiveAwareLoadControl(
+                    isLive = isLive,
+                    minBufferMs = minBufferMs,
+                    maxBufferMs = maxBufferMs,
+                    bufferForPlaybackMs = bufferForPlaybackMs,
+                    bufferForPlaybackAfterRebufferMs = bufferForPlaybackAfterRebufferMs,
+                )
             )
             .build()
+    }
 
     /**
      * 由地址与请求头造媒体源。
@@ -126,6 +99,7 @@ object PlayerFactory {
         url: String,
         headersJson: String,
         headers: Map<String, String> = emptyMap(),
+        live: Boolean = false,
     ): MediaSource {
         val networkFactory = DefaultHttpDataSource.Factory()
             .setUserAgent(
@@ -151,10 +125,9 @@ object PlayerFactory {
 
         // KMP P4-1c：缓存的 Media3 解释点已收进 MediaCacheDataSource（:app 唯一一处），
         // 决策层（开关/上限/预热时机）在 :shared/commonMain 的 MediaCache。
-        // 本地文件不进入网络缓存：它已经在磁盘上，套 CacheDataSource 只会多一层
-        // 无意义的复制与状态。
+        // 本地文件与直播流不进入网络缓存：直播分片实时滚动，套 CacheDataSource 只会引入无意义写盘与抖动。
         val isLocal = url.startsWith("file://", ignoreCase = true)
-        val factory = if (isLocal) baseFactory else MediaCacheDataSource.wrap(baseFactory)
+        val factory = if (isLocal || live) baseFactory else MediaCacheDataSource.wrap(baseFactory)
         val item = MediaItem.fromUri(url)
         return if (url.substringBefore('?').lowercase().endsWith(".m3u8")) {
             HlsMediaSource.Factory(factory).createMediaSource(item)
@@ -193,7 +166,10 @@ class Media3Engine(private val context: Context, private val preview: Boolean = 
      *
      * 即时创建后，`viewHandle()` 自引擎存在起恒非空，绑定一次到位。
      */
-    private val player: ExoPlayer = PlayerFactory.create(context, preview).also { p ->
+    @Volatile
+    private var currentLive = false
+
+    private val player: ExoPlayer = PlayerFactory.create(context, preview) { currentLive }.also { p ->
         p.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 when (playbackState) {
@@ -291,10 +267,15 @@ class Media3Engine(private val context: Context, private val preview: Boolean = 
     }
 
     override fun setMedia(url: String, headersJson: String, startPositionMs: Long) {
-        PlaybackProbe.note("setMedia", "len=${url.length} headers=${headersJson.isNotEmpty()} start=$startPositionMs")
+        setMedia(url, headersJson, startPositionMs, live = false)
+    }
+
+    override fun setMedia(url: String, headersJson: String, startPositionMs: Long, live: Boolean) {
+        PlaybackProbe.note("setMedia", "len=${url.length} headers=${headersJson.isNotEmpty()} start=$startPositionMs live=$live")
+        currentLive = live
         currentUrl = url
-        player.setMediaSource(PlayerFactory.mediaSource(context, url, headersJson))
-        if (startPositionMs > 0) player.seekTo(startPositionMs)
+        player.setMediaSource(PlayerFactory.mediaSource(context, url, headersJson, live = live))
+        if (!live && startPositionMs > 0) player.seekTo(startPositionMs)
         player.prepare()
     }
 
@@ -309,6 +290,15 @@ class Media3Engine(private val context: Context, private val preview: Boolean = 
     override fun pause() {
         PlaybackProbe.note("engine-pause-call")
         player.pause()
+    }
+
+    override fun stop() {
+        PlaybackProbe.note("engine-stop-call")
+        currentLive = false
+        currentUrl = null
+        player.stop()
+        player.clearMediaItems()
+        reportBuffering(false)
     }
 
     override fun seekTo(positionMs: Long) {
@@ -380,5 +370,63 @@ class Media3Engine(private val context: Context, private val preview: Boolean = 
         -> PlaybackErrorKind.SourceGone   // 源侧永久问题：换线路
 
         else -> PlaybackErrorKind.Decode   // 解码/解析类：换线路可能解决
+    }
+}
+
+/**
+ * 直播低延迟起播判定（纯函数，便于 JVM 单测）。
+ *
+ * 点播用 15s/30s 防止免费源慢 CDN 高频振荡；但直播实时窗口通常只有几个分片（6-12s），
+ * 强制攒满 15s/30s 会让首帧和切台极慢甚至卡死。这里把直播门槛降到 1.5s / 3.0s，
+ * 同时保留 `targetLiveOffsetUs / 2` 上限。
+ */
+internal fun shouldStartLivePlayback(
+    bufferedDurationUs: Long,
+    playbackSpeed: Float,
+    rebuffering: Boolean,
+    targetLiveOffsetUs: Long,
+): Boolean {
+    val playoutUs =
+        if (playbackSpeed == 1f || playbackSpeed <= 0f) {
+            bufferedDurationUs
+        } else {
+            (bufferedDurationUs.toDouble() / playbackSpeed).toLong()
+        }
+    var thresholdUs =
+        (if (rebuffering) PlayerFactory.LIVE_BUFFER_AFTER_REBUFFER_MS else PlayerFactory.LIVE_BUFFER_FOR_PLAYBACK_MS) * 1_000L
+    if (targetLiveOffsetUs != C.TIME_UNSET) {
+        thresholdUs = minOf(targetLiveOffsetUs / 2L, thresholdUs)
+    }
+    return thresholdUs <= 0L || playoutUs >= thresholdUs
+}
+
+@UnstableApi
+private class LiveAwareLoadControl(
+    private val isLive: () -> Boolean,
+    minBufferMs: Int,
+    maxBufferMs: Int,
+    bufferForPlaybackMs: Int,
+    bufferForPlaybackAfterRebufferMs: Int,
+) : DefaultLoadControl(
+    DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE),
+    minBufferMs,
+    maxBufferMs,
+    bufferForPlaybackMs,
+    bufferForPlaybackAfterRebufferMs,
+    DEFAULT_TARGET_BUFFER_BYTES,
+    DEFAULT_PRIORITIZE_TIME_OVER_SIZE_THRESHOLDS,
+    DEFAULT_BACK_BUFFER_DURATION_MS,
+    DEFAULT_RETAIN_BACK_BUFFER_FROM_KEYFRAME,
+) {
+    override fun shouldStartPlayback(parameters: LoadControl.Parameters): Boolean {
+        if (isLive() || parameters.targetLiveOffsetUs != C.TIME_UNSET) {
+            return shouldStartLivePlayback(
+                bufferedDurationUs = parameters.bufferedDurationUs,
+                playbackSpeed = parameters.playbackSpeed,
+                rebuffering = parameters.rebuffering,
+                targetLiveOffsetUs = parameters.targetLiveOffsetUs,
+            )
+        }
+        return super.shouldStartPlayback(parameters)
     }
 }

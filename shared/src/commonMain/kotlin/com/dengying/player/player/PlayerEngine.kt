@@ -68,9 +68,27 @@ interface PlayerEngine {
      */
     fun setMedia(url: String, headersJson: String, startPositionMs: Long)
 
+    /**
+     * 装载媒体并准备播放（含直播标记）。
+     *
+     * 默认转发到三参版本，平台实现按需读取 [live] 切换低延迟缓冲/跳过磁盘缓存。
+     */
+    fun setMedia(url: String, headersJson: String, startPositionMs: Long, live: Boolean) {
+        setMedia(url, headersJson, startPositionMs)
+    }
+
     fun play()
 
     fun pause()
+
+    /**
+     * 立即停止当前媒体并清空装载状态（用于换集/换源瞬间，防止旧剧集继续出声、出画或发出延迟回调）。
+     *
+     * 默认回退到 [pause] 保持测试替身兼容；平台实现应停止解码与下载并清除当前媒体项。
+     */
+    fun stop() {
+        pause()
+    }
 
     fun seekTo(positionMs: Long)
 
