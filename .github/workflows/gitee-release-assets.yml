@@ -91,6 +91,36 @@ jobs:
           fi
           echo "id=$ID" >> "$GITHUB_OUTPUT"
 
+      - name: Update Gitee release notes
+        if: ${{ !inputs.dry_run && steps.release.outputs.id != '' }}
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          RELEASE_ID: ${{ steps.release.outputs.id }}
+          TAG: ${{ steps.tag.outputs.name }}
+        run: |
+          NOTES=".github/release-notes/$TAG.md"
+          if [ ! -f "$NOTES" ]; then
+            echo "No notes file $NOTES; keep existing release body"
+            exit 0
+          fi
+          python3 - "$RELEASE_ID" "$NOTES" <<'PY'
+          import json, os, sys, urllib.request
+
+          release_id, notes_path = sys.argv[1], sys.argv[2]
+          with open(notes_path, encoding="utf-8") as fh:
+              body = fh.read().strip()
+          name = body.splitlines()[0].strip() or "Release"
+          url = ("https://gitee.com/api/v5/repos/%s/%s/releases/%s?access_token=%s"
+                 % (os.environ["GITEE_OWNER"], os.environ["GITEE_REPO"], release_id,
+                    os.environ["GITEE_TOKEN"]))
+          payload = json.dumps({"name": name, "body": body}, ensure_ascii=False).encode("utf-8")
+          req = urllib.request.Request(url, data=payload, method="PATCH",
+                                       headers={"Content-Type": "application/json;charset=UTF-8"})
+          with urllib.request.urlopen(req, timeout=60) as resp:
+              data = json.loads(resp.read().decode("utf-8", "replace"))
+          print("release notes updated: id=%s name=%s" % (data.get("id"), data.get("name")))
+          PY
+
       - name: List existing Gitee attachments
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
