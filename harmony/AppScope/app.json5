@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "com.dengying.player",
     "vendor": "dengying",
-    "versionCode": 1000501,
-    "versionName": "1.5.1",
+    "versionCode": 1000502,
+    "versionName": "1.5.2",
     "icon": "$media:layered_image",
     "label": "$string:app_name"
   }
