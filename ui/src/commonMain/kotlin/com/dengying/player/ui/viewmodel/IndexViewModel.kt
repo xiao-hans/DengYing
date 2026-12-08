@@ -1075,12 +1075,16 @@ internal fun pickExactPlayableStrict(
 }
 /** 严格年轮无命中时只按精确片名兜底，不比较年份。 */
 private fun pickHomeBridgeHitByTitle(hits: List<VideoItem>, title: String): VideoItem? {
-    val wanted = TitleKey.bridgeKey(title)
-    return hits.firstOrNull {
+    val playable = hits.filter {
         !it.vod_play_url.isNullOrBlank() &&
-            !looksLikeTrailer(it.vod_name) &&
-            TitleKey.bridgeKey(it.vod_name) == wanted
+            !looksLikeTrailer(it.vod_name)
     }
+    val wanted = TitleKey.bridgeKey(title)
+    val targetBase = TitleKey.bridgeBaseKey(title)
+    if (targetBase.isNotEmpty()) {
+        playable.firstOrNull { TitleKey.bridgeBaseKey(it.vod_name) == targetBase }?.let { return it }
+    }
+    return playable.firstOrNull { TitleKey.bridgeKey(it.vod_name) == wanted }
 }
 
 internal const val HOME_BRIDGE_TIMEOUT_MS = 4000L

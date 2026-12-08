@@ -206,6 +206,48 @@ class HomeBridgePickTest {
     }
 
     @Test
+    fun ongoing_suffix_cards_match_plain_total_collection() {
+        val hits = listOf(playable("凡人修仙传").copy(vod_year = "2020"))
+        listOf("凡人修仙传 年番4", "凡人修仙传 年番第四季", "凡人修仙传（年番4）").forEach { title ->
+            assertEquals("凡人修仙传", pickHomeBridgeHit(hits, title, 2025)?.vod_name)
+            assertEquals("凡人修仙传", pickExactPlayable(hits, title, 2025)?.vod_name)
+        }
+    }
+
+    @Test
+    fun strict_year_still_prefers_same_year_ongoing_candidate() {
+        val hits = listOf(
+            playable("凡人修仙传").copy(vod_year = "2020"),
+            playable("凡人修仙传 年番4").copy(vod_year = "2025"),
+        )
+        assertEquals("凡人修仙传 年番4", pickHomeBridgeHit(hits, "凡人修仙传 年番4", 2025)?.vod_name)
+    }
+
+    @Test
+    fun title_round_prefers_more_specific_bridge_base_key() {
+        val seasonHits = listOf(playable("庆余年"), playable("庆余年 第二季"))
+        assertEquals("庆余年 第二季", pickHomeBridgeHit(seasonHits, "庆余年 第二季", 0)?.vod_name)
+
+        val ongoingHits = listOf(playable("凡人修仙传"), playable("凡人修仙传 年番4"))
+        assertEquals("凡人修仙传 年番4", pickHomeBridgeHit(ongoingHits, "凡人修仙传 年番4", 0)?.vod_name)
+
+        assertEquals("庆余年", pickHomeBridgeHit(listOf(playable("庆余年")), "庆余年 第二季", 0)?.vod_name)
+    }
+
+    @Test
+    fun unrelated_variants_and_trailers_do_not_become_ongoing_hits() {
+        assertNull(pickHomeBridgeHit(listOf(playable("流浪地球 第二部")), "流浪地球"))
+        assertNull(
+            pickHomeBridgeHit(
+                listOf(playable("名侦探柯南 万圣节的新娘")),
+                "名侦探柯南",
+            ),
+        )
+        val hits = listOf(playable("凡人修仙传 年番4 预告"), playable("凡人修仙传"))
+        assertEquals("凡人修仙传", pickHomeBridgeHit(hits, "凡人修仙传 年番4", 0)?.vod_name)
+    }
+
+    @Test
     fun extras_are_not_playable_candidates() {
         val extras = listOf(
             "预告", "花絮", "预告片", "特辑", "解说", "片段",

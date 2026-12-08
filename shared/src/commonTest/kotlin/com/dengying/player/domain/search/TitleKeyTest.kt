@@ -178,4 +178,72 @@ class TitleKeyTest {
             TitleKey.ofRaw("复仇者联盟", "2019"),
         )
     }
+
+    @Test
+    fun search_keyword_strips_only_ongoing_suffix() {
+        assertEquals("凡人修仙传", TitleKey.searchKeyword("凡人修仙传 年番4"))
+        assertEquals("凡人修仙传", TitleKey.searchKeyword("凡人修仙传年番4"))
+        assertEquals("斗罗大陆", TitleKey.searchKeyword("斗罗大陆 年番"))
+        assertEquals("凡人修仙传", TitleKey.searchKeyword("凡人修仙传\u3000年番4"))
+        assertEquals("凡人修仙传", TitleKey.searchKeyword("凡人修仙传（年番4）"))
+        assertEquals("凡人修仙传", TitleKey.searchKeyword("凡人修仙传【年番4】"))
+
+        assertEquals("庆余年 第二季", TitleKey.searchKeyword("庆余年 第二季"))
+        assertEquals("信息与职责 2019", TitleKey.searchKeyword("信息与职责 2019"))
+        assertEquals("流浪地球2", TitleKey.searchKeyword("流浪地球2"))
+        assertEquals("某片 剧场版", TitleKey.searchKeyword("某片 剧场版"))
+
+        assertEquals("少年番", TitleKey.searchKeyword("少年番"))
+        assertEquals("某年番外", TitleKey.searchKeyword("某年番外"))
+        assertEquals("年番4", TitleKey.searchKeyword("年番4"))
+        assertEquals("", TitleKey.searchKeyword(""))
+        assertEquals("", TitleKey.searchKeyword("   "))
+    }
+
+    @Test
+    fun bridge_key_folds_ongoing_suffix_combinations() {
+        val base = TitleKey.bridgeKey("凡人修仙传")
+        assertEquals(base, TitleKey.bridgeKey("凡人修仙传 年番4"))
+        assertEquals(base, TitleKey.bridgeKey("凡人修仙传年番4"))
+        assertEquals(base, TitleKey.bridgeKey("凡人修仙传 年番第四季"))
+        assertEquals(base, TitleKey.bridgeKey("凡人修仙传（年番4）"))
+        assertEquals(base, TitleKey.bridgeKey("凡人修仙传【年番4】"))
+        assertEquals(
+            TitleKey.bridgeKey("凡人修仙传", 2025),
+            TitleKey.bridgeKey("凡人修仙传 年番4 2025"),
+        )
+        assertEquals(
+            TitleKey.bridgeKey("斗破苍穹"),
+            TitleKey.bridgeKey("斗破苍穹 年番 第2季"),
+        )
+        assertNotEquals(
+            TitleKey.bridgeKey("凡人修仙传", 2020),
+            TitleKey.bridgeKey("凡人修仙传 年番4 2025"),
+        )
+    }
+
+    @Test
+    fun bridge_key_does_not_fold_unrelated_title_variants() {
+        val main = TitleKey.bridgeKey("某片")
+        listOf("第二部", "剧场版", "前传", "番外", "OVA").forEach { suffix ->
+            assertNotEquals(main, TitleKey.bridgeKey("某片 $suffix"))
+        }
+        assertNotEquals(TitleKey.bridgeKey("少年番"), TitleKey.bridgeKey("少"))
+    }
+
+    @Test
+    fun bridge_base_key_keeps_season_and_ongoing_suffix() {
+        assertNotEquals(
+            TitleKey.bridgeBaseKey("庆余年 第二季"),
+            TitleKey.bridgeBaseKey("庆余年"),
+        )
+        assertEquals(
+            TitleKey.bridgeBaseKey("庆余年：第二季"),
+            TitleKey.bridgeBaseKey("庆余年 第二季"),
+        )
+        assertNotEquals(
+            TitleKey.bridgeBaseKey("凡人修仙传 年番4"),
+            TitleKey.bridgeBaseKey("凡人修仙传"),
+        )
+    }
 }
