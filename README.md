@@ -73,7 +73,7 @@ harmony/  鸿蒙壳工程（DevEco Studio / hvigor），不参与 Gradle 构建
 
 ## 当前状态
 
-当前版本 **1.5.0 / 1000500**（Android / iOS / 鸿蒙三端版本声明一致）。
+当前版本 **1.5.1 / 1000501**（Android / iOS / 鸿蒙三端版本声明一致）。
 
 - **Android**：功能完整（豆瓣首页、跨源桥接、六分类与详情秒开、搜索、播放、收藏、历史、离线下载、DLNA + GMS 投屏），Release APK 已用固定证书构建；2026-12-06 实测 `:shared:jvmTest` 777 例、`:shared:testDebugUnitTest` 181 例、`:ui:testDebugUnitTest` 158 例、`:app:testDebugUnitTest` 41 例全绿，`:app:assembleRelease` 成功；MuMu 模拟器与物理真机 vivo V2419A 完成首页、分类秒开、播放源并发首包与内嵌全片起播验证（DLNA + GMS 投屏链路与 Release 包现场运行未单独验证）。
   - DLNA 投屏通道：SSDP 发现、设备描述解析、AVTransport 播放控制与状态轮询；与 GMS Cast 由 `CompositeCastController` 合并成一路，协议判定逻辑可离线单测，socket 与 HTTP 留在 `:app`。
