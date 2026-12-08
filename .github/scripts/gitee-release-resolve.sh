@@ -17,6 +17,7 @@ TAG="${1:?usage: gitee-release-resolve.sh <tag>}"
 export TAG GITEE_TOKEN GITEE_OWNER GITEE_REPO
 export TARGET_COMMITISH="${TARGET_COMMITISH:-}"
 export CREATE_RELEASE="${CREATE_RELEASE:-true}"
+export RELEASE_BODY="${RELEASE_BODY:-}"
 
 python3 - <<'PY'
 import json
@@ -33,6 +34,7 @@ TAG = os.environ["TAG"]
 TOKEN = os.environ["GITEE_TOKEN"]
 COMMITISH = os.environ.get("TARGET_COMMITISH", "")
 CREATE = os.environ.get("CREATE_RELEASE", "true").strip().lower() in ("1", "true", "yes")
+BODY = os.environ.get("RELEASE_BODY", "").strip() or "Release %s" % TAG
 
 BASE = "https://gitee.com/api/v5/repos/%s/%s" % (OWNER, REPO)
 TRANSIENT = {0, 429, 500, 502, 503, 504}
@@ -118,7 +120,7 @@ def lookup_list():
 
 def create_release():
     payload = json.dumps(
-        {"tag_name": TAG, "name": TAG, "target_commitish": COMMITISH},
+        {"tag_name": TAG, "name": TAG, "body": BODY, "target_commitish": COMMITISH},
         ensure_ascii=False,
     )
     return call("POST", "/releases?%s" % query(), payload, timeout=120)
