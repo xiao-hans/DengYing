@@ -27,6 +27,7 @@ runs:
         GITEE_REPO: DengYing
         TAG: ${{ inputs.tag }}
         FILE: ${{ inputs.file }}
+        TARGET_COMMITISH: ${{ github.sha }}
       run: |
         set -euo pipefail
         test -n "${GITEE_TOKEN:-}" || { echo "::error::缺少 Gitee token"; exit 1; }
@@ -35,28 +36,13 @@ runs:
         NAME=$(basename "$FILE")
         SIZE=$(wc -c < "$FILE" | tr -d ' ')
         BASE="https://gitee.com/api/v5/repos/$GITEE_OWNER/$GITEE_REPO"
-        TAG_ENC=$(printf '%s' "$TAG" | python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.stdin.read().strip()))')
 
         echo "sync $NAME ($SIZE bytes) -> gitee $GITEE_REPO@$TAG"
 
-        # 1. 找已有 Release；没有就建。Gitee 对未知 tag 返回 200 + null，按未创建处理。
-        RELEASE_ID=""
-        for attempt in 1 2 3; do
-          CODE=$(curl -sS -o /tmp/gitee-release.json -w '%{http_code}' \
-            "$BASE/releases/tags/$TAG_ENC?access_token=$GITEE_TOKEN" || echo 000)
-          if [ "$CODE" = "200" ]; then
-            RELEASE_ID=$(python3 -c 'import json;d=json.load(open("/tmp/gitee-release.json"));print(d.get("id","") if isinstance(d,dict) else "")' 2>/dev/null || true)
-            [ -n "$RELEASE_ID" ] && break
-            CODE=$(curl -sS -o /tmp/gitee-create.json -w '%{http_code}' -X POST \
-              -H 'Content-Type: application/json;charset=UTF-8' \
-              "$BASE/releases?access_token=$GITEE_TOKEN" \
-              -d "{\"tag_name\":\"$TAG\",\"name\":\"$TAG\",\"target_commitish\":\"$GITHUB_SHA\"}" || echo 000)
-            RELEASE_ID=$(python3 -c 'import json;d=json.load(open("/tmp/gitee-create.json"));print(d.get("id","") if isinstance(d,dict) else "")' 2>/dev/null || true)
-            [ -n "$RELEASE_ID" ] && break
-          fi
-          echo "release lookup/create status=$CODE (attempt $attempt/3)" >&2
-          sleep $((attempt * 10))
-        done
+        # 1. 解析/创建 Release。共享脚本负责：
+        #    GET 404（或 200+null）才创建；GET 400/其他非 200 先翻列表兜底；
+        #    POST 400（已存在）同样翻列表；5xx/网络错误避退重试；拿不到 id 才失败。
+        RELEASE_ID=$(bash "$GITHUB_ACTION_PATH/../../scripts/gitee-release-resolve.sh" "$TAG")
         test -n "$RELEASE_ID" || { echo "::error::无法解析或创建 Gitee Release $TAG"; exit 1; }
         echo "gitee release id=$RELEASE_ID"
 
