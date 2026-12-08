@@ -135,6 +135,8 @@ def create_with_fallback(attempt):
     if found:
         return found, (status, body)
     if status not in TRANSIENT:
+        log("release create response: %s" % (body_head(body) or "<empty>"))
+    if status not in TRANSIENT:
         # 400 常见于「同名 release 已存在」，无论提示文案如何都先翻列表。
         found, last = lookup_list()
         if found:
@@ -161,6 +163,12 @@ def main():
             if not CREATE:
                 log("release %s not found (no-create mode)" % TAG)
                 return 0
+            # Gitee 的 tags 端点偶尔返回 200 + 空数组/null；先翻列表再创建，
+            # 避免对已存在的 release 重复 POST（400 后只能再翻一次列表）。
+            found, last = lookup_list()
+            if found:
+                print(found)
+                return 0
             found, last = create_with_fallback(attempt)
             last_status, last_body = last
             if found:
@@ -171,6 +179,10 @@ def main():
         if status == 404:
             if not CREATE:
                 log("release %s not found (no-create mode)" % TAG)
+                return 0
+            found, last = lookup_list()
+            if found:
+                print(found)
                 return 0
             found, last = create_with_fallback(attempt)
             last_status, last_body = last
