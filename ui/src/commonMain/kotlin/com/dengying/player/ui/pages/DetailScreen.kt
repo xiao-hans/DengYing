@@ -1,6 +1,7 @@
 package com.dengying.player.ui.pages
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
@@ -28,10 +29,8 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -40,6 +39,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.boundsInWindow
@@ -57,17 +57,20 @@ import com.dengying.player.core.CmsSources
 import com.dengying.player.core.VideoItem
 import com.dengying.player.core.Episode
 import com.dengying.player.player.PlaybackProbe
+import com.dengying.player.ui.components.CapsuleShape
 import com.dengying.player.ui.components.DyIcon
 import com.dengying.player.ui.components.DyIcons
 import com.dengying.player.ui.components.EpisodeDrawer
+import com.dengying.player.ui.components.GlassAtmospherePage
 import com.dengying.player.ui.components.GlassBackButton
 import com.dengying.player.ui.components.GlassChip
 import com.dengying.player.ui.components.GlassSurface
 import com.dengying.player.ui.components.InlineNotice
 import com.dengying.player.ui.components.InlinePlayer
+import com.dengying.player.ui.components.LiquidDialogContainer
+import com.dengying.player.ui.components.LiquidGlassButton
 import com.dengying.player.ui.components.Poster
 import com.dengying.player.ui.components.rememberSkeletonTextColor
-import com.dengying.player.ui.components.glassPageBackdrop
 import com.dengying.player.ui.platform.ConsumePortraitOrientation
 import com.dengying.player.ui.platform.FullscreenState
 import com.dengying.player.ui.platform.PlatformBackHandler
@@ -242,15 +245,11 @@ fun DetailScreen(
         }
     }
 
-    // 【这里不用 GlassPage】详情页内容区含内嵌播放位，渲染面已是 TextureView
-    // （参与正常图层合成，可被 GraphicsLayer 采样）；但视频层透射采样在真机上的
-    // 效果与开销尚未验证，故本页维持现状：只保留柔光底，顶栏玻璃透出的是页面柔光，
-    // 不采样内容。首页/列表页无视频面，才用 GlassPage 做真实内容透射。
+    // 详情页含视频渲染面，使用 GlassAtmospherePage 提供大气光影 CanvasBackdrop，
+    // 让顶栏液态按钮获得真实折射高光且不触碰 TextureView。
+    GlassAtmospherePage(modifier = Modifier.fillMaxSize()) {
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            // 【透射源】纯色底换成柔光渐变层——玻璃件才有真实内容可透（见 GlassPageBackdrop）
-            .glassPageBackdrop(),
+        modifier = Modifier.fillMaxSize(),
     ) {
         // ---- FR-711 纯屏幕形态：同一会话的全屏视图 ----
         //
@@ -274,11 +273,9 @@ fun DetailScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .padding(horizontal = 12.dp),
+                .padding(horizontal = 12.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            // 【原为全角 "‹" 字形】它属于字体里的符号字符，粗细随字重漂移、
-            // 左右留白也占宽度（"全角字符 + padding" 容易把标题挤偏）。改矢量箭头。
             GlassBackButton(onClick = onBack, modifier = Modifier.padding(end = 10.dp))
             Text(
                 text = s.item?.vod_name ?: name,
@@ -288,26 +285,29 @@ fun DetailScreen(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            // 【收藏键：星形改为矢量】原为 “★ / ☆” 字形对——笔画粗细不一、
-            // 两个字符的视觉重心也不同，切换时会有细微跳动。
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .clickable { vm.onToggleFav() }
-                    .padding(horizontal = 8.dp, vertical = 12.dp),
+            Spacer(Modifier.width(8.dp))
+            LiquidGlassButton(
+                onClick = { vm.onToggleFav() },
+                shape = CapsuleShape,
+                modifier = Modifier.height(40.dp),
             ) {
-                DyIcon(
-                    icon = if (s.faved) DyIcons.Star else DyIcons.StarOutline,
-                    tint = Palette.TextPrimary,
-                    size = 17.dp,
-                    contentDescription = if (s.faved) "取消收藏" else "收藏",
-                )
-                Spacer(Modifier.width(4.dp))
-                Text(
-                    text = if (s.faved) "已收藏" else "收藏",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Palette.TextPrimary,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 12.dp),
+                ) {
+                    DyIcon(
+                        icon = if (s.faved) DyIcons.Star else DyIcons.StarOutline,
+                        tint = if (s.faved) Palette.Brand else Palette.TextPrimary,
+                        size = 17.dp,
+                        contentDescription = if (s.faved) "取消收藏" else "收藏",
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = if (s.faved) "已收藏" else "收藏",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = if (s.faved) Palette.Brand else Palette.TextPrimary,
+                    )
+                }
             }
         }
 
@@ -512,6 +512,7 @@ fun DetailScreen(
                 )
             }
         }
+    }
     }
 }
 
@@ -749,7 +750,7 @@ private fun AltSourceBlock(
     }
 }
 
-/** 「更多」弹窗：列出全部跨源候选，点条目直接换源。 */
+/** 「更多」液态玻璃弹窗：列出全部跨源候选，点条目直接换源。 */
 @Composable
 private fun AllSourcesDialog(
     alts: List<AltItem>,
@@ -757,43 +758,61 @@ private fun AllSourcesDialog(
     onSwitch: (AltItem) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    AlertDialog(
+    androidx.compose.ui.window.Dialog(
         onDismissRequest = onDismiss,
-        title = { Text("全部播放源 · ${alts.size}") },
-        text = {
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        LiquidDialogContainer(onDismiss = onDismiss) {
+            Text(
+                text = "全部播放源 · ${alts.size}",
+                style = MaterialTheme.typography.titleMedium,
+                color = Palette.TextPrimary,
+            )
+            Spacer(Modifier.height(12.dp))
             LazyColumn(
-                modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(max = 380.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 items(alts) { a ->
                     val isCurrent = a.sourceKey == currentSourceKey
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (isCurrent) Palette.AccentSoft else Palette.SearchBg.copy(alpha = 0.65f))
                             .clickable(enabled = !isCurrent) { onSwitch(a) }
-                            .padding(horizontal = 4.dp, vertical = 14.dp),
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
                             text = altLabel(a),
                             style = MaterialTheme.typography.bodyMedium,
-                            color = if (isCurrent) Palette.BrandSecondary else Palette.TextPrimary,
+                            color = if (isCurrent) Palette.Brand else Palette.TextPrimary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
                         Text(
                             text = if (isCurrent) "当前" else "切换",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = if (isCurrent) Palette.BrandSecondary else Palette.Brand,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (isCurrent) Palette.Brand else Palette.TextSecondary,
                         )
                     }
                 }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text("关闭") }
-        },
-    )
+            Spacer(Modifier.height(16.dp))
+            LiquidGlassButton(
+                onClick = onDismiss,
+                modifier = Modifier.fillMaxWidth().height(44.dp),
+            ) {
+                Text(
+                    text = "关闭",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Palette.TextPrimary,
+                )
+            }
+        }
+    }
 }
 
 /**
@@ -911,21 +930,12 @@ private fun EpisodeBlock(
             ) {
                 itemsIndexed(s.lines) { idx, line ->
                     val selected = s.lineIdx == idx
-                    Box(
-                        modifier = Modifier
-                            .background(
-                                if (selected) Glass.ChipSelectedFill else Glass.ChipFill,
-                                RoundedCornerShape(14.dp),
-                            )
-                            .clickable { onSelectLine(idx) }
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                    ) {
-                        Text(
-                            text = line.name,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (selected) Palette.TextPrimary else Palette.TextSecondary,
-                        )
-                    }
+                    GlassChip(
+                        text = line.name,
+                        selected = selected,
+                        accentSelected = true,
+                        onClick = { onSelectLine(idx) },
+                    )
                 }
             }
         }
@@ -1036,29 +1046,30 @@ private fun EpisodeBlock(
                             val resume = !current && isResumeEp(real)
                             val selected = current || resume
                             val download = downloadOf(real)
+                            val cellShape = RoundedCornerShape(11.dp)
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
-                                    // 【FR-709 + 点击失效诊断】高度从 38dp 提到 48dp：
-                                    // 更大的热区，同时也是对"点击没反应"的一次结构性改善
                                     .height(cellHeight)
+                                    .clip(cellShape)
                                     .background(
                                         if (selected) Palette.Brand else Palette.SearchBg,
-                                        RoundedCornerShape(6.dp),
+                                        cellShape,
+                                    )
+                                    .border(
+                                        width = 0.5.dp,
+                                        color = if (selected) Color.White.copy(alpha = 0.25f) else Palette.CardBorder,
+                                        shape = cellShape,
                                     )
                                     .combinedClickable(
                                         onClick = {
                                             if (downloadMode) {
-                                                // 下载模式：单击即下载，不再起播
                                                 PlaybackProbe.note(
                                                     "ui-episode-download",
                                                     "displayIdx=$displayIdx real=$real mode=tap",
                                                 )
                                                 onDownloadEpisode(real)
                                             } else {
-                                                // 【UI 层探针】区分两类失败：
-                                                //  a) 本探针出现、无 inline-click-enter → VM 调用链断
-                                                //  b) 本探针也不出现 → Compose 手势层没触发
                                                 PlaybackProbe.note("ui-episode-click", "displayIdx=$displayIdx real=$real")
                                                 onPlayEpisode(real)
                                             }
@@ -1077,21 +1088,20 @@ private fun EpisodeBlock(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
-                                // 角标：当前在播「播」；否则历史续播点「续」
                                 if (selected) {
                                     Box(
                                         modifier = Modifier
                                             .align(Alignment.TopEnd)
                                             .background(
-                                                Palette.Danger,
-                                                RoundedCornerShape(topEnd = 6.dp),
+                                                Color.Black.copy(alpha = 0.28f),
+                                                RoundedCornerShape(topEnd = 11.dp, bottomStart = 7.dp),
                                             ),
                                     ) {
                                         Text(
                                             text = if (current) "播" else "续",
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = Color.White,
-                                            modifier = Modifier.padding(horizontal = 3.dp),
+                                            color = Palette.OnBrand,
+                                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
                                         )
                                     }
                                 }

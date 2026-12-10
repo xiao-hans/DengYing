@@ -1,6 +1,7 @@
 package com.dengying.player.ui.pages
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -26,10 +27,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.dengying.player.playback.cast.CastDevice
+import com.dengying.player.ui.components.CapsuleShape
 import com.dengying.player.ui.components.InlinePlayer
 import com.dengying.player.ui.layout.LocalAdaptiveSpec
 import com.dengying.player.ui.platform.PlatformBackHandler
@@ -37,6 +41,7 @@ import com.dengying.player.ui.platform.VideoSurface
 import com.dengying.player.ui.platform.rememberIsLandscape
 import com.dengying.player.ui.platform.shouldRevealVideoSurface
 import com.dengying.player.ui.platform.videoSurfaceIsBelowCompose
+import com.dengying.player.ui.theme.Palette
 import com.dengying.player.ui.viewmodel.PlayerViewModel
 
 @Composable
@@ -145,12 +150,11 @@ fun PlayerScreen(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .padding(top = 24.dp)
-                    .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
-                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                    .background(Color(0xB80B0E16), CapsuleShape)
+                    .border(0.6.dp, Color.White.copy(alpha = 0.24f), CapsuleShape)
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
             )
         } else if (s.castMsg.isNotEmpty() && s.errMsg.isEmpty() && !s.showCastSheet) {
-            // 投屏失败或源不可投时，理由必须落在屏幕上。
-            // 上游只把结果写进 castMsg、没有消费者，界面上就是「点投屏没任何反应」。
             Text(
                 text = s.castMsg,
                 style = MaterialTheme.typography.labelMedium,
@@ -158,8 +162,9 @@ fun PlayerScreen(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .padding(top = 24.dp)
-                    .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
-                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                    .background(Color(0xB80B0E16), CapsuleShape)
+                    .border(0.6.dp, Color.White.copy(alpha = 0.24f), CapsuleShape)
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
             )
         }
 
@@ -225,14 +230,22 @@ fun PlayerScreen(
 }
 
 @Composable
-private fun ActionChip(text: String, onClick: () -> Unit) {
+private fun ActionChip(text: String, primary: Boolean = false, onClick: () -> Unit) {
+    val bg = if (primary) Palette.CinemaAccent else Color.White.copy(alpha = 0.14f)
+    val fg = if (primary) Palette.OnCinemaAccent else Color.White
     Box(
         modifier = Modifier
-            .background(Color.White.copy(alpha = 0.16f), RoundedCornerShape(18.dp))
+            .clip(CapsuleShape)
+            .background(bg, CapsuleShape)
+            .border(
+                width = 0.6.dp,
+                color = if (primary) Color.White.copy(alpha = 0.35f) else Color.White.copy(alpha = 0.26f),
+                shape = CapsuleShape,
+            )
             .clickable(onClick = onClick)
             .padding(horizontal = 20.dp, vertical = 10.dp),
     ) {
-        Text(text = text, style = MaterialTheme.typography.bodyMedium, color = Color.White)
+        Text(text = text, style = MaterialTheme.typography.bodyMedium, color = fg)
     }
 }
 
@@ -265,15 +278,22 @@ private fun CastDeviceSheet(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val sheetShape = RoundedCornerShape(28.dp)
+    val sheetRim = Brush.linearGradient(
+        listOf(Color.White.copy(alpha = 0.36f), Color.White.copy(alpha = 0.10f)),
+    )
     Box(
         modifier = modifier.background(Color.Black.copy(alpha = 0.72f)),
         contentAlignment = Alignment.Center,
     ) {
         Column(
             modifier = Modifier
+                .padding(horizontal = 24.dp)
                 .widthIn(max = 420.dp)
-                .background(Color(0xFF1B1B1F), RoundedCornerShape(18.dp))
-                .padding(horizontal = 20.dp, vertical = 18.dp),
+                .clip(sheetShape)
+                .background(Color(0xE812151F), sheetShape)
+                .border(0.75.dp, sheetRim, sheetShape)
+                .padding(horizontal = 22.dp, vertical = 20.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
@@ -346,8 +366,8 @@ private fun CastDeviceSheet(
                 )
             }
 
-            Row(modifier = Modifier.padding(top = 14.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                ActionChip("重新搜索") { onRetry() }
+            Row(modifier = Modifier.padding(top = 18.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                ActionChip("重新搜索", primary = true) { onRetry() }
                 ActionChip("关闭") { onDismiss() }
             }
         }

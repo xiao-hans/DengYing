@@ -29,13 +29,15 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.dengying.player.ui.UiDepsHolder
 import com.dengying.player.domain.ui.ConfirmSpec
+import com.dengying.player.ui.components.CapsuleShape
 import com.dengying.player.ui.components.ConfirmDialog
 import com.dengying.player.ui.components.EmptyView
 import com.dengying.player.ui.components.GlassBackButton
 import com.dengying.player.ui.components.GlassClearButton
+import com.dengying.player.ui.components.GlassPage
 import com.dengying.player.ui.components.GlassSurface
 import com.dengying.player.ui.components.Poster
-import com.dengying.player.ui.components.GlassPage
+import com.dengying.player.ui.components.ScrollEdgeScrim
 import com.dengying.player.ui.layout.LocalAdaptiveSpec
 import com.dengying.player.ui.navigation.Routes
 import com.dengying.player.ui.theme.Palette
@@ -110,16 +112,14 @@ fun HistoryScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(vertical = 2.dp),
-                        shape = RoundedCornerShape(14.dp),
-                        elevation = 6.dp,
+                        shape = RoundedCornerShape(18.dp),
+                        elevation = 4.dp,
                         liquid = false,
                     ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable {
-                                    // FR-506：直达该集续播。历史不含媒体地址，
-                                    // 故由详情页拉最新线路后自动进入该集。
                                     onOpenDetail(
                                         Routes.detail(
                                             vodId = item.vod_id,
@@ -132,21 +132,21 @@ fun HistoryScreen(
                                         )
                                     )
                                 }
-                                .padding(10.dp),
+                                .padding(12.dp),
                         ) {
                             Poster(
                                 url = item.vod_pic,
                                 title = item.vod_name,
                                 modifier = Modifier
-                                    .width(70.dp)
-                                    .height(96.dp),
-                                cornerRadius = 6,
+                                    .width(72.dp)
+                                    .height(98.dp),
+                                cornerRadius = 10,
                             )
                             Column(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .height(96.dp)
-                                    .padding(start = 10.dp),
+                                    .height(98.dp)
+                                    .padding(start = 12.dp),
                             ) {
                                 Text(
                                     text = item.vod_name,
@@ -164,8 +164,11 @@ fun HistoryScreen(
                                 Spacer(Modifier.weight(1f))
                                 Text(
                                     text = "已看 ${fmtTime(item.position)}",
-                                    style = MaterialTheme.typography.labelMedium,
+                                    style = MaterialTheme.typography.labelSmall,
                                     color = Palette.Brand,
+                                    modifier = Modifier
+                                        .background(Palette.AccentSoft, CapsuleShape)
+                                        .padding(horizontal = 9.dp, vertical = 3.dp),
                                 )
                             }
                         }
@@ -176,7 +179,7 @@ fun HistoryScreen(
     }
         },
         overlay = {
-            // ---- 顶栏（玻璃 overlay：采样下方列表）----
+            ScrollEdgeScrim(top = true, height = 84.dp)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -196,14 +199,14 @@ fun HistoryScreen(
                 )
                 GlassClearButton(text = "清空", onClick = { vm.requestClear() })
             }
+
+            if (s.showClearConfirm) {
+                ConfirmDialog(
+                    spec = ConfirmSpec.historyClearSpec(),
+                    onConfirm = { vm.doClear() },
+                    onDismiss = { vm.dismissClear() },
+                )
+            }
         },
     )
-
-    if (s.showClearConfirm) {
-        ConfirmDialog(
-            spec = ConfirmSpec.historyClearSpec(),
-            onConfirm = { vm.doClear() },
-            onDismiss = { vm.dismissClear() },
-        )
-    }
 }

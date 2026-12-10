@@ -8,6 +8,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,8 +20,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
@@ -33,18 +36,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.dengying.player.ui.pages.EpisodeCell
-import com.dengying.player.ui.theme.Glass
 import com.dengying.player.ui.theme.Palette
 
 /**
- * 全屏选集右侧抽屉：遮罩消费点击，面板只显示当前线路。
- *
- * 网格用普通 Row/Box + 外层 verticalScroll：详情页的 LazyVerticalGrid 嵌在
- * verticalScroll 里曾导致每项点不动，抽屉沿用已经验证过的手动分行规则。
+ * 全屏选集右侧液态暗霜抽屉（固定影院深色玻璃，彻底修复旧版深色模式下刺眼白底缺陷）。
  */
 @Composable
 internal fun EpisodeDrawer(
@@ -67,6 +67,15 @@ internal fun EpisodeDrawer(
         if (visible && selectedRow > 0) scrollState.animateScrollTo(targetScrollPx.coerceAtLeast(0))
     }
 
+    val drawerShape = RoundedCornerShape(
+        topStart = 28.dp,
+        bottomStart = 28.dp,
+        topEnd = 0.dp,
+        bottomEnd = 0.dp,
+    )
+    val goldAccent = Palette.CinemaAccent
+    val onGold = Palette.OnCinemaAccent
+
     Box(Modifier.fillMaxSize()) {
         AnimatedVisibility(
             visible = visible,
@@ -76,7 +85,7 @@ internal fun EpisodeDrawer(
             Box(
                 Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.42f))
+                    .background(Color.Black.copy(alpha = 0.48f))
                     .clickable { onDismiss() },
             )
         }
@@ -89,19 +98,14 @@ internal fun EpisodeDrawer(
             enter = slideInHorizontally(tween(260, easing = FastOutSlowInEasing)) { it } + fadeIn(tween(120)),
             exit = slideOutHorizontally(tween(180)) { it } + fadeOut(tween(120)),
         ) {
-            GlassSurface(
-                modifier = Modifier.fillMaxSize(),
-                shape = RoundedCornerShape(
-                    topStart = 20.dp,
-                    bottomStart = 20.dp,
-                    topEnd = 0.dp,
-                    bottomEnd = 0.dp,
-                ),
-                fill = Glass.FillStrong,
-                elevation = 12.dp,
-                liquid = false,
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(drawerShape)
+                    .background(Color(0xE610131C))
+                    .border(0.75.dp, Color.White.copy(alpha = 0.16f), drawerShape),
             ) {
-                Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 12.dp)) {
+                Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 16.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -109,27 +113,29 @@ internal fun EpisodeDrawer(
                         Text(
                             text = "选集 · 共 ${cells.size} 集",
                             style = MaterialTheme.typography.titleMedium,
-                            color = Palette.TextPrimary,
+                            color = Color.White,
                             modifier = Modifier.weight(1f),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(12.dp))
-                                .clickable { onDismiss() }
-                                .padding(8.dp),
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.12f))
+                                .border(0.5.dp, Color.White.copy(alpha = 0.22f), CircleShape)
+                                .clickable { onDismiss() },
                             contentAlignment = Alignment.Center,
                         ) {
                             DyIcon(
                                 icon = DyIcons.Close,
-                                tint = Palette.TextPrimary,
+                                tint = Color.White,
                                 size = 18.dp,
                                 contentDescription = "关闭选集",
                             )
                         }
                     }
-                    Spacer(Modifier.height(12.dp))
+                    Spacer(Modifier.height(14.dp))
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
@@ -149,14 +155,24 @@ internal fun EpisodeDrawer(
                                     if (cell == null) {
                                         Spacer(Modifier.weight(1f))
                                     } else {
+                                        val cellShape = RoundedCornerShape(10.dp)
                                         Box(
                                             modifier = Modifier
                                                 .weight(1f)
                                                 .fillMaxHeight()
-                                                // 选中底是 Palette.Brand；其文字色在下方与它成对读取 Palette.OnBrand
+                                                .clip(cellShape)
                                                 .background(
-                                                    if (cell.selected) Palette.Brand else Palette.SearchBg,
-                                                    RoundedCornerShape(6.dp),
+                                                    if (cell.selected) goldAccent else Color.White.copy(alpha = 0.10f),
+                                                    cellShape,
+                                                )
+                                                .border(
+                                                    width = 0.5.dp,
+                                                    color = if (cell.selected) {
+                                                        Color.White.copy(alpha = 0.35f)
+                                                    } else {
+                                                        Color.White.copy(alpha = 0.12f)
+                                                    },
+                                                    shape = cellShape,
                                                 )
                                                 .clickable { onPick(cell.realIndex) },
                                             contentAlignment = Alignment.Center,
@@ -164,7 +180,8 @@ internal fun EpisodeDrawer(
                                             Text(
                                                 text = cell.label,
                                                 style = MaterialTheme.typography.bodySmall,
-                                                color = if (cell.selected) Palette.OnBrand else Palette.TextPrimary,
+                                                fontWeight = if (cell.selected) FontWeight.SemiBold else FontWeight.Normal,
+                                                color = if (cell.selected) onGold else Color.White.copy(alpha = 0.90f),
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
                                             )

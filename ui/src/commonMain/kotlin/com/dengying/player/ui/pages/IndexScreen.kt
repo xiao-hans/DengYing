@@ -61,9 +61,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -77,6 +79,7 @@ import com.dengying.player.data.net.HlsUtil
 import com.dengying.player.player.PlayerEngine
 import com.dengying.player.ui.UiDepsHolder
 import com.dengying.player.ui.components.BottomDock
+import com.dengying.player.ui.components.CapsuleShape
 import com.dengying.player.ui.components.DiscoverSkeleton
 import com.dengying.player.ui.components.DockSpec
 import com.dengying.player.ui.components.DyIcon
@@ -87,7 +90,11 @@ import com.dengying.player.ui.components.GlassPage
 import com.dengying.player.ui.components.GlassPullIndicator
 import com.dengying.player.ui.components.GlassSurface
 import com.dengying.player.ui.components.HomeFeedSkeleton
+import com.dengying.player.ui.components.LanternEasterEggOverlay
+import com.dengying.player.ui.components.LiquidGlassButton
+import com.dengying.player.ui.components.LiquidSegmentedControl
 import com.dengying.player.ui.components.Poster
+import com.dengying.player.ui.components.ScrollEdgeScrim
 import com.dengying.player.ui.components.SkeletonGrid
 import com.dengying.player.ui.components.rememberSkeletonColor
 import com.dengying.player.ui.layout.AdaptiveSpec
@@ -198,6 +205,9 @@ fun IndexScreen(
     var catIdx by androidx.compose.runtime.saveable.rememberSaveable {
         androidx.compose.runtime.mutableStateOf(1)
     }
+    // 顶栏「灯影」Logo 岛彩蛋：光影棱镜放映厅展开态与光源发射原点
+    var easterEggOpen by remember { mutableStateOf(false) }
+    var logoOriginPx by remember { mutableStateOf(Offset.Zero) }
     // 发现窗格：随机片池的种子（下拉刷新 reshuffle）。
     // 首值必须真随机：原先恒 0 → Random(0) 每次冷启同序（用户反馈「不够随机」）。
     // rememberSaveable 仍跨重建保留，只有首次进入 / 进程重启才换一批。
@@ -280,9 +290,8 @@ fun IndexScreen(
             // 我的页不拉数据
         }
     }
-    // 底部悬浮 Dock 的内容避让：Dock 本体高 60 + 悬浮边距 16 + 安全区。
-    // 分类网格/版块流的 contentPadding.bottom 用它——最后一张卡要能滚出 Dock 顶。
-    val bottomReserve = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 76.dp
+    // 底部悬浮液态 Dock 避让：62dp 本体 + 边距 + 安全区
+    val bottomReserve = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 86.dp
 
     // 【发现页混合片池 v5.6】主体 = 六个分类的聚合条目（采集站多源混合，直链几乎
     // 必播，失败率低）；辅料 = tv189 版块运营精选（封面/画质好，但 VIP 独播多、
@@ -507,14 +516,16 @@ fun IndexScreen(
             }
         },
         overlay = {
-            // ---- 悬浮层（玻璃顶栏：品牌 + 长条搜索框）----
-            // v5：「我的」页整条隐藏（该页自带页头 + 右上角设置钮）；搜索改长条。
-            // v5.7：再叠加滚动隐藏——任一窗格下滑时收起，上滑或切页复位。
+            // Apple HIG Scroll Edge Effect：顶部/底部柔和渐隐薄幕，让海报丝滑穿入悬浮液态栏下方
+            if (chromeVisible && pagerState.targetPage != 3) {
+                ScrollEdgeScrim(top = true, height = 84.dp)
+            }
+            if (chromeVisible) {
+                ScrollEdgeScrim(top = false, height = 98.dp)
+            }
+            // ---- 悬浮层（液态玻璃顶栏：品牌胶囊 + 可交互搜索胶囊）----
             androidx.compose.animation.AnimatedVisibility(
                 visible = chromeVisible && pagerState.targetPage != 3,
-                // 【只淡入淡出，不做纵向滑动】(DVP §8) 玻璃的折射是用"表面在根坐标里的
-                // 位置"对齐采样层的；纵向滑动动画期间这个对齐每帧在变，底边会画出错位
-                // 的双线。去掉滑动后玻璃只在固定位置淡入，底边干净。
                 enter = fadeIn(),
                 exit = fadeOut(),
                 modifier =
@@ -526,22 +537,22 @@ fun IndexScreen(
                     modifier =
                         Modifier
                             .fillMaxWidth()
-                            // 【必须补状态栏避让】三端内容都铺到状态栏底下：Android 用
-                            // enableEdgeToEdge()，iOS 用 prefersStatusBarHidden/安全区外扩，
-                            // 鸿蒙在 EntryAbility 调了 setWindowLayoutFullScreen(true)。
-                            // 首页品牌条是普通页面（非全屏播放），仍要避让状态栏；
-                            // 全屏播放的贴边口径见 InlinePlayer 的 6dp 规则。
                             .windowInsetsPadding(WindowInsets.statusBars)
-                            // 顶栏内容限宽 1280dp 居中；搜索框另外限宽 560dp。
                             .padding(start = sideDp, end = sideDp, top = 6.dp, bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    // 玻璃品牌条（44dp 胶囊）。
-                    // 【v5 修复】内层 Row 撑满胶囊高度再垂直居中——之前 Box 默认
-                    // TopStart 对齐，文字在胶囊里不居中（用户实测截图）。
-                    GlassSurface(
-                        modifier = Modifier.height(44.dp),
-                        shape = RoundedCornerShape(22.dp),
+                    LiquidGlassButton(
+                        onClick = { easterEggOpen = true },
+                        modifier = Modifier
+                            .height(44.dp)
+                            .onGloballyPositioned { coords ->
+                                val pos = coords.positionInRoot()
+                                logoOriginPx = Offset(
+                                    x = pos.x + coords.size.width * 0.5f,
+                                    y = pos.y + coords.size.height * 0.5f,
+                                )
+                            },
+                        shape = CapsuleShape,
                     ) {
                         Row(
                             modifier =
@@ -550,8 +561,6 @@ fun IndexScreen(
                                     .padding(horizontal = 14.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            // 【品牌标记：矢量灯形】灯形与自适应图标前景 `ic_launcher_foreground.xml`
-                            // 同一造型（梯形灯罩 + 顶杆 + 光晕），启动图标与首页标题视觉同源。
                             DyIcon(
                                 icon = DyIcons.Lantern,
                                 tint = Palette.Brand,
@@ -566,25 +575,20 @@ fun IndexScreen(
                         }
                     }
                     Spacer(Modifier.width(10.dp))
-                    // 长条搜索框（v5）：占满剩余宽度，玻璃材质，整条可点
-                    GlassSurface(
+                    LiquidGlassButton(
+                        onClick = { onOpenSearch("") },
                         modifier =
                             Modifier
                                 .weight(1f)
-                                // 超宽屏不让搜索框拉成 1100dp 的长条；手机宽度本来就不足 560dp。
                                 .widthIn(max = 560.dp)
                                 .height(44.dp),
-                        shape = RoundedCornerShape(22.dp),
+                        shape = CapsuleShape,
                     ) {
                         Row(
                             modifier =
                                 Modifier
-                                    .fillMaxHeight()
-                                    .clickable(
-                                        interactionSource = remember { MutableInteractionSource() },
-                                        indication = null,
-                                    ) { onOpenSearch("") }
-                                    .padding(horizontal = 14.dp),
+                                    .fillMaxSize()
+                                    .padding(horizontal = 16.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             DyIcon(
@@ -595,15 +599,17 @@ fun IndexScreen(
                             )
                             Text(
                                 text = "搜索片名、演员",
-                                style = MaterialTheme.typography.bodyLarge,
+                                style = MaterialTheme.typography.bodyMedium,
                                 color = Palette.TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
                 }
             }
             // ---- 底部悬浮 Dock（v4）：首页/分类/发现/我的 四窗格 ----
-            // 条下的内容从玻璃背后穿过时被 [GlassBackdropState] 采样实时磨砂。
+            // 条下的内容从玻璃背后穿过时被 [LocalBackdrop] 实时采样折射。
             // v5：选中项绑定 pagerState.targetPage —— 拖动翻页时高光跟着走
             // （spring 动画在 BottomDock 内部平滑追踪），点 Dock 只负责滚动。
             // v5.7：Dock 跟随滚动隐藏/呼出（与顶栏同一 chromeVisible）。
@@ -639,6 +645,12 @@ fun IndexScreen(
                             .padding(top = 56.dp + 8.dp),
                 )
             }
+            // ---- 顶栏「灯影」Logo 岛专属彩蛋：光影棱镜放映厅 ----
+            LanternEasterEggOverlay(
+                visible = easterEggOpen,
+                logoOriginPx = logoOriginPx,
+                onDismiss = { easterEggOpen = false },
+            )
         },
     )
 }
@@ -886,8 +898,8 @@ private fun VideoCard(
             Modifier
                 .fillMaxWidth()
                 .padding(vertical = 2.dp),
-        shape = RoundedCornerShape(14.dp),
-        elevation = 6.dp,
+        shape = RoundedCornerShape(16.dp),
+        elevation = 4.dp,
         liquid = false,
     ) {
         Column(
@@ -904,38 +916,36 @@ private fun VideoCard(
                         Modifier
                             .fillMaxWidth()
                             .height(posterHeight),
-                    cornerRadius = 14,
+                    cornerRadius = 16,
                 )
-                // 角标（"更新至12集"/"高清"之类），压在海报左下
                 if (!v.vod_remarks.isNullOrBlank()) {
                     Text(
                         text = v.vod_remarks ?: "",
                         style = MaterialTheme.typography.labelSmall,
-                        color = androidx.compose.ui.graphics.Color.White,
+                        color = Color.White,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier =
                             Modifier
                                 .align(Alignment.BottomStart)
-                                .padding(4.dp)
-                                .background(
-                                    androidx.compose.ui.graphics
-                                        .Color(0x99000000),
-                                    RoundedCornerShape(5.dp),
-                                ).padding(horizontal = 5.dp, vertical = 2.dp),
+                                .padding(6.dp)
+                                .background(Palette.BadgeScrim, CapsuleShape)
+                                .border(0.5.dp, Color.White.copy(alpha = 0.22f), CapsuleShape)
+                                .padding(horizontal = 7.dp, vertical = 2.dp),
                     )
                 }
             }
             Text(
                 text = v.vod_name,
                 style = MaterialTheme.typography.bodySmall,
+                fontWeight = FontWeight.Medium,
                 color = Palette.TextPrimary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier =
                     Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                        .padding(horizontal = 9.dp, vertical = 8.dp),
             )
         }
     }
@@ -1011,70 +1021,20 @@ private fun CategoryPane(
                     enter = androidx.compose.animation.fadeIn() + androidx.compose.animation.expandVertically(),
                     exit = androidx.compose.animation.fadeOut() + androidx.compose.animation.shrinkVertically(),
                 ) {
-                    GlassSurface(
-                        modifier =
-                            Modifier
-                                // 大屏下 chips 行不跟着 1280dp 内容一起拉长：6 个分类均分整条
-                                // 1600dp 时每格 260dp，点起来像一条横幅。用左右内边距把整行
-                                // 夹到 840dp 并居中，高度取 48dp 满足大屏触控下限。
-                                .padding(top = topPadding, start = chipsSidePadding, end = chipsSidePadding)
-                                .fillMaxWidth()
-                                .height(chipHeight),
-                        shape = RoundedCornerShape(chipHeight / 2),
+                    val catLabels = remember(categories) { categories.drop(1) }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = topPadding, start = chipsSidePadding, end = chipsSidePadding),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        BoxWithConstraints(Modifier.fillMaxHeight()) {
-                            val count = categories.size - 1 // 下标 0 是「推荐」位，不在本页
-                            val cell = maxWidth / count
-                            val hlX by androidx.compose.animation.core.animateDpAsState(
-                                targetValue = cell * (selected - 1).coerceIn(0, count - 1),
-                                animationSpec =
-                                    androidx.compose.animation.core.spring(
-                                        dampingRatio = 0.9f,
-                                        stiffness = 380f,
-                                    ),
-                                label = "catHl",
-                            )
-                            // 高光在下层：先画高光胶囊，再叠文字行
-                            Box(
-                                Modifier
-                                    .offset(x = hlX)
-                                    .width(cell)
-                                    .fillMaxHeight()
-                                    .padding(4.dp)
-                                    .clip(RoundedCornerShape(18.dp))
-                                    .background(Glass.DockHighlight)
-                                    .border(1.dp, Glass.Border, RoundedCornerShape(18.dp)),
-                            )
-                            Row(Modifier.fillMaxSize()) {
-                                for (i in 1 until categories.size) {
-                                    val idx = i
-                                    val sel = selected == idx
-                                    val tag =
-                                        remember(idx) {
-                                            androidx.compose.foundation.interaction
-                                                .MutableInteractionSource()
-                                        }
-                                    Box(
-                                        Modifier
-                                            .weight(1f)
-                                            .fillMaxHeight()
-                                            .clickable(
-                                                interactionSource = tag,
-                                                indication = null,
-                                            ) { onSelect(idx) },
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Text(
-                                            text = categories[idx],
-                                            style = MaterialTheme.typography.bodySmall,
-                                            fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
-                                            color = if (sel) Palette.TextPrimary else Palette.TextSecondary,
-                                            maxLines = 1,
-                                        )
-                                    }
-                                }
-                            }
-                        }
+                        LiquidSegmentedControl(
+                            items = catLabels,
+                            selectedIndex = (selected - 1).coerceIn(0, (catLabels.size - 1).coerceAtLeast(0)),
+                            onSelect = { idx -> onSelect(idx + 1) },
+                            height = chipHeight,
+                            modifier = Modifier.widthIn(max = 840.dp),
+                        )
                     }
                 }
                 PageContent(
@@ -1957,26 +1917,22 @@ private fun DiscoverVideoCard(
                                     ).padding(horizontal = 12.dp, vertical = 6.dp),
                         )
                     }
-                    // 试看链：点进详情可换全片源（交叉信息，不吓退）
                     if (preview) {
                         Text(
                             text = "试看 · 详情页可看全片",
                             style = MaterialTheme.typography.labelMedium,
-                            color = androidx.compose.ui.graphics.Color.White,
+                            color = Color.White,
                             modifier =
                                 Modifier
                                     .align(Alignment.BottomStart)
                                     .padding(10.dp)
-                                    .background(
-                                        androidx.compose.ui.graphics.Color.Black
-                                            .copy(alpha = 0.55f),
-                                        RoundedCornerShape(12.dp),
-                                    ).padding(horizontal = 10.dp, vertical = 5.dp),
+                                    .background(Glass.ClearSurface, CapsuleShape)
+                                    .border(0.5.dp, Color.White.copy(alpha = 0.25f), CapsuleShape)
+                                    .padding(horizontal = 12.dp, vertical = 5.dp),
                         )
                     }
                 }
-                // 信息条：窗下，玻璃卡同底色
-                Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
                     Text(
                         text = item.vod_name ?: "",
                         style = MaterialTheme.typography.titleMedium,
@@ -1984,21 +1940,29 @@ private fun DiscoverVideoCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Text(
-                        text =
-                            buildString {
-                                listOfNotNull(item.vod_year, item.type_name).joinToString(" · ").ifBlank { null }?.let {
-                                    append(it)
-                                    append("  ")
-                                }
-                                append("轻触观看完整影片 ›")
-                            },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Palette.TextSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(top = 3.dp),
-                    )
+                    Row(
+                        modifier = Modifier.padding(top = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val meta = listOfNotNull(item.vod_year, item.type_name).joinToString(" · ")
+                        if (meta.isNotBlank()) {
+                            Text(
+                                text = meta,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Palette.TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Spacer(Modifier.width(8.dp))
+                        }
+                        Text(
+                            text = "轻触观看完整影片 ›",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = Palette.Brand,
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
         }
