@@ -143,6 +143,7 @@ kotlin {
             // api：:app 直接构造 :shared 的装配类型（SourceRepository / Store /
             // PlaybackEngineHost），经由 :ui 暴露比让 :app 重复声明更符合 docs/03 的依赖图。
             api(project(":shared"))
+            api(project(":backdrop"))
 
             implementation(libs.compose.runtime)
             implementation(libs.compose.foundation)

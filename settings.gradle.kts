@@ -44,5 +44,6 @@ dependencyResolutionManagement {
 
 rootProject.name = "DengYing"
 include(":app")
+include(":backdrop")
 include(":shared")
 include(":ui")
