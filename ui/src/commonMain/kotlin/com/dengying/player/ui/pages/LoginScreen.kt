@@ -20,10 +20,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -39,12 +37,15 @@ import androidx.compose.ui.unit.dp
 import com.dengying.player.ui.account.AhAuth
 import com.dengying.player.ui.components.DyIcon
 import com.dengying.player.ui.components.DyIcons
-import com.dengying.player.ui.components.GlassChip
-import com.dengying.player.ui.components.GlassBackButton
-import com.dengying.player.ui.components.GlassTextField
 import com.dengying.player.ui.components.GlassActionButton
+import com.dengying.player.ui.components.GlassBackButton
+import com.dengying.player.ui.components.GlassChip
+import com.dengying.player.ui.components.GlassPage
 import com.dengying.player.ui.components.GlassSurface
-import com.dengying.player.ui.components.glassPageBackdrop
+import com.dengying.player.ui.components.GlassTextField
+import com.dengying.player.ui.components.LiquidDialogContainer
+import com.dengying.player.ui.components.LiquidGlassButton
+import com.dengying.player.ui.components.ScrollEdgeScrim
 import com.dengying.player.ui.theme.Glass
 import com.dengying.player.ui.theme.Palette
 import kotlinx.coroutines.launch
@@ -82,34 +83,17 @@ fun LoginScreen(
     // 保存后本页不会重组，会出现「已保存却仍提示未取得」的错位。
     var hasSavedToken by rememberSaveable { mutableStateOf(AhAuth.savedAppAuthToken().isNotEmpty()) }
 
+    GlassPage(
+        modifier = Modifier.fillMaxSize(),
+        content = {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            // 【透射源】纯色底换成柔光渐变层——玻璃件才有真实内容可透（见 GlassPageBackdrop）
-            .glassPageBackdrop()
             .windowInsetsPadding(WindowInsets.statusBars)
             .verticalScroll(rememberScrollState())
-            .padding(bottom = 28.dp),
+            .padding(top = 60.dp, bottom = 28.dp),
     ) {
-        // ---- 返回顶栏：与子页统一 ----
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(56.dp)
-                .padding(horizontal = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            GlassBackButton(onClick = onBack, modifier = Modifier.padding(end = 10.dp))
-            Text(
-                text = "登录",
-                style = MaterialTheme.typography.titleMedium,
-                color = Palette.TextPrimary,
-                modifier = Modifier.weight(1f),
-            )
-            Spacer(Modifier.width(44.dp))
-        }
-
-        Spacer(Modifier.height(18.dp))
+        Spacer(Modifier.height(10.dp))
         // ---- 品牌区 ----
         GlassSurface(
             modifier = Modifier
@@ -341,16 +325,35 @@ fun LoginScreen(
             )
         }
     }
+        },
+        overlay = {
+            ScrollEdgeScrim(top = true, height = 84.dp)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .windowInsetsPadding(WindowInsets.statusBars)
+                    .height(56.dp)
+                    .padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                GlassBackButton(onClick = onBack, modifier = Modifier.padding(end = 10.dp))
+                Text(
+                    text = "登录",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Palette.TextPrimary,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(44.dp))
+            }
 
-    if (showTokenSheet && isDebug) {
-        AlertDialog(
-            onDismissRequest = { showTokenSheet = false },
-            containerColor = Palette.CardBg,
-            title = {
-                Text("登录服务令牌", style = MaterialTheme.typography.titleSmall)
-            },
-            text = {
-                Column {
+            if (showTokenSheet && isDebug) {
+                LiquidDialogContainer(onDismiss = { showTokenSheet = false }) {
+                    Text(
+                        text = "登录服务令牌",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = Palette.TextPrimary,
+                    )
+                    Spacer(Modifier.height(10.dp))
                     Text(
                         "签名令牌 app_auth_token（与 ts 绑定，300 秒内有效）",
                         style = MaterialTheme.typography.labelMedium,
@@ -376,53 +379,57 @@ fun LoginScreen(
                         placeholder = "粘贴 refresh_token（可留空）",
                         modifier = Modifier.fillMaxWidth(),
                     )
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        if (tokenDraft.isNotBlank()) AhAuth.submitAppAuthToken(tokenDraft)
-                        hasSavedToken = AhAuth.savedAppAuthToken().isNotEmpty()
-                        if (sessionDraft.isNotBlank()) {
-                            scope.launch {
-                                busy = true
-                                feedback = "登录中.."
-                                success = false
-                                when (val outcome = AhAuth.submitRefreshToken(sessionDraft)) {
-                                    is AhAuth.Outcome.Ok -> {
-                                        feedback = outcome.message
-                                        success = true
-                                    }
-                                    is AhAuth.Outcome.Error -> {
-                                        // 原始消息含令牌/HTTP 码等内部信息，只进日志
-                                        com.dengying.player.platform.Log.w(
-                                            "DY/Auth",
-                                            "auth failed: ${outcome.message}",
-                                        )
-                                        feedback = com.dengying.player.ui.account.authErrorMessage(outcome.message)
-                                    }
-                                }
-                                busy = false
-                            }
-                        } else {
-                            feedback = if (tokenDraft.isNotBlank()) {
-                                "已保存签名令牌，请立即点「登 录」（300 秒内有效）"
-                            } else {
-                                "未填写任何令牌"
-                            }
-                            success = false
+                    Spacer(Modifier.height(18.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        LiquidGlassButton(
+                            onClick = { showTokenSheet = false },
+                            modifier = Modifier.weight(1f).height(44.dp),
+                        ) {
+                            Text("取消", style = MaterialTheme.typography.bodyMedium, color = Palette.TextPrimary)
                         }
-                        showTokenSheet = false
-                    },
-                ) {
-                    Text(if (sessionDraft.isNotBlank()) "保存并登录" else "保存", color = Palette.Brand)
+                        GlassActionButton(
+                            text = if (sessionDraft.isNotBlank()) "保存并登录" else "保存",
+                            onClick = {
+                                if (tokenDraft.isNotBlank()) AhAuth.submitAppAuthToken(tokenDraft)
+                                hasSavedToken = AhAuth.savedAppAuthToken().isNotEmpty()
+                                if (sessionDraft.isNotBlank()) {
+                                    scope.launch {
+                                        busy = true
+                                        feedback = "登录中.."
+                                        success = false
+                                        when (val outcome = AhAuth.submitRefreshToken(sessionDraft)) {
+                                            is AhAuth.Outcome.Ok -> {
+                                                feedback = outcome.message
+                                                success = true
+                                            }
+                                            is AhAuth.Outcome.Error -> {
+                                                com.dengying.player.platform.Log.w(
+                                                    "DY/Auth",
+                                                    "auth failed: ${outcome.message}",
+                                                )
+                                                feedback = com.dengying.player.ui.account.authErrorMessage(outcome.message)
+                                            }
+                                        }
+                                        busy = false
+                                    }
+                                } else {
+                                    feedback = if (tokenDraft.isNotBlank()) {
+                                        "已保存签名令牌，请立即点「登 录」（300 秒内有效）"
+                                    } else {
+                                        "未填写任何令牌"
+                                    }
+                                    success = false
+                                }
+                                showTokenSheet = false
+                            },
+                            modifier = Modifier.weight(1f).height(44.dp),
+                        )
+                    }
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { showTokenSheet = false }) {
-                    Text("取消", color = Palette.TextSecondary)
-                }
-            },
-        )
-    }
+            }
+        },
+    )
 }

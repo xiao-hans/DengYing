@@ -19,10 +19,10 @@ import androidx.savedstate.SavedState
 import androidx.savedstate.read
 import com.dengying.player.data.download.DownloadCenter
 import com.dengying.player.ui.AppStartupSignals
-import com.dengying.player.ui.components.GlassBackdropState
-import com.dengying.player.ui.components.LocalGlassBackdrop
-import com.dengying.player.ui.components.glassBackdrop
 import com.dengying.player.ui.layout.AdaptiveSpec
+import com.dengying.player.ui.components.NoopBackdrop
+import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.dengying.player.ui.layout.LocalAdaptiveSpec
 import com.dengying.player.ui.pages.DetailScreen
 import com.dengying.player.ui.pages.DownloadsScreen
@@ -110,15 +110,10 @@ fun DengYingNavHost(
         }
     }
 
-    // 【采样状态是全局单例，采样图层是每页私有的】
-    // 曾经把 `Modifier.glassBackdrop` 挂在下面这个 Box 上（祖先），它把整棵
-    // NavHost 录进图层——玻璃件自己也在图层里，玻璃再 drawLayer(同一图层)
-    // 就是自引用，RenderThread 无限递归到栈溢出（SIGSEGV / 512 frames）。
-    // 现在采样层由每个页面的 `Modifier.glassPageBackdrop()` 提供，且**只录
-    // 柔光渐变、不录内容树**，所以图层里永远没有玻璃件，结构上不可能递归。
-    // 这里只负责把 state 挂进 CompositionLocal 供 GlassSurface 读取。
-    val glassBackdrop = remember { GlassBackdropState() }
-    CompositionLocalProvider(LocalGlassBackdrop provides glassBackdrop) {
+    // 仅在根级更新弹窗展示时启用全屏采样，平时零额外图层录制开销；
+    // 常规页面由各自的 GlassPage(content, overlay) 提供独立 LayerBackdrop。
+    val updateDialogInfo = UpdateNoticeController.dialogInfo
+    val rootDialogBackdrop = rememberLayerBackdrop()
     val deps = remember { UiDepsHolder.get() }
     // 自动检查不阻塞首帧：请求在 IO 上发出，失败只更新「我的」页状态。
     // 只认冷启动：转屏/重建会让 NavHost 重组，但不应周期性再弹更新提示。
@@ -144,6 +139,11 @@ fun DengYingNavHost(
     // 且不同层级测到的尺寸容易互相打架。这里只把结果下发，NavHost 的调用点不变：
     // 转屏/改窗口只让消费方重组，导航栈、pager 与播放会话都不重建。
     AdaptiveRoot {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .then(if (updateDialogInfo != null) Modifier.layerBackdrop(rootDialogBackdrop) else Modifier),
+        ) {
         NavHost(navController = nav, startDestination = Routes.INDEX) {
 
         composable(Routes.INDEX) {
@@ -419,8 +419,9 @@ fun DengYingNavHost(
             RegisterScreen(onBack = { nav.popBackStack() })
         }
         }
+        }
 
-        UpdateNoticeController.dialogInfo?.let { info ->
+        updateDialogInfo?.let { info ->
             UpdateNoticeDialog(
                 info = info,
                 ignored = UpdateNoticeController.isIgnored(info),
@@ -444,9 +445,9 @@ fun DengYingNavHost(
                     if (opened) UpdateNoticeController.dismissDialog()
                     opened
                 },
+                backdrop = if (updateDialogInfo != null) rootDialogBackdrop else NoopBackdrop,
             )
         }
-    }
     }
 }
 

@@ -39,6 +39,7 @@ import androidx.compose.ui.unit.dp
 import com.dengying.player.data.download.DownloadCenter
 import com.dengying.player.data.download.DownloadGroup
 import com.dengying.player.data.download.groupDownloads
+import com.dengying.player.ui.components.CapsuleShape
 import com.dengying.player.ui.components.EmptyView
 import com.dengying.player.ui.components.GlassBackButton
 import com.dengying.player.ui.components.GlassChip
@@ -46,6 +47,7 @@ import com.dengying.player.ui.components.GlassClearButton
 import com.dengying.player.ui.components.GlassPage
 import com.dengying.player.ui.components.GlassSurface
 import com.dengying.player.ui.components.Poster
+import com.dengying.player.ui.components.ScrollEdgeScrim
 import com.dengying.player.ui.components.formatBytesText
 import com.dengying.player.ui.layout.LocalAdaptiveSpec
 import com.dengying.player.ui.theme.Palette
@@ -119,6 +121,7 @@ fun DownloadsScreen(
             }
         },
         overlay = {
+            ScrollEdgeScrim(top = true, height = 84.dp)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -158,11 +161,11 @@ private fun DownloadGroupCard(
 ) {
     GlassSurface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        elevation = 6.dp,
+        shape = RoundedCornerShape(18.dp),
+        elevation = 4.dp,
         liquid = false,
     ) {
-        Column(modifier = Modifier.padding(12.dp)) {
+        Column(modifier = Modifier.padding(14.dp)) {
             Row(
                 modifier = Modifier.clickable(
                     interactionSource = MutableInteractionSource(),
@@ -174,11 +177,11 @@ private fun DownloadGroupCard(
                 Poster(
                     url = group.vodPic,
                     title = group.vodName,
-                    modifier = Modifier.width(64.dp).height(88.dp),
-                    cornerRadius = 6,
+                    modifier = Modifier.width(66.dp).height(90.dp),
+                    cornerRadius = 10,
                 )
                 Column(
-                    modifier = Modifier.weight(1f).padding(start = 10.dp),
+                    modifier = Modifier.weight(1f).padding(start = 12.dp),
                 ) {
                     Text(
                         text = group.vodName.ifEmpty { "未命名影片" },
@@ -198,13 +201,13 @@ private fun DownloadGroupCard(
                             .fillMaxWidth()
                             .padding(top = 6.dp)
                             .height(4.dp)
-                            .background(Palette.SearchBg, RoundedCornerShape(2.dp)),
+                            .background(Palette.SearchBg, CapsuleShape),
                     ) {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth(group.progress.coerceIn(0f, 1f))
                                 .height(4.dp)
-                                .background(Palette.Brand, RoundedCornerShape(2.dp)),
+                                .background(Palette.Brand, CapsuleShape),
                         )
                     }
                     Text(

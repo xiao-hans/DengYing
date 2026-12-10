@@ -27,11 +27,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.dengying.player.ui.UiDepsHolder
+import com.dengying.player.ui.components.CapsuleShape
 import com.dengying.player.ui.components.EmptyView
 import com.dengying.player.ui.components.GlassBackButton
-import com.dengying.player.ui.components.GlassSurface
-import com.dengying.player.ui.components.Poster
 import com.dengying.player.ui.components.GlassPage
+import com.dengying.player.ui.components.GlassSurface
+import com.dengying.player.ui.components.LiquidGlassButton
+import com.dengying.player.ui.components.Poster
+import com.dengying.player.ui.components.ScrollEdgeScrim
 import com.dengying.player.ui.layout.LocalAdaptiveSpec
 import com.dengying.player.ui.navigation.Routes
 import com.dengying.player.ui.theme.Palette
@@ -96,8 +99,8 @@ fun FavoritesScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(vertical = 2.dp),
-                        shape = RoundedCornerShape(14.dp),
-                        elevation = 6.dp,
+                        shape = RoundedCornerShape(18.dp),
+                        elevation = 4.dp,
                         liquid = false,
                     ) {
                         Row(
@@ -114,21 +117,21 @@ fun FavoritesScreen(
                                         )
                                     )
                                 }
-                                .padding(10.dp),
+                                .padding(12.dp),
                         ) {
                             Poster(
                                 url = item.vod_pic,
                                 title = item.vod_name,
                                 modifier = Modifier
-                                    .width(70.dp)
-                                    .height(96.dp),
-                                cornerRadius = 6,
+                                    .width(72.dp)
+                                    .height(98.dp),
+                                cornerRadius = 10,
                             )
                             Column(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .height(96.dp)
-                                    .padding(start = 10.dp),
+                                    .height(98.dp)
+                                    .padding(start = 12.dp),
                             ) {
                                 Text(
                                     text = item.vod_name,
@@ -143,8 +146,9 @@ fun FavoritesScreen(
                                     style = MaterialTheme.typography.labelMedium,
                                     color = Palette.Danger,
                                     modifier = Modifier
+                                        .background(Palette.DangerSoft, CapsuleShape)
                                         .clickable { vm.remove(item) }
-                                        .padding(vertical = 10.dp),
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
                                 )
                             }
                         }
@@ -155,7 +159,7 @@ fun FavoritesScreen(
     }
         },
         overlay = {
-            // ---- 顶栏（玻璃 overlay：采样下方列表）----
+            ScrollEdgeScrim(top = true, height = 84.dp)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -173,25 +177,29 @@ fun FavoritesScreen(
                     color = Palette.TextPrimary,
                     modifier = Modifier.weight(1f),
                 )
-                // OPS-005：源状态的调试入口（需求原文要求"个人资产页外的独立页面"）
-                Text(
-                    text = "源状态",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = Palette.Brand,
-                    modifier = Modifier
-                        .height(44.dp)
-                        .clickable(onClick = onOpenSourceStatus)
-                        .padding(horizontal = 8.dp, vertical = 12.dp),
-                )
-                Text(
-                    text = "历史",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = Palette.Brand,
-                    modifier = Modifier
-                        .height(44.dp)
-                        .clickable(onClick = onOpenHistory)
-                        .padding(horizontal = 8.dp, vertical = 12.dp),
-                )
+                LiquidGlassButton(
+                    onClick = onOpenSourceStatus,
+                    modifier = Modifier.height(38.dp),
+                ) {
+                    Text(
+                        text = "源状态",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = Palette.Brand,
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                LiquidGlassButton(
+                    onClick = onOpenHistory,
+                    modifier = Modifier.height(38.dp),
+                ) {
+                    Text(
+                        text = "历史",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = Palette.Brand,
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                    )
+                }
             }
         },
     )

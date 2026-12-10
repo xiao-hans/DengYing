@@ -5,6 +5,7 @@ import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -36,6 +37,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
@@ -628,15 +631,17 @@ fun InlinePlayer(
         )
 
         if (boosting) {
+            val cinemaAccent = Palette.CinemaAccent
             Text(
                 text = "${PlaybackPrefs.labelOf(PlaybackPrefs.boostSpeed)} 加速中",
                 style = MaterialTheme.typography.labelMedium,
-                color = Color.White,
+                color = cinemaAccent,
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .padding(top = 12.dp)
-                    .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
-                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                    .background(Color(0xB80B0E16), CapsuleShape)
+                    .border(0.6.dp, cinemaAccent.copy(alpha = 0.42f), CapsuleShape)
+                    .padding(horizontal = 14.dp, vertical = 7.dp),
             )
         }
 
@@ -700,9 +705,12 @@ fun InlinePlayer(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    // 【全屏控件贴边】控制栏铺满屏幕宽度并贴住底边，内嵌位保持原样。
-                    .background(Color.Black.copy(alpha = 0.5f))
-                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(Color.Transparent, Color.Black.copy(alpha = 0.78f)),
+                        ),
+                    )
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 // 2026-11-27 用户口径：上一集/播放/下一集统一放最左。
@@ -747,64 +755,25 @@ fun InlinePlayer(
                         modifier = Modifier.width(44.dp),
                     )
                 }
-                // 计划 13 §3.5：直播也画进度条，但只作为状态线，不能点、不能拖
-                // （横滑 seek 在画面手势层已丢弃）。点播照旧可点可拖。
-                BoxWithConstraints(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(progressHeightDp.dp)
-                        .then(
-                            if (live) Modifier else Modifier
-                                .pointerInput(Unit) {
-                                    detectTapGestures { offset ->
-                                        // 点进度条直接跳转（按点击位置比例）
-                                        val ratio = (offset.x / size.width).coerceIn(0f, 1f)
-                                        onSeek((duration * ratio).toLong())
-                                    }
-                                }
-                                .pointerInput(Unit) {
-                                    detectHorizontalDragGestures(
-                                        onDragStart = {
-                                            dragging = true
-                                            dragValue = curTime
-                                        },
-                                        onDragEnd = {
-                                            dragging = false
-                                            onSeek(dragValue)
-                                        },
-                                        onHorizontalDrag = { change, delta ->
-                                            change.consume()
-                                            val ratio = (change.position.x / size.width).coerceIn(0f, 1f)
-                                            dragValue = (duration * ratio).toLong()
-                                        },
-                                    )
-                                },
-                        ),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    val w = maxWidth
-                    // 轨道
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(3.dp)
-                            .background(Color.White.copy(alpha = 0.3f), RoundedCornerShape(2.dp)),
-                    )
-                    // 已播部分
-                    Box(
-                        modifier = Modifier
-                            .width(w * fraction)
-                            .height(3.dp)
-                            .background(Palette.Danger, RoundedCornerShape(2.dp)),
-                    )
-                    // 滑块（小圆点，只在拖动时放大）
-                    Box(
-                        modifier = Modifier
-                            .offset(x = w * fraction - 5.dp)
-                            .size(if (dragging) (progressThumbDp + 3f).dp else progressThumbDp.dp)
-                            .background(Palette.Danger, CircleShape),
-                    )
-                }
+                // 液态玻璃进度条（点播可点击/拖拽，拖动时滑块膨胀为色散透明液滴；直播仅作状态线）
+                LiquidProgressSlider(
+                    fraction = fraction,
+                    enabled = !live,
+                    onSeekCommit = { ratio ->
+                        val target = (duration * ratio).toLong()
+                        pendingSeekMs = target
+                        onSeek(target)
+                    },
+                    onScrubbing = { isDragging, ratio ->
+                        dragging = isDragging
+                        if (isDragging) {
+                            dragValue = (duration * ratio).toLong()
+                        }
+                    },
+                    height = progressHeightDp.coerceAtLeast(24f).dp,
+                    accentColor = Palette.CinemaAccent,
+                    modifier = Modifier.weight(1f),
+                )
 
                 Spacer(Modifier.width(6.dp))
                 if (!live) {
@@ -824,28 +793,34 @@ fun InlinePlayer(
                 if (fullscreen && !live) {
                     Text(
                         text = if (speed == 1.0f) "倍速" else if (speed == 2.0f) "2x" else "${speed}x",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (speed == 1.0f) Color.White else Palette.Danger,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (speed == 1.0f) Color.White else Palette.CinemaAccent,
                         modifier = Modifier
+                            .clip(CapsuleShape)
+                            .background(Color.White.copy(alpha = 0.12f), CapsuleShape)
+                            .border(0.5.dp, Color.White.copy(alpha = 0.22f), CapsuleShape)
                             .clickable {
                                 val (nextZoom, nextSpeed) = toggleSpeedSheet(speedSheet, zoomSheet)
                                 zoomSheet = nextZoom
                                 speedSheet = nextSpeed
                             }
-                            .padding(horizontal = 8.dp, vertical = 8.dp),
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
                     )
-                    Spacer(Modifier.width(4.dp))
+                    Spacer(Modifier.width(6.dp))
                 }
                 if (fullscreen && !live && episodeCount > 1 && onOpenEpisodes != null) {
                     Text(
                         text = "选集",
-                        style = MaterialTheme.typography.labelSmall,
+                        style = MaterialTheme.typography.labelMedium,
                         color = Color.White,
                         modifier = Modifier
+                            .clip(CapsuleShape)
+                            .background(Color.White.copy(alpha = 0.12f), CapsuleShape)
+                            .border(0.5.dp, Color.White.copy(alpha = 0.22f), CapsuleShape)
                             .clickable { onOpenEpisodes!!() }
-                            .padding(horizontal = 8.dp, vertical = 8.dp),
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
                     )
-                    Spacer(Modifier.width(4.dp))
+                    Spacer(Modifier.width(6.dp))
                 }
                 InlineIconButton(
                     // FR-711：全屏形态下同一颗键变为「退出全屏」
@@ -938,8 +913,12 @@ private fun FullscreenTopBar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(Color.Black.copy(alpha = 0.35f))
-                .padding(top = 6.dp, bottom = 4.dp),
+                .background(
+                    Brush.verticalGradient(
+                        listOf(Color.Black.copy(alpha = 0.72f), Color.Transparent),
+                    ),
+                )
+                .padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             InlineIconButton(
@@ -948,17 +927,13 @@ private fun FullscreenTopBar(
                 onClick = onExitFullscreen,
                 sizeDp = controlSizeDp,
             )
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.width(10.dp))
             Text(
                 text = titleText,
                 style = MaterialTheme.typography.bodyMedium,
                 color = Color.White,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                // 标题吃掉剩余宽度，把「画面 / 投屏」顶到最右边。
-                // 之前用 weight(1f, fill=false) 再加一个 weight(1f) Spacer，
-                // 两个权重各分一半剩余空间，右侧按钮被推到屏幕中间偏右
-                // （真机 2026-11-21：投屏停在 x=1926，离右边还差 700px）。
                 modifier = Modifier.weight(1f),
             )
             Text(
@@ -966,17 +941,24 @@ private fun FullscreenTopBar(
                 style = MaterialTheme.typography.labelMedium,
                 color = Color.White,
                 modifier = Modifier
+                    .clip(CapsuleShape)
+                    .background(Color.White.copy(alpha = 0.14f), CapsuleShape)
+                    .border(0.5.dp, Color.White.copy(alpha = 0.24f), CapsuleShape)
                     .clickable(onClick = onZoomClick)
-                    .padding(horizontal = 10.dp, vertical = 10.dp),
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
             )
             if (onCast != null) {
+                Spacer(Modifier.width(8.dp))
                 Text(
                     text = "投屏",
                     style = MaterialTheme.typography.labelLarge,
                     color = Color.White,
                     modifier = Modifier
+                        .clip(CapsuleShape)
+                        .background(Color.White.copy(alpha = 0.14f), CapsuleShape)
+                        .border(0.5.dp, Color.White.copy(alpha = 0.24f), CapsuleShape)
                         .clickable(onClick = onCast)
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                        .padding(horizontal = 14.dp, vertical = 7.dp),
                 )
             }
         }
@@ -994,18 +976,20 @@ private fun ZoomSheetPanel(
     modifier: Modifier = Modifier,
 ) {
     if (!visible) return
-    GlassSurface(
-        modifier = modifier,
-        shape = RoundedCornerShape(14.dp),
-        fill = Glass.DarkFill,
-        elevation = 0.dp,
+    val shape = RoundedCornerShape(18.dp)
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .background(Color(0xD810131C), shape)
+            .border(0.75.dp, Color.White.copy(alpha = 0.24f), shape),
     ) {
         Column(modifier = Modifier.padding(vertical = 6.dp)) {
             for (mode in VideoZoomMode.entries) {
+                val active = zoomMode == mode
                 Text(
                     text = zoomLabel(mode),
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (zoomMode == mode) Palette.Danger else Color.White,
+                    color = if (active) Palette.CinemaAccent else Color.White,
                     modifier = Modifier
                         .clickable {
                             onZoomChange(mode)
@@ -1017,7 +1001,7 @@ private fun ZoomSheetPanel(
         }
     }
 }
-/** 全屏形态倍速面板（玻璃 + 档位列表，当前档 Danger 高亮）。抽出动机见 [FullscreenTopBar]。 */
+
 @Composable
 private fun SpeedSheetPanel(
     visible: Boolean,
@@ -1027,20 +1011,20 @@ private fun SpeedSheetPanel(
     modifier: Modifier = Modifier,
 ) {
     if (!visible) return
-    GlassSurface(
-        modifier = modifier,
-        shape = RoundedCornerShape(18.dp),
-        fill = Glass.DarkFill,
-        elevation = 0.dp,
+    val shape = RoundedCornerShape(18.dp)
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .background(Color(0xD810131C), shape)
+            .border(0.75.dp, Color.White.copy(alpha = 0.24f), shape),
     ) {
-        Column(
-            modifier = Modifier.padding(vertical = 6.dp),
-        ) {
+        Column(modifier = Modifier.padding(vertical = 6.dp)) {
             for (v in SPEED_OPTIONS) {
+                val active = speed == v
                 Text(
                     text = "${if (v == 1.0f) "1.0" else if (v == 2.0f) "2.0" else v.toString()}x",
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (speed == v) Palette.Danger else Color.White,
+                    color = if (active) Palette.CinemaAccent else Color.White,
                     modifier = Modifier
                         .clickable {
                             onSpeedChange(v)
@@ -1093,16 +1077,21 @@ private fun InlineIconButton(
     Box(
         modifier = Modifier
             .size(sizeDp.dp)
+            .clip(CircleShape)
             .background(
-                Color.White.copy(alpha = if (enabled) 0.12f else 0.06f),
+                Color.White.copy(alpha = if (enabled) 0.14f else 0.06f),
                 CircleShape,
+            )
+            .border(
+                width = 0.6.dp,
+                color = Color.White.copy(alpha = if (enabled) 0.26f else 0.10f),
+                shape = CircleShape,
             )
             .clickable(enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         DyIcon(
             icon = icon,
-            // 禁用态压暗但不隐藏：用户要能看出"有上一集/下一集这个能力"
             tint = Color.White.copy(alpha = if (enabled) 1f else 0.35f),
             size = (sizeDp * 0.56f).dp,
             contentDescription = label,

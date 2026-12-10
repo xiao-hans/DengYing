@@ -1,6 +1,9 @@
 package com.dengying.player.ui.pages
 
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -31,6 +34,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
@@ -40,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import com.dengying.player.core.HOME_HOT_TITLE
 import com.dengying.player.core.HomeSection
 import com.dengying.player.core.VideoItem
+import com.dengying.player.ui.components.CapsuleShape
 import com.dengying.player.ui.components.GlassSurface
 import com.dengying.player.ui.components.HomeFeedSkeleton
 import com.dengying.player.ui.components.Poster
@@ -232,20 +237,27 @@ private fun HeroCarousel(
                 modifier =
                     Modifier
                         .align(Alignment.CenterHorizontally)
-                        .padding(top = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        .padding(top = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 for (i in items.indices) {
+                    val active = i == pager.currentPage
+                    val dotW by animateDpAsState(
+                        targetValue = if (active) 18.dp else 6.dp,
+                        animationSpec = spring(dampingRatio = 0.8f, stiffness = 420f),
+                        label = "heroDotW",
+                    )
                     Box(
                         modifier =
                             Modifier
-                                .size(width = if (i == pager.currentPage) 14.dp else 5.dp, height = 5.dp)
-                                .clip(RoundedCornerShape(3.dp))
+                                .size(width = dotW, height = 6.dp)
+                                .clip(CapsuleShape)
                                 .background(
-                                    if (i == pager.currentPage) {
+                                    if (active) {
                                         Palette.Brand
                                     } else {
-                                        Palette.TextSecondary.copy(alpha = 0.35f)
+                                        Palette.TextSecondary.copy(alpha = 0.28f)
                                     },
                                 ),
                     )
@@ -261,30 +273,43 @@ private fun HeroCard(
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
+    val isDark = Palette.IsDark
+    val heroShape = RoundedCornerShape(24.dp)
     Box(
         modifier =
             modifier
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
-                .clip(RoundedCornerShape(22.dp))
+                .shadow(
+                    elevation = if (isDark) 14.dp else 10.dp,
+                    shape = heroShape,
+                    ambientColor = Palette.CardShadow,
+                    spotColor = Palette.CardShadow,
+                )
+                .clip(heroShape)
+                .border(
+                    width = 0.75.dp,
+                    color = Color.White.copy(alpha = if (isDark) 0.16f else 0.45f),
+                    shape = heroShape,
+                )
                 .clickable(onClick = onClick),
     ) {
         Poster(
             url = landPic(v),
             title = v.vod_name,
             modifier = Modifier.fillMaxSize(),
-            cornerRadius = 22,
+            cornerRadius = 24,
         )
         Box(
             modifier =
                 Modifier
                     .fillMaxSize()
-                    // 固定黑色渐变是图片上的文字遮罩；下方白字只叠在这层遮罩上，不跟随主题
                     .background(
                         Brush.verticalGradient(
-                            0f to Color.Transparent,
-                            0.45f to Color.Black.copy(alpha = 0.10f),
-                            1f to Color.Black.copy(alpha = 0.86f),
+                            0f to Color.Black.copy(alpha = 0.08f),
+                            0.42f to Color.Transparent,
+                            0.72f to Color.Black.copy(alpha = 0.42f),
+                            1f to Color.Black.copy(alpha = 0.88f),
                         ),
                     ),
         )
@@ -498,16 +523,16 @@ private fun SectionHeader(
         Box(
             modifier =
                 Modifier
-                    .width(3.dp)
-                    .height(15.dp)
-                    .background(Palette.Brand, RoundedCornerShape(2.dp)),
+                    .width(3.5.dp)
+                    .height(16.dp)
+                    .background(Palette.Brand, CapsuleShape),
         )
-        Spacer(Modifier.width(7.dp))
+        Spacer(Modifier.width(8.dp))
         Text(
             text = title,
             style = MaterialTheme.typography.titleMedium,
             color = Palette.TextPrimary,
-            fontWeight = FontWeight.SemiBold,
+            fontWeight = FontWeight.Bold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
@@ -517,6 +542,9 @@ private fun SectionHeader(
                 text = "$count 部",
                 style = MaterialTheme.typography.labelSmall,
                 color = Palette.TextSecondary,
+                modifier = Modifier
+                    .background(Palette.SearchBg, CapsuleShape)
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
             )
         }
     }
@@ -531,17 +559,19 @@ private fun Badge(
     Box(
         modifier =
             modifier
-                .clip(RoundedCornerShape(6.dp))
-                .background(Color.Black.copy(alpha = 0.55f))
+                .clip(CapsuleShape)
+                .background(Palette.BadgeScrim)
+                .border(0.5.dp, Color.White.copy(alpha = 0.22f), CapsuleShape)
                 .padding(
-                    horizontal = if (compact) 5.dp else 7.dp,
+                    horizontal = if (compact) 7.dp else 9.dp,
                     vertical = if (compact) 2.dp else 3.dp,
                 ),
     ) {
         Text(
             text = text,
             style = MaterialTheme.typography.labelSmall,
-            color = Color.White.copy(alpha = 0.92f),
+            fontWeight = FontWeight.Medium,
+            color = Color.White.copy(alpha = 0.94f),
             maxLines = 1,
         )
     }

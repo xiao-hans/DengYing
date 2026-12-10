@@ -1,61 +1,232 @@
 package com.dengying.player.ui.components
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.isSpecified
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.util.fastCoerceAtMost
+import androidx.compose.ui.util.lerp
 import com.dengying.player.ui.theme.Glass
 import com.dengying.player.ui.theme.Palette
+import com.kyant.backdrop.Backdrop
+import com.kyant.backdrop.drawBackdrop
+import com.kyant.backdrop.effects.blur
+import com.kyant.backdrop.effects.lens
+import com.kyant.backdrop.effects.vibrancy
+import com.kyant.backdrop.highlight.Highlight
+import com.kyant.backdrop.highlight.HighlightStyle
+import com.kyant.backdrop.shadow.Shadow
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.sin
+import kotlin.math.tanh
 
-/**
- * 统一玻璃交互控件（v1.2.7 视觉归并）。
- *
- * 此前返回箭头、输入框、主按钮、清空按钮在 8 个页面各写一份：灰底、墨色实底、
- * 裸字形混着用，改一处就要改八处。这里按「圆环玻璃 / 玻璃输入框 / 玻璃动作按钮」
- * 三种原子件收口，页面只传文案与事件；玻璃 token 统一走 [GlassSurface]，不复制
- * 颜色与描边。内容卡一律 liquid=false——全屏采样会把滚动帧率拖穿，见
- * [GlassBackdrop.kt] 的注释。
- *
- * 热区按共享域约定的 MIN_TOUCH_DP（44dp）取，视觉尺寸与热区解耦；
- * ui 模块不直接依赖 shared 的 domain 包，这里保持同一数值即可。
- */
 private val ControlSize = 44.dp
-private val ControlShape = RoundedCornerShape(16.dp)
-private val CircleGlassShape = CircleShape
+private val FieldShape = RoundedCornerShape(16.dp)
 
 /**
- * 圆环玻璃图标按钮：返回、设置、清空等单点动作共用。
- *
- * @param dark 播放器暗玻璃控制层用：面改 Glass.DarkFill，图标固定白色。
- * @param tint 非暗层默认取主题主文字色；暗层的白色默认值与 Glass.DarkFill 成对。
+ * 真实液态玻璃交互按钮（移植自 `Kyant0/AndroidLiquidGlass 2.0.2` `LiquidButton`）：
+ * - 按下产生平滑液态微胀、阻尼跟手位移、方向弹性拉伸与触控点高光；
+ * - 传 [tint] 时走 `BlendMode.Hue + 78% 染色玻璃`（用于每页唯一的主 CTA）。
  */
+@Composable
+fun LiquidGlassButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    shape: Shape = CapsuleShape,
+    enabled: Boolean = true,
+    isInteractive: Boolean = true,
+    tint: Color = Color.Unspecified,
+    surfaceColor: Color = Color.Unspecified,
+    dark: Boolean = false,
+    backdrop: Backdrop = LocalBackdrop.current,
+    content: @Composable RowScope.() -> Unit,
+) {
+    val inSampled = LocalGlassInSampledContent.current
+    val isDark = Palette.IsDark
+    val animationScope = rememberCoroutineScope()
+    val interactiveHighlight = remember(animationScope) {
+        InteractiveHighlight(animationScope = animationScope)
+    }
+
+    val resolvedSurface = when {
+        surfaceColor.isSpecified -> surfaceColor
+        dark -> Glass.ClearSurface
+        tint.isSpecified -> Color.Unspecified
+        else -> Glass.RegularSurface
+    }
+    val highlightColor = if (dark) Color.White.copy(alpha = 0.56f) else Glass.HighlightColor
+    val shadowColor = Glass.AmbientShadow
+    val useRealBackdrop = !inSampled && backdrop !== NoopBackdrop
+
+    val drawMod = if (!inSampled) {
+        Modifier
+            .drawBackdrop(
+                backdrop = backdrop,
+                shape = { shape },
+                effects = {
+                    if (useRealBackdrop) {
+                        vibrancy()
+                        blur(if (dark) 4.dp.toPx() else 5.dp.toPx())
+                        val minHalf = (size.minDimension * 0.45f).coerceAtLeast(1f)
+                        lens(
+                            refractionHeight = 11.dp.toPx().coerceAtMost(minHalf),
+                            refractionAmount = 22.dp.toPx().coerceAtMost(size.minDimension * 0.6f),
+                            depthEffect = true,
+                        )
+                    }
+                },
+                highlight = {
+                    Highlight(
+                        width = 0.65.dp,
+                        blurRadius = 0.35.dp,
+                        alpha = if (dark || isDark) 0.78f else 0.95f,
+                        style = HighlightStyle.Default(
+                            color = highlightColor,
+                            angle = 45f,
+                            falloff = 1.15f,
+                        ),
+                    )
+                },
+                shadow = {
+                    Shadow(
+                        radius = 14.dp,
+                        offset = DpOffset(0.dp, 4.dp),
+                        color = shadowColor,
+                    )
+                },
+                layerBlock = if (isInteractive && enabled) {
+                    {
+                        val width = size.width.coerceAtLeast(1f)
+                        val height = size.height.coerceAtLeast(1f)
+                        val progress = interactiveHighlight.pressProgress
+                        val scale = lerp(1f, 1f + 4.dp.toPx() / height, progress)
+                        val maxOffset = size.minDimension.coerceAtLeast(1f)
+                        val offset = interactiveHighlight.offset
+                        translationX = maxOffset * tanh(0.05f * offset.x / maxOffset)
+                        translationY = maxOffset * tanh(0.05f * offset.y / maxOffset)
+
+                        val maxDragScale = 4.dp.toPx() / height
+                        val offsetAngle = atan2(offset.y, offset.x)
+                        val maxDim = size.maxDimension.coerceAtLeast(1f)
+                        scaleX = scale + maxDragScale * abs(cos(offsetAngle) * offset.x / maxDim) *
+                            (width / height).fastCoerceAtMost(1f)
+                        scaleY = scale + maxDragScale * abs(sin(offsetAngle) * offset.y / maxDim) *
+                            (height / width).fastCoerceAtMost(1f)
+                    }
+                } else {
+                    null
+                },
+                onDrawSurface = {
+                    if (tint.isSpecified) {
+                        if (useRealBackdrop) {
+                            drawRect(tint, blendMode = BlendMode.Hue)
+                            drawRect(tint.copy(alpha = 0.80f))
+                        } else {
+                            drawRect(tint)
+                        }
+                    }
+                    if (resolvedSurface.isSpecified) {
+                        drawRect(resolvedSurface)
+                    }
+                },
+            )
+            .then(if (isInteractive && enabled) interactiveHighlight.modifier else Modifier)
+            .then(if (isInteractive && enabled) interactiveHighlight.gestureModifier else Modifier)
+    } else {
+        // 处在内容层（如设置页/表单内）：干净高光微胀实体胶囊，杜绝自引用
+        val fallbackBg = when {
+            tint.isSpecified -> tint
+            dark -> Glass.ClearSurface
+            else -> Palette.SearchBg
+        }
+        Modifier
+            .then(
+                if (!isDark && tint.isSpecified) {
+                    Modifier.shadow(
+                        elevation = 6.dp,
+                        shape = shape,
+                        ambientColor = tint.copy(alpha = 0.30f),
+                        spotColor = tint.copy(alpha = 0.30f),
+                    )
+                } else {
+                    Modifier
+                },
+            )
+            .clip(shape)
+            .background(fallbackBg, shape)
+            .border(
+                width = 0.75.dp,
+                color = if (tint.isSpecified) Color.White.copy(alpha = 0.25f) else Palette.CardBorder,
+                shape = shape,
+            )
+            .then(if (isInteractive && enabled) interactiveHighlight.modifier else Modifier)
+            .then(if (isInteractive && enabled) interactiveHighlight.gestureModifier else Modifier)
+    }
+
+    Row(
+        modifier = modifier
+            .then(drawMod)
+            .clickable(
+                enabled = enabled,
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                role = Role.Button,
+                onClick = onClick,
+            ),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+        content = content,
+    )
+}
+
+/** 圆形液态玻璃图标按钮：返回、设置、更多等单点动作共用（统一 44dp 热区）。 */
 @Composable
 fun GlassCircleButton(
     icon: DyIcon,
@@ -64,34 +235,26 @@ fun GlassCircleButton(
     modifier: Modifier = Modifier,
     dark: Boolean = false,
     tint: Color = if (dark) Color.White else Palette.TextPrimary,
-    iconSize: androidx.compose.ui.unit.Dp = 20.dp,
+    iconSize: Dp = 20.dp,
     enabled: Boolean = true,
 ) {
-    GlassSurface(
-        modifier = modifier
-            .size(ControlSize)
-            .clickable(
-                enabled = enabled,
-                indication = null,
-                interactionSource = MutableInteractionSource(),
-                onClick = onClick,
-            ),
-        shape = CircleGlassShape,
-        fill = if (dark) Glass.DarkFill else Glass.Fill,
-        elevation = 6.dp,
-        liquid = true,
+    LiquidGlassButton(
+        onClick = onClick,
+        modifier = modifier.size(ControlSize),
+        shape = CircleShape,
+        enabled = enabled,
+        dark = dark,
     ) {
         DyIcon(
             icon = icon,
-            tint = tint,
+            tint = if (enabled) tint else tint.copy(alpha = 0.38f),
             size = iconSize,
             contentDescription = contentDescription,
-            modifier = Modifier.align(Alignment.Center),
         )
     }
 }
 
-/** 统一的返回圆环：所有二级页顶栏都用它，不再各自画裸箭头。 */
+/** 统一液态返回圆钮。 */
 @Composable
 fun GlassBackButton(
     onClick: () -> Unit,
@@ -107,7 +270,7 @@ fun GlassBackButton(
     )
 }
 
-/** 清空按钮：玻璃胶囊 + 圆环垃圾桶图标，一眼看出是破坏性操作。 */
+/** 清空液态胶囊按钮：破坏性操作警示红标识。 */
 @Composable
 fun GlassClearButton(
     text: String,
@@ -115,51 +278,38 @@ fun GlassClearButton(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
 ) {
-    GlassSurface(
-        modifier = modifier
-            .height(ControlSize)
-            .clickable(
-                enabled = enabled,
-                indication = null,
-                interactionSource = MutableInteractionSource(),
-                onClick = onClick,
-            ),
-        // 【形状必须是圆角胶囊，不能是 CircleShape】宽度由内容撑开（图标 + 文字），
-        // 用 CircleShape 时圆按**短边**（44dp 高）画，横向再长就变成「圆里塞着
-        // 溢出的文字」——实测「清空」两个字直接戳出圆外。圆角半径取高度一半，
-        // 单图标时仍是一个正圆，带文字时自然变成胶囊。
-        shape = RoundedCornerShape(ControlSize / 2),
-        fill = Glass.Fill,
-        elevation = 6.dp,
-        liquid = true,
+    val danger = if (enabled) Palette.Danger else Palette.TextSecondary.copy(alpha = 0.45f)
+    LiquidGlassButton(
+        onClick = onClick,
+        modifier = modifier.height(ControlSize),
+        shape = CapsuleShape,
+        enabled = enabled,
     ) {
         Row(
-            modifier = Modifier
-                .align(Alignment.Center)
-                .padding(horizontal = 14.dp),
+            modifier = Modifier.padding(horizontal = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             DyIcon(
                 icon = DyIcons.ClearAll,
-                tint = Palette.Danger,
+                tint = danger,
                 size = 16.dp,
                 contentDescription = null,
             )
             Spacer(Modifier.width(5.dp))
             Text(
                 text = text,
-                style = MaterialTheme.typography.labelMedium,
-                color = Palette.Danger,
+                style = MaterialTheme.typography.labelLarge,
+                color = danger,
             )
         }
     }
 }
 
 /**
- * 玻璃输入框：搜索页 / 登录页 / 注册页共用。
- *
- * 容器色用 Glass.ChipFill（半透明）而不是 Palette.SearchBg（不透明灰），
- * 圆角与高度固定，外层 [GlassSurface] 提供细边与高光，避免「玻璃卡里再塞灰块」。
+ * 液态玻璃输入框（告别生硬 Material3 `OutlinedTextField`）：
+ * - 在悬浮浮层（如搜索页顶栏）呈现真实折射胶囊玻璃；
+ * - 在表单内容卡（登录/注册页）呈现干净抬升输入槽；
+ * - 聚焦态平滑亮起琥珀光环。
  */
 @Composable
 fun GlassTextField(
@@ -174,92 +324,128 @@ fun GlassTextField(
     focusRequester: FocusRequester? = null,
     trailingText: String? = null,
     onTrailingClick: (() -> Unit)? = null,
-    /** 尾部图标：与 [trailingText] 二选一，图标优先 */
     trailingIcon: DyIcon? = null,
+    leadingIcon: DyIcon? = null,
 ) {
+    val inSampled = LocalGlassInSampledContent.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
+    val focusRing by animateColorAsState(
+        targetValue = if (focused) Palette.Brand.copy(alpha = 0.75f) else Color.Transparent,
+        animationSpec = tween(180),
+        label = "fieldFocusRing",
+    )
+    val shape = if (!inSampled) CapsuleShape else FieldShape
+
     GlassSurface(
-        modifier = modifier.height(48.dp),
-        shape = ControlShape,
-        fill = Glass.ChipFill,
-        elevation = 4.dp,
-        liquid = true,
+        modifier = modifier
+            .height(48.dp)
+            .then(
+                if (focused) Modifier.border(1.5.dp, focusRing, shape) else Modifier,
+            ),
+        shape = shape,
+        fill = if (inSampled) Palette.SearchBg else Glass.Fill,
+        elevation = if (inSampled) 0.dp else 8.dp,
+        liquid = !inSampled,
     ) {
-        OutlinedTextField(
-            value = value,
-            onValueChange = onValueChange,
-            placeholder = {
-                Text(
-                    text = placeholder,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = Palette.TextSecondary,
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .padding(start = 16.dp, end = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (leadingIcon != null) {
+                DyIcon(
+                    icon = leadingIcon,
+                    tint = if (focused) Palette.Brand else Palette.TextSecondary,
+                    size = 18.dp,
+                    contentDescription = null,
                 )
-            },
-            singleLine = true,
-            shape = ControlShape,
-            visualTransformation = if (password) PasswordVisualTransformation() else VisualTransformation.None,
-            keyboardOptions = KeyboardOptions(
-                keyboardType = keyboardType,
-                imeAction = imeAction,
-            ),
-            keyboardActions = KeyboardActions(
-                onSearch = { onSearch?.invoke() },
-                onDone = { onSearch?.invoke() },
-            ),
-            colors = TextFieldDefaults.colors(
-                focusedContainerColor = Color.Transparent,
-                unfocusedContainerColor = Color.Transparent,
-                disabledContainerColor = Color.Transparent,
-                focusedIndicatorColor = Color.Transparent,
-                unfocusedIndicatorColor = Color.Transparent,
-                disabledIndicatorColor = Color.Transparent,
-                cursorColor = Palette.TextPrimary,
-                focusedTextColor = Palette.TextPrimary,
-                unfocusedTextColor = Palette.TextPrimary,
-            ),
-            textStyle = MaterialTheme.typography.bodyMedium,
-            trailingIcon = when {
+                Spacer(Modifier.width(10.dp))
+            }
+            Box(
+                modifier = Modifier.weight(1f),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                if (value.isEmpty()) {
+                    Text(
+                        text = placeholder,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Palette.TextSecondary,
+                        maxLines = 1,
+                    )
+                }
+                BasicTextField(
+                    value = value,
+                    onValueChange = onValueChange,
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(
+                        color = Palette.TextPrimary,
+                    ),
+                    cursorBrush = SolidColor(Palette.Brand),
+                    visualTransformation = if (password) {
+                        PasswordVisualTransformation()
+                    } else {
+                        VisualTransformation.None
+                    },
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = keyboardType,
+                        imeAction = imeAction,
+                    ),
+                    keyboardActions = KeyboardActions(
+                        onSearch = { onSearch?.invoke() },
+                        onDone = { onSearch?.invoke() },
+                    ),
+                    interactionSource = interactionSource,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(
+                            if (focusRequester != null) Modifier.focusRequester(focusRequester)
+                            else Modifier,
+                        ),
+                )
+            }
+            when {
                 trailingIcon != null && onTrailingClick != null -> {
-                    {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = onTrailingClick,
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
                         DyIcon(
                             icon = trailingIcon,
                             tint = Palette.TextSecondary,
-                            size = 20.dp,
-                            modifier = Modifier
-                                .clickable(
-                                    indication = null,
-                                    interactionSource = remember { MutableInteractionSource() },
-                                    onClick = onTrailingClick,
-                                )
-                                .padding(horizontal = 12.dp),
+                            size = 18.dp,
                         )
                     }
                 }
+
                 trailingText != null && onTrailingClick != null -> {
-                    {
-                        Text(
-                            text = trailingText,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Palette.TextSecondary,
-                            modifier = Modifier
-                                .clickable(onClick = onTrailingClick)
-                                .padding(horizontal = 10.dp),
-                        )
-                    }
+                    Text(
+                        text = trailingText,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = Palette.Brand,
+                        modifier = Modifier
+                            .clip(CapsuleShape)
+                            .clickable(onClick = onTrailingClick)
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                    )
                 }
-                else -> null
-            },
-            modifier = Modifier
-                .matchParentSize()
-                .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
-        )
+            }
+        }
     }
 }
 
 /**
- * 玻璃主按钮：搜索 / 登录 / 注册共用，48dp 与 [GlassTextField] 严格等高。
- *
- * 面用 [Glass.ActionFill] 近实底，文字用同主题成对的 [Glass.ActionText]；
- * 与输入框的透射玻璃形成一档可辨的边界。
+ * 主动作按钮（搜索 / 登录 / 注册 / 更新主 CTA）：
+ * 琥珀灯影染色液态玻璃按钮（`BlendMode.Hue` + 78% 透色），每页克制使用 ≤1–2 个。
  */
 @Composable
 fun GlassActionButton(
@@ -268,36 +454,38 @@ fun GlassActionButton(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     busy: Boolean = false,
+    prominent: Boolean = true,
 ) {
-    GlassSurface(
-        modifier = modifier
-            .height(48.dp)
-            .clickable(
-                enabled = enabled,
-                indication = null,
-                interactionSource = MutableInteractionSource(),
-                onClick = onClick,
-            ),
-        shape = ControlShape,
-        // 主按钮用近实底：与输入框同为玻璃时，60% 白叠 60% 白只差 1~2 色阶，轮廓消失
-        fill = Glass.ActionFill,
-        elevation = 8.dp,
-        // 主按钮不走液态采样：采样后的模糊会把描边和投影一起柔掉，边界又没了
-        liquid = false,
+    val bgTint = if (prominent) {
+        if (enabled) Glass.ActionFill else Glass.ActionFill.copy(alpha = 0.45f)
+    } else {
+        Color.Unspecified
+    }
+    val fg = if (prominent) Glass.ActionText else Palette.TextPrimary
+
+    LiquidGlassButton(
+        onClick = onClick,
+        modifier = modifier.height(48.dp),
+        shape = CapsuleShape,
+        enabled = enabled && !busy,
+        tint = bgTint,
     ) {
-        Box(modifier = Modifier.matchParentSize(), contentAlignment = Alignment.Center) {
+        Box(
+            modifier = Modifier.padding(horizontal = 14.dp),
+            contentAlignment = Alignment.Center,
+        ) {
             if (busy) {
                 CircularProgressIndicator(
                     modifier = Modifier.size(20.dp),
                     strokeWidth = 2.dp,
-                    color = Glass.ActionText,
+                    color = fg,
                 )
             } else {
                 Text(
                     text = text,
                     style = MaterialTheme.typography.bodyLarge,
                     fontWeight = FontWeight.SemiBold,
-                    color = Glass.ActionText,
+                    color = fg,
                 )
             }
         }

@@ -29,11 +29,12 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.dengying.player.ui.account.AhAuth
 import com.dengying.player.ui.components.DyIcons
-import com.dengying.player.ui.components.GlassBackButton
-import com.dengying.player.ui.components.GlassTextField
 import com.dengying.player.ui.components.GlassActionButton
+import com.dengying.player.ui.components.GlassBackButton
+import com.dengying.player.ui.components.GlassPage
 import com.dengying.player.ui.components.GlassSurface
-import com.dengying.player.ui.components.glassPageBackdrop
+import com.dengying.player.ui.components.GlassTextField
+import com.dengying.player.ui.components.ScrollEdgeScrim
 import com.dengying.player.ui.theme.Palette
 import kotlinx.coroutines.launch
 
@@ -63,31 +64,16 @@ fun RegisterScreen(
     var feedback by rememberSaveable { mutableStateOf("") }
     var success by rememberSaveable { mutableStateOf(false) }
 
+    GlassPage(
+        modifier = Modifier.fillMaxSize(),
+        content = {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            // 【透射源】纯色底换成柔光渐变层——玻璃件才有真实内容可透（见 GlassPageBackdrop）
-            .glassPageBackdrop()
             .windowInsetsPadding(WindowInsets.statusBars)
             .verticalScroll(rememberScrollState())
-            .padding(bottom = 28.dp),
+            .padding(top = 60.dp, bottom = 28.dp),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(56.dp)
-                .padding(horizontal = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            GlassBackButton(onClick = onBack, modifier = Modifier.padding(end = 10.dp))
-            Text(
-                text = "创建账号",
-                style = MaterialTheme.typography.titleMedium,
-                color = Palette.TextPrimary,
-                modifier = Modifier.weight(1f),
-            )
-        }
-
         Spacer(Modifier.height(10.dp))
         if (isDebug) {
             GlassSurface(
@@ -220,4 +206,25 @@ fun RegisterScreen(
             }
         }
     }
+        },
+        overlay = {
+            ScrollEdgeScrim(top = true, height = 84.dp)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .windowInsetsPadding(WindowInsets.statusBars)
+                    .height(56.dp)
+                    .padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                GlassBackButton(onClick = onBack, modifier = Modifier.padding(end = 10.dp))
+                Text(
+                    text = "创建账号",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Palette.TextPrimary,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        },
+    )
 }

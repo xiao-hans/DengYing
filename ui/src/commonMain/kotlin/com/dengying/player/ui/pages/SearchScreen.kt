@@ -40,18 +40,20 @@ import com.dengying.player.core.DiscoverItem
 import com.dengying.player.core.VideoItem
 import com.dengying.player.core.capsOf
 import com.dengying.player.domain.ui.ConfirmSpec
+import com.dengying.player.ui.components.CapsuleShape
 import com.dengying.player.ui.components.ConfirmDialog
 import com.dengying.player.ui.components.DyIcon
 import com.dengying.player.ui.components.DyIcons
-import com.dengying.player.ui.components.GlassBackButton
-import com.dengying.player.ui.components.GlassTextField
 import com.dengying.player.ui.components.GlassActionButton
+import com.dengying.player.ui.components.GlassBackButton
 import com.dengying.player.ui.components.GlassClearButton
+import com.dengying.player.ui.components.GlassPage
 import com.dengying.player.ui.components.GlassSurface
+import com.dengying.player.ui.components.GlassTextField
 import com.dengying.player.ui.components.Poster
+import com.dengying.player.ui.components.ScrollEdgeScrim
 import com.dengying.player.ui.components.SkeletonResultRows
 import com.dengying.player.ui.components.rememberSkeletonColor
-import com.dengying.player.ui.components.GlassPage
 import com.dengying.player.ui.layout.LocalAdaptiveSpec
 import com.dengying.player.ui.navigation.Routes
 import com.dengying.player.ui.theme.Palette
@@ -224,7 +226,8 @@ fun SearchScreen(
     }
         },
         overlay = {
-            // ---- 搜索栏（玻璃 overlay：采样下方列表）----
+            ScrollEdgeScrim(top = true, height = 84.dp)
+            // ---- 搜索栏（液态玻璃 overlay：实时采样下方结果列表）----
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -248,25 +251,29 @@ fun SearchScreen(
                     focusRequester = focusRequester,
                     imeAction = ImeAction.Search,
                     onSearch = { vm.doSearch() },
+                    leadingIcon = DyIcons.Search,
+                    trailingIcon = if (s.keyword.isNotEmpty()) DyIcons.Close else null,
+                    onTrailingClick = if (s.keyword.isNotEmpty()) ({ vm.onKeywordChange("") }) else null,
                 )
                 Spacer(Modifier.width(8.dp))
                 // 搜索中显示「取消」（FR-207 的可取消入口），否则显示「搜索」
                 GlassActionButton(
                     text = if (s.searching) "取消" else "搜索",
                     onClick = { if (s.searching) vm.cancelSearch() else vm.doSearch() },
+                    prominent = !s.searching,
                     modifier = Modifier.width(76.dp),
+                )
+            }
+
+            if (s.showClearConfirm) {
+                ConfirmDialog(
+                    spec = ConfirmSpec.searchHistoryClearSpec(),
+                    onConfirm = { vm.doClearHistory() },
+                    onDismiss = { vm.dismissClearHistory() },
                 )
             }
         },
     )
-
-    if (s.showClearConfirm) {
-        ConfirmDialog(
-            spec = ConfirmSpec.searchHistoryClearSpec(),
-            onConfirm = { vm.doClearHistory() },
-            onDismiss = { vm.dismissClearHistory() },
-        )
-    }
 }
 
 /**
@@ -297,14 +304,14 @@ private fun SuggestBlock(
         ) {
             for (it in items) {
                 GlassSurface(
-                    shape = RoundedCornerShape(16.dp),
-                    elevation = 4.dp,
+                    shape = CapsuleShape,
+                    elevation = 2.dp,
                     liquid = false,
                 ) {
                     Row(
                         modifier = Modifier
                             .clickable { onClick(it.title) }
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
@@ -364,14 +371,14 @@ private fun HistoryBlock(
         ) {
             for (kw in history) {
                 GlassSurface(
-                    shape = RoundedCornerShape(16.dp),
-                    elevation = 4.dp,
+                    shape = CapsuleShape,
+                    elevation = 2.dp,
                     liquid = false,
                 ) {
                     Row(
                         modifier = Modifier
                             .clickable { onClick(kw) }
-                            .padding(start = 12.dp, end = 10.dp, top = 6.dp, bottom = 6.dp),
+                            .padding(start = 14.dp, end = 10.dp, top = 7.dp, bottom = 7.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
@@ -380,7 +387,7 @@ private fun HistoryBlock(
                             color = Palette.TextPrimary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.width(120.dp),
+                            modifier = Modifier.widthIn(max = 160.dp),
                         )
                         // 【原为 "×" 字形】字号只有 bodySmall 时十字很细，热区也小。
                         // 改矢量图标 + 显式 size，热区由 padding 补足。
@@ -406,29 +413,29 @@ private fun ResultRow(item: VideoItem, onClick: () -> Unit) {
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = 2.dp),
-        shape = RoundedCornerShape(14.dp),
-        elevation = 6.dp,
+        shape = RoundedCornerShape(16.dp),
+        elevation = 4.dp,
         liquid = false,
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .clickable(onClick = onClick)
-                .padding(10.dp),
+                .padding(12.dp),
         ) {
         Poster(
             url = item.vod_pic,
             title = item.vod_name,
             modifier = Modifier
-                .width(80.dp)
-                .height(110.dp),
-            cornerRadius = 6,
+                .width(82.dp)
+                .height(112.dp),
+            cornerRadius = 10,
         )
         Column(
             modifier = Modifier
                 .weight(1f)
-                .height(110.dp)
-                .padding(start = 10.dp),
+                .height(112.dp)
+                .padding(start = 12.dp),
         ) {
             Text(
                 text = item.vod_name,
@@ -467,13 +474,19 @@ private fun ResultRow(item: VideoItem, onClick: () -> Unit) {
                         style = MaterialTheme.typography.labelSmall,
                         color = Palette.TextSecondary,
                     )
+                    Spacer(Modifier.width(8.dp))
                 }
-                Text(
-                    text = sourceLabel(item._source),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Palette.Brand,
-                    modifier = Modifier.padding(start = 8.dp),
-                )
+                val srcText = sourceLabel(item._source)
+                if (srcText.isNotEmpty()) {
+                    Text(
+                        text = srcText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Palette.Brand,
+                        modifier = Modifier
+                            .background(Palette.AccentSoft, CapsuleShape)
+                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                    )
+                }
             }
         }
         }
