@@ -61,21 +61,22 @@ export DEVECO_SDK_HOME="D:/DevEco Studio/sdk"
 
 ```
 app/      Android 壳：Activity、ExoPlayer 装配、DLNA / GMS 投屏
+backdrop/ 跨平台液态玻璃引擎（Kyant0/AndroidLiquidGlass 2.0.2，Apache-2.0，Android AGSL + iOS/鸿蒙 SkSL）
 shared/   跨平台逻辑：core / domain / data / player / platform
 ui/       跨平台 Compose UI：pages / components / navigation / theme / viewmodel
 iosApp/   iOS 壳工程（Xcode），Run Script 调 :ui:embedAndSignAppleFrameworkForXcode
 harmony/  鸿蒙壳工程（DevEco Studio / hvigor），不参与 Gradle 构建
 ```
 
-依赖方向单向：`app → ui → shared`。
+依赖方向单向：`app → ui → shared`，`ui → backdrop`。
 
 `local.properties` 不入库。
 
 ## 当前状态
 
-当前版本 **1.5.2 / 1000502**（Android / iOS / 鸿蒙三端版本声明一致）。
+当前版本 **1.6.0 / 1000600**（Android / iOS / 鸿蒙三端版本声明一致）。
 
-- **Android**：功能完整（豆瓣首页、跨源桥接、六分类与详情秒开、搜索、播放、收藏、历史、离线下载、DLNA + GMS 投屏），Release APK 已用固定证书构建；2026-12-06 实测 `:shared:jvmTest` 777 例、`:shared:testDebugUnitTest` 181 例、`:ui:testDebugUnitTest` 158 例、`:app:testDebugUnitTest` 41 例全绿，`:app:assembleRelease` 成功；MuMu 模拟器与物理真机 vivo V2419A 完成首页、分类秒开、播放源并发首包与内嵌全片起播验证（DLNA + GMS 投屏链路与 Release 包现场运行未单独验证）。
+- **Android**：全站 11 页与播放器浮层完成液态玻璃（`:backdrop`，Kyant0/AndroidLiquidGlass 2.0.2 Apache-2.0）视觉重构、深浅双主题重构、设置页 6 组 WCAG AA 主题色选择（晴空蓝 / 琥珀金 / 翡翠绿 / 绯樱红 / 暮光紫 / 极简墨）及顶栏「灯影」Logo 岛「光影棱镜放映厅」互动彩蛋；2026-12-10 实测 `:shared:jvmTest` 805 例、`:ui:testDebugUnitTest` 188 例、`:app:testDebugUnitTest` 55 例全绿，`:app:assembleRelease` 成功（固定 `CN=DengYing` 证书签名）；物理真机 vivo V2419A（Android 17 / API 37）已完成 Debug 与 Release 包覆盖安装、首页与液态玻璃折射实机核验（DLNA + GMS 投屏链路未在本版单独复验）。
   - DLNA 投屏通道：SSDP 发现、设备描述解析、AVTransport 播放控制与状态轮询；与 GMS Cast 由 `CompositeCastController` 合并成一路，协议判定逻辑可离线单测，socket 与 HTTP 留在 `:app`。
 - **iOS**：已并入本工程，Windows 侧验证 `:ui:compileKotlinIosArm64` 与 `:ui:compileKotlinIosSimulatorArm64`（klib 级编译）通过；framework 链接、Xcode 构建、模拟器与真机运行未验证，需 macOS。
 - **鸿蒙**：`:ui:linkDebugSharedOhosX64` 与 `:ui:linkDebugSharedOhosArm64` 链接通过，可打未签名 HAP；首页分类与搜索经 NAPI 接入并实测，详情、播放、收藏、发现/排行尚未接入 ArkTS 壳，当前运行的是 NAPI 探针页。
