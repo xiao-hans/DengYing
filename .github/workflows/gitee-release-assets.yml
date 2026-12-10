@@ -126,6 +126,14 @@ jobs:
           print("release notes updated: id=%s name=%s" % (data.get("id"), data.get("name")))
           PY
 
+      - name: Prune older Gitee releases
+        if: ${{ !inputs.dry_run && steps.release.outputs.id != '' }}
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          TAG: ${{ steps.tag.outputs.name }}
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/scripts/gitee-release-prune.sh" "$TAG" || true
+
       - name: List existing Gitee attachments
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}

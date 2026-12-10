@@ -46,6 +46,10 @@ runs:
         test -n "$RELEASE_ID" || { echo "::error::无法解析或创建 Gitee Release $TAG"; exit 1; }
         echo "gitee release id=$RELEASE_ID"
 
+        # 1.5 Gitee 仅保留最新一版：目标 Release 确认存在后删除所有更早版本的 Release（不删 $TAG 本身，
+        #     确保同版本的 APK / HAP / IPA 错峰上传互不误伤，同时先腾出附件空间）。
+        bash "$GITHUB_ACTION_PATH/../../scripts/gitee-release-prune.sh" "$TAG" || true
+
         # 2. 列附件：同名字节数一致就跳过，同名不同大小先删再传。
         curl -sS "$BASE/releases/$RELEASE_ID/attach_files?access_token=$GITEE_TOKEN&per_page=100" -o /tmp/gitee-attach.json
         SAME=$(python3 - "$NAME" "$SIZE" <<'PY'
