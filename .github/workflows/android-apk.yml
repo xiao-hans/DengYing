@@ -31,6 +31,10 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      # Maven Central 偶发 429/5xx；缓存 Gradle 依赖，减少每次全量解析带来的限流概率。
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
       - name: Set up Android SDK 36
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
@@ -59,7 +63,37 @@ jobs:
           RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
           RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
           RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
-        run: ./gradlew --no-daemon :app:assembleRelease
+        run: |
+          set +e
+          LOG="$RUNNER_TEMP/gradle-build.log"
+          : > "$LOG"
+          for attempt in 1 2 3; do
+            echo "::group::Gradle build attempt $attempt/3"
+            ./gradlew --no-daemon --console=plain \
+              -Dorg.gradle.internal.repository.max.retries=5 \
+              -Dorg.gradle.internal.repository.initial.backoff=2000 \
+              -Dorg.gradle.internal.http.connectionTimeout=60000 \
+              -Dorg.gradle.internal.http.socketTimeout=60000 \
+              :app:assembleRelease 2>&1 | tee -a "$LOG"
+            status=${PIPESTATUS[0]}
+            echo "::endgroup::"
+            if [ "$status" -eq 0 ]; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              break
+            fi
+            if grep -Eqi '429|too many requests|status code 50[0-9]|service unavailable|gateway time-?out|read timed out|connect timed out|connection reset|unexpected eof|temporary failure in name resolution|could not resolve' "$LOG"; then
+              backoff=$((attempt * 30))
+              echo "::warning::Gradle 构建因依赖仓库瞬时限流/网络错误失败（attempt $attempt/3），${backoff}s 后重试"
+              sleep "$backoff"
+            else
+              echo "::error::Gradle 构建失败，日志未见限流/网络错误特征，不重试"
+              exit 1
+            fi
+          done
+          echo "::error::Gradle 构建重试 3 次仍失败"
+          exit 1
 
       - name: Verify APK is signed
         run: |
