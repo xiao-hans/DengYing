@@ -51,46 +51,63 @@ runs:
         bash "$GITHUB_ACTION_PATH/../../scripts/gitee-release-prune.sh" "$TAG" || true
 
         # 2. 列附件：同名字节数一致就跳过，同名不同大小先删再传。
-        curl -sS "$BASE/releases/$RELEASE_ID/attach_files?access_token=$GITEE_TOKEN&per_page=100" -o /tmp/gitee-attach.json
-        SAME=$(python3 - "$NAME" "$SIZE" <<'PY'
-        import json,sys
-        name,size=sys.argv[1],int(sys.argv[2])
-        data=json.load(open("/tmp/gitee-attach.json"))
-        for a in data if isinstance(data,list) else []:
-            if a.get("name")==name and int(a.get("size") or 0)==size:
-                print(a.get("id")); break
-        PY
-        ) || true
+        #    Gitee 的列表接口有短暂一致性窗口，刚上传完可能查不到；统一由脚本带重试读取。
+        SAME=$(bash "$GITHUB_ACTION_PATH/../../scripts/gitee-attachment-id.sh" "$RELEASE_ID" "$NAME" "$SIZE" || true)
         if [ -n "$SAME" ]; then
           echo "Gitee 已有同名同大小附件（id=$SAME），跳过"
           exit 0
         fi
-        STALE=$(python3 - "$NAME" <<'PY'
-        import json,sys
-        name=sys.argv[1]
-        data=json.load(open("/tmp/gitee-attach.json"))
-        for a in data if isinstance(data,list) else []:
-            if a.get("name")==name:
-                print(a.get("id")); break
-        PY
-        ) || true
+        STALE=$(bash "$GITHUB_ACTION_PATH/../../scripts/gitee-attachment-id.sh" "$RELEASE_ID" "$NAME" || true)
         if [ -n "$STALE" ]; then
           echo "删除同名旧附件 id=$STALE"
           curl -sS -X DELETE "$BASE/releases/$RELEASE_ID/attach_files/$STALE?access_token=$GITEE_TOKEN" || true
         fi
 
-        # 3. 上传。失败重试 3 次；Gitee 偶发 403 限流也在这一步兜。
+        # 3. 上传。Gitee 偶发 429/5xx，或 curl 在 0 字节等待后超时；
+        #    超时不等于失败——文件可能已经落地。每轮都用 attach_files 按「名字+字节数」核实，
+        #    确认落地即视为成功，避免把「已上传但响应超时」误报成 failure。
+        MAX_TIME=$(( 120 + SIZE / 153600 ))   # 约 150 KiB/s + 120s 握手余量
+        if [ "$MAX_TIME" -lt 300 ]; then MAX_TIME=300; fi
+        if [ "$MAX_TIME" -gt 900 ]; then MAX_TIME=900; fi
+        echo "upload max-time=${MAX_TIME}s"
+
         for attempt in 1 2 3; do
           CODE=$(curl -4 -sS -o /tmp/gitee-upload.json -w '%{http_code}' -H "Expect:" \
-            --connect-timeout 15 --max-time 300 \
+            --connect-timeout 15 --max-time "$MAX_TIME" \
             -X POST "$BASE/releases/$RELEASE_ID/attach_files?access_token=$GITEE_TOKEN" \
             -F "file=@$FILE" || echo 000)
           if [ "$CODE" = "201" ] || [ "$CODE" = "200" ]; then
-            echo "已上传 $NAME -> $(python3 -c 'import json;print(json.load(open("/tmp/gitee-upload.json")).get("browser_download_url",""))' 2>/dev/null || true)"
+            echo "上传返回 status=$CODE，校验附件列表..."
+          else
+            echo "上传失败 status=$CODE (attempt $attempt/3): $(head -c 200 /tmp/gitee-upload.json 2>/dev/null || true)" >&2
+          fi
+
+          # 超时/断连时服务端可能仍在落盘，给它更长的确认窗口，避免重复上传。
+          CHECKS=5
+          if [ "$CODE" = "000" ]; then CHECKS=10; fi
+          LANDED=""
+          VERIFY_RC=0
+          for check in $(seq 1 "$CHECKS"); do
+            LANDED=$(bash "$GITHUB_ACTION_PATH/../../scripts/gitee-attachment-id.sh" "$RELEASE_ID" "$NAME" "$SIZE") || VERIFY_RC=$?
+            if [ -n "$LANDED" ]; then
+              break
+            fi
+            if [ "$VERIFY_RC" -ne 0 ]; then
+              echo "::warning::Gitee 附件列表暂时不可读，继续尝试确认" >&2
+            fi
+            sleep 3
+          done
+          if [ -n "$LANDED" ]; then
+            echo "Gitee 已确认 $NAME ($SIZE bytes) 落地（id=$LANDED）"
             exit 0
           fi
-          echo "上传失败 status=$CODE (attempt $attempt/3): $(head -c 200 /tmp/gitee-upload.json)" >&2
-          sleep $((attempt * 15))
+          if [ "$CODE" = "201" ] || [ "$CODE" = "200" ]; then
+            echo "::error::Gitee 返回 $CODE，但附件列表未确认 $NAME 落地（可能仍在同步）"
+            exit 1
+          fi
+          if [ "$attempt" -lt 3 ]; then
+            sleep $((attempt * 15))
+          fi
         done
-        echo "::error::Gitee 上传失败：$NAME"
+        echo "::error::Gitee 上传失败：$NAME（3 次重试后仍未在 attach_files 列表确认落地）"
         exit 1
