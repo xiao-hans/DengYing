@@ -113,16 +113,20 @@ class DownloadCenterSpeedupTest {
     }
 
     @Test
-    fun hlsSegmentsNeverExceedThreeConcurrent() {
+    fun hlsSingleTaskBurstsAboveThreeWithinCap() {
         val inFlight = AtomicInteger(0)
         val peak = AtomicInteger(0)
-        HttpClient.textForTest = { _, _, _, _ -> HttpClient.HttpResult(200, M3U8, 0) }
-        DownloadCenter.segmentDelayMs = 80
+        val largeM3u8 = buildString {
+            append("#EXTM3U\n#EXT-X-TARGETDURATION:10\n")
+            repeat(24) { i -> append("seg$i.ts\n") }
+        }
+        HttpClient.textForTest = { _, _, _, _ -> HttpClient.HttpResult(200, largeM3u8, 0) }
+        DownloadCenter.segmentDelayMs = 40
         HttpClient.streamingForTest = { _, _, _, _, onChunk ->
             val now = inFlight.incrementAndGet()
             peak.updateAndGet { maxOf(it, now) }
             try {
-                delay(80)
+                delay(40)
                 onChunk(MP4)
                 HttpClient.HttpBinaryResult(200, ByteArray(0), 0, MP4.size.toLong())
             } finally {
@@ -132,8 +136,14 @@ class DownloadCenterSpeedupTest {
         waitForIdle()
         DownloadCenter.enqueue(req(1, "https://e.test/a.m3u8"))
         awaitStatus(idOfReq(1), DownloadCenter.Status.DONE)
-        assertTrue(peak.get() <= 3, "peak=${peak.get()} must be <=3")
-        assertTrue(peak.get() >= 2, "expected parallel segments, peak=${peak.get()}")
+        assertTrue(
+            peak.get() <= DownloadCenter.MAX_WORKERS_PER_TASK,
+            "peak=${peak.get()} must <= ${DownloadCenter.MAX_WORKERS_PER_TASK}",
+        )
+        assertTrue(
+            peak.get() >= 6,
+            "single HLS task should burst >= 6 parallel segments after slow-start, peak=${peak.get()}",
+        )
     }
 
     @Test

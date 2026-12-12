@@ -1,10 +1,44 @@
 package com.dengying.player.data.download
 
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 
 actual object DownloadStorage {
+
+    private val rootLock = Any()
+
+    private interface TrackedSink : DownloadSink {
+        val relPath: String
+        fun forceClose()
+    }
+
+    private val activeSinks = ArrayList<TrackedSink>()
+
+    private fun registerSink(sink: TrackedSink) {
+        synchronized(activeSinks) { activeSinks.add(sink) }
+    }
+
+    private fun unregisterSink(sink: TrackedSink) {
+        synchronized(activeSinks) { activeSinks.remove(sink) }
+    }
+
+    private fun normalizeRel(relPath: String): String =
+        relPath.replace('\\', '/').trimStart('/').trimEnd('/')
+
+    private fun closeSinksMatching(relPrefix: String?) {
+        val norm = relPrefix?.let { normalizeRel(it) }
+        val targets = synchronized(activeSinks) {
+            if (norm == null) {
+                activeSinks.toList()
+            } else {
+                activeSinks.filter { it.relPath == norm || it.relPath.startsWith("$norm/") }
+            }
+        }
+        for (sink in targets) sink.forceClose()
+    }
 
     private var root: String? = null
 
@@ -42,6 +76,174 @@ actual object DownloadStorage {
             FileOutputStream(f, true).use { it.write(bytes) }
             true
         } catch (e: Exception) {
+            false
+        }
+    }
+
+    actual fun openAppendSink(relPath: String, bufferSize: Int): DownloadSink? {
+        val f = fileOf(relPath) ?: return null
+        val normRel = normalizeRel(relPath)
+        return try {
+            f.parentFile?.mkdirs()
+            val stream = BufferedOutputStream(FileOutputStream(f, true), bufferSize.coerceAtLeast(8192))
+            val sink = object : TrackedSink {
+                override val relPath: String = normRel
+                @Volatile
+                private var closed = false
+                private val ioLock = Any()
+
+                override fun write(bytes: ByteArray, offset: Int, length: Int): Boolean {
+                    if (closed || offset < 0 || length < 0 || offset + length > bytes.size) return false
+                    if (length == 0) return true
+                    return synchronized(ioLock) {
+                        if (closed) return@synchronized false
+                        try {
+                            stream.write(bytes, offset, length)
+                            true
+                        } catch (_: Exception) {
+                            false
+                        }
+                    }
+                }
+
+                override fun flush(): Boolean {
+                    if (closed) return false
+                    return synchronized(ioLock) {
+                        if (closed) return@synchronized false
+                        try {
+                            stream.flush()
+                            true
+                        } catch (_: Exception) {
+                            false
+                        }
+                    }
+                }
+
+                override fun forceClose() {
+                    close()
+                }
+
+                override fun close() {
+                    synchronized(ioLock) {
+                        if (closed) return
+                        closed = true
+                        runCatching { stream.close() }
+                    }
+                    unregisterSink(this)
+                }
+            }
+            registerSink(sink)
+            sink
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    actual fun openOffsetSink(relPath: String, offset: Long, bufferSize: Int): DownloadSink? {
+        if (offset < 0L) return null
+        val f = fileOf(relPath) ?: return null
+        val normRel = normalizeRel(relPath)
+        return try {
+            f.parentFile?.mkdirs()
+            val raf = RandomAccessFile(f, "rw")
+            try {
+                raf.seek(offset)
+            } catch (e: Exception) {
+                runCatching { raf.close() }
+                return null
+            }
+            val cap = bufferSize.coerceAtLeast(8192)
+            val sink = object : TrackedSink {
+                override val relPath: String = normRel
+                private val buf = ByteArray(cap)
+                private var bufLen = 0
+                @Volatile
+                private var closed = false
+                private val ioLock = Any()
+
+                override fun write(bytes: ByteArray, offset: Int, length: Int): Boolean {
+                    if (closed || offset < 0 || length < 0 || offset + length > bytes.size) return false
+                    if (length == 0) return true
+                    return synchronized(ioLock) {
+                        if (closed) return@synchronized false
+                        try {
+                            if (bufLen + length > buf.size) {
+                                if (bufLen > 0) {
+                                    raf.write(buf, 0, bufLen)
+                                    bufLen = 0
+                                }
+                                if (length >= buf.size) {
+                                    raf.write(bytes, offset, length)
+                                    return@synchronized true
+                                }
+                            }
+                            bytes.copyInto(buf, destinationOffset = bufLen, startIndex = offset, endIndex = offset + length)
+                            bufLen += length
+                            true
+                        } catch (_: Exception) {
+                            false
+                        }
+                    }
+                }
+
+                override fun flush(): Boolean {
+                    if (closed) return false
+                    return synchronized(ioLock) {
+                        if (closed) return@synchronized false
+                        try {
+                            if (bufLen > 0) {
+                                raf.write(buf, 0, bufLen)
+                                bufLen = 0
+                            }
+                            true
+                        } catch (_: Exception) {
+                            false
+                        }
+                    }
+                }
+
+                override fun forceClose() {
+                    synchronized(ioLock) {
+                        if (closed) return
+                        closed = true
+                        bufLen = 0
+                        runCatching { raf.close() }
+                    }
+                    unregisterSink(this)
+                }
+
+                override fun close() {
+                    synchronized(ioLock) {
+                        if (closed) return
+                        try {
+                            if (bufLen > 0) {
+                                raf.write(buf, 0, bufLen)
+                                bufLen = 0
+                            }
+                        } catch (_: Exception) {
+                        } finally {
+                            closed = true
+                            runCatching { raf.close() }
+                        }
+                    }
+                    unregisterSink(this)
+                }
+            }
+            registerSink(sink)
+            sink
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    actual fun preallocate(relPath: String, totalBytes: Long): Boolean {
+        if (totalBytes < 0L) return false
+        val f = fileOf(relPath) ?: return false
+        return try {
+            f.parentFile?.mkdirs()
+            RandomAccessFile(f, "rw").use { it.setLength(totalBytes) }
+            true
+        } catch (_: Exception) {
             false
         }
     }
@@ -83,6 +285,7 @@ actual object DownloadStorage {
 
     actual fun delete(relPath: String): Boolean {
         val f = fileOf(relPath) ?: return false
+        closeSinksMatching(relPath)
         return try {
             !f.exists() || f.delete()
         } catch (e: Exception) {
@@ -92,6 +295,7 @@ actual object DownloadStorage {
 
     actual fun deleteTree(relPath: String): Boolean {
         val f = fileOf(relPath) ?: return false
+        closeSinksMatching(relPath)
         return try {
             if (!f.exists()) true else f.deleteRecursively()
         } catch (e: Exception) {
@@ -106,6 +310,7 @@ actual object DownloadStorage {
     }
     actual fun deleteAll(): Boolean {
         val base = root ?: return false
+        closeSinksMatching(null)
         val f = File(base)
         val children = f.listFiles() ?: return true
         var ok = true

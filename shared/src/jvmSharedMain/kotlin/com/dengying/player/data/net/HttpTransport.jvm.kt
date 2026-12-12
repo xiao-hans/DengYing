@@ -22,8 +22,15 @@ import java.util.concurrent.atomic.AtomicReference
  */
 actual object HttpTransport {
 
-    /** 读取 HTTP 响应体时使用的临时缓冲区大小（32 KB），用于减少大体积 JSON 响应的系统读取次数。 */
-    private const val IO_BUFFER = 32 * 1024
+    actual val supportsEarlyStreamAbort: Boolean = true
+
+    actual val recommendedDownloadConnections: Int = 48
+
+    /** 常规请求读取缓冲区（64 KB）。 */
+    private const val IO_BUFFER = 64 * 1024
+
+    /** 流式大文件/分片下载读取缓冲区（128 KB），减少高并发下的内核读系统调用。 */
+    private const val STREAM_IO_BUFFER = 128 * 1024
 
     /** 响应体读取缓冲区的预分配上限（4 MB），当 `Content-Length` 超过该值时退回默认动态扩容策略以防内存溢出。 */
     private const val MAX_PRESIZE = 4L * 1024 * 1024
@@ -140,6 +147,7 @@ actual object HttpTransport {
         }
         var status = 0
         var respHeaders: Map<String, String> = emptyMap()
+        var eofReached = false
         try {
             val conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
@@ -147,7 +155,12 @@ actual object HttpTransport {
                 readTimeout = readMs
                 instanceFollowRedirects = false
                 useCaches = false
-                for ((k, v) in headers) setRequestProperty(k, v)
+                var hasConnectionHeader = false
+                for ((k, v) in headers) {
+                    if (k.equals("Connection", ignoreCase = true)) hasConnectionHeader = true
+                    setRequestProperty(k, v)
+                }
+                if (!hasConnectionHeader) setRequestProperty("Connection", "keep-alive")
             }
             connRef.set(conn)
             coroutineContext.ensureActive()
@@ -164,12 +177,15 @@ actual object HttpTransport {
             val proceed = status in 200..299 && disposition == StreamDisposition.PROCEED
             if (proceed) {
                 val stream = conn.inputStream
-                val buffer = ByteArray(IO_BUFFER)
+                val buffer = ByteArray(STREAM_IO_BUFFER)
                 stream.use { input ->
                     while (true) {
                         coroutineContext.ensureActive()
                         val read = input.read(buffer)
-                        if (read <= 0) break
+                        if (read <= 0) {
+                            eofReached = true
+                            break
+                        }
                         coroutineContext.ensureActive()
                         onChunk(buffer.copyOf(read))
                     }
@@ -185,9 +201,13 @@ actual object HttpTransport {
             logNetFail("STREAM", url, e)
         } finally {
             cancelHandle?.dispose()
-            try {
-                connRef.getAndSet(null)?.disconnect()
-            } catch (e: Exception) {
+            if (!eofReached) {
+                try {
+                    connRef.getAndSet(null)?.disconnect()
+                } catch (_: Exception) {
+                }
+            } else {
+                connRef.set(null)
             }
         }
         RawResponse(status, "", ByteArray(0), respHeaders)

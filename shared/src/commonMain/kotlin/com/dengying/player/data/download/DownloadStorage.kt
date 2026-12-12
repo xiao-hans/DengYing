@@ -1,6 +1,20 @@
 package com.dengying.player.data.download
 
 /**
+ * 离线下载可缓冲文件写入句柄；减少高频小块写入的系统调用与文件开关开销。
+ */
+interface DownloadSink {
+    /** 写入 [bytes] 从 [offset] 起的 [length] 字节，失败或已关闭返回 false。 */
+    fun write(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size): Boolean
+
+    /** 将内存缓冲刷入操作系统文件描述符，失败返回 false。 */
+    fun flush(): Boolean
+
+    /** 刷新并关闭底层文件句柄；支持幂等多次调用。 */
+    fun close()
+}
+
+/**
  * 离线下载文件存储契约，仅接收相对路径并映射到应用沙盒目录。
  *
  * 平台实现必须拒绝包含 `..` 或绝对路径的输入，防止越界写入。
@@ -19,6 +33,12 @@ expect object DownloadStorage {
     fun writeBytes(relPath: String, bytes: ByteArray): Boolean
     /** 追加写入一块字节；不支持返回 false，上层回退整段写入 */
     fun appendBytes(relPath: String, bytes: ByteArray): Boolean
+    /** 打开带内存缓冲的追加写入流；路径非法或打开失败返回 null。 */
+    fun openAppendSink(relPath: String, bufferSize: Int = 128 * 1024): DownloadSink?
+    /** 打开指定字节偏移的带缓冲随机写入流（用于多 Range 并发分块直写）；不支持或失败返回 null。 */
+    fun openOffsetSink(relPath: String, offset: Long, bufferSize: Int = 256 * 1024): DownloadSink?
+    /** 预分配目标文件长度，供多 Range 并发写入前校验磁盘空间并建立偏移槽位。 */
+    fun preallocate(relPath: String, totalBytes: Long): Boolean
     /** 读取文件开头最多 [maxBytes] 字节；文件不存在时返回 null */
     fun readHead(relPath: String, maxBytes: Int): ByteArray?
 

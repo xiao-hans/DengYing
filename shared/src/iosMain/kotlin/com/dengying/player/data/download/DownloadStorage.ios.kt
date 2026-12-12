@@ -2,20 +2,22 @@ package com.dengying.player.data.download
 
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.ExperimentalForeignApi
+import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.convert
 import kotlinx.cinterop.get
 import kotlinx.cinterop.memScoped
-import kotlinx.cinterop.plus
-import kotlinx.cinterop.set
-import kotlinx.cinterop.toKString
+import kotlinx.cinterop.usePinned
 import platform.Foundation.NSFileManager
 import platform.posix.O_APPEND
 import platform.posix.O_CREAT
+import platform.posix.O_RDONLY
 import platform.posix.O_TRUNC
 import platform.posix.O_WRONLY
+import platform.posix.SEEK_SET
 import platform.posix.close
-import platform.posix.O_RDONLY
+import platform.posix.ftruncate
+import platform.posix.lseek
 import platform.posix.open
 import platform.posix.read
 import platform.posix.write
@@ -78,6 +80,64 @@ actual object DownloadStorage {
             )
         }
         return appendAll(path, bytes)
+    }
+
+    actual fun openAppendSink(relPath: String, bufferSize: Int): DownloadSink? {
+        val path = pathOf(relPath) ?: return null
+        val parent = path.substringBeforeLast('/', "")
+        if (parent.isNotEmpty()) {
+            NSFileManager.defaultManager.createDirectoryAtPath(
+                path = parent,
+                withIntermediateDirectories = true,
+                attributes = null,
+                error = null,
+            )
+        }
+        val fd = open(path, O_WRONLY or O_CREAT or O_APPEND, 420.convert<UInt>())
+        if (fd < 0) return null
+        return PosixBufferedSink(fd, bufferSize.coerceAtLeast(8192))
+    }
+
+    actual fun openOffsetSink(relPath: String, offset: Long, bufferSize: Int): DownloadSink? {
+        if (offset < 0L) return null
+        val path = pathOf(relPath) ?: return null
+        val parent = path.substringBeforeLast('/', "")
+        if (parent.isNotEmpty()) {
+            NSFileManager.defaultManager.createDirectoryAtPath(
+                path = parent,
+                withIntermediateDirectories = true,
+                attributes = null,
+                error = null,
+            )
+        }
+        val fd = open(path, O_WRONLY or O_CREAT, 420.convert<UInt>())
+        if (fd < 0) return null
+        if (lseek(fd, offset.convert(), SEEK_SET).convert<Long>() < 0L) {
+            close(fd)
+            return null
+        }
+        return PosixBufferedSink(fd, bufferSize.coerceAtLeast(8192))
+    }
+
+    actual fun preallocate(relPath: String, totalBytes: Long): Boolean {
+        if (totalBytes < 0L) return false
+        val path = pathOf(relPath) ?: return false
+        val parent = path.substringBeforeLast('/', "")
+        if (parent.isNotEmpty()) {
+            NSFileManager.defaultManager.createDirectoryAtPath(
+                path = parent,
+                withIntermediateDirectories = true,
+                attributes = null,
+                error = null,
+            )
+        }
+        val fd = open(path, O_WRONLY or O_CREAT, 420.convert<UInt>())
+        if (fd < 0) return false
+        return try {
+            ftruncate(fd, totalBytes.convert()) == 0
+        } finally {
+            close(fd)
+        }
     }
 
     actual fun readHead(relPath: String, maxBytes: Int): ByteArray? = memScoped {
@@ -162,39 +222,75 @@ actual object DownloadStorage {
         return "file://$path"
     }
 
-    private fun appendAll(path: String, bytes: ByteArray): Boolean = memScoped {
-        val fd = open(path, O_WRONLY or O_CREAT or O_APPEND, 420.convert<UInt>())
-        if (fd < 0) return false
-        try {
-            if (bytes.isEmpty()) return true
-            val buf = allocArray<ByteVar>(bytes.size)
-            for (i in bytes.indices) buf[i] = bytes[i]
+    private fun writePinned(fd: Int, bytes: ByteArray, offset: Int, length: Int): Boolean {
+        if (length <= 0) return true
+        return bytes.usePinned { pinned ->
             var off = 0
-            while (off < bytes.size) {
-                val n = write(fd, buf.plus(off), (bytes.size - off).convert<ULong>()).convert<Int>()
-                if (n <= 0) return@memScoped false
+            while (off < length) {
+                val n = write(fd, pinned.addressOf(offset + off), (length - off).convert<ULong>()).convert<Int>()
+                if (n <= 0) return@usePinned false
                 off += n
             }
             true
+        }
+    }
+
+    private class PosixBufferedSink(
+        private val fd: Int,
+        bufferSize: Int,
+    ) : DownloadSink {
+        private val buf = ByteArray(bufferSize)
+        private var bufLen = 0
+        private var closed = false
+
+        override fun write(bytes: ByteArray, offset: Int, length: Int): Boolean {
+            if (closed || offset < 0 || length < 0 || offset + length > bytes.size) return false
+            if (length == 0) return true
+            if (bufLen + length > buf.size) {
+                if (!flush()) return false
+                if (length >= buf.size) {
+                    return writePinned(fd, bytes, offset, length)
+                }
+            }
+            bytes.copyInto(buf, destinationOffset = bufLen, startIndex = offset, endIndex = offset + length)
+            bufLen += length
+            return true
+        }
+
+        override fun flush(): Boolean {
+            if (closed) return false
+            if (bufLen <= 0) return true
+            val ok = writePinned(fd, buf, 0, bufLen)
+            if (ok) bufLen = 0
+            return ok
+        }
+
+        override fun close() {
+            if (closed) return
+            try {
+                flush()
+            } finally {
+                closed = true
+                close(fd)
+            }
+        }
+    }
+
+    private fun appendAll(path: String, bytes: ByteArray): Boolean {
+        val fd = open(path, O_WRONLY or O_CREAT or O_APPEND, 420.convert<UInt>())
+        if (fd < 0) return false
+        return try {
+            writePinned(fd, bytes, 0, bytes.size)
         } finally {
             close(fd)
         }
     }
 
-    private fun writeAll(path: String, bytes: ByteArray): Boolean = memScoped {
+    private fun writeAll(path: String, bytes: ByteArray): Boolean {
         val fd = open(path, O_WRONLY or O_CREAT or O_TRUNC, 420.convert<UInt>())
         if (fd < 0) return false
-        try {
-            if (bytes.isEmpty()) return true
-            val buf = allocArray<ByteVar>(bytes.size)
-            for (i in bytes.indices) buf[i] = bytes[i]
-            var off = 0
-            while (off < bytes.size) {
-                val n = write(fd, buf.plus(off), (bytes.size - off).convert<ULong>()).convert<Int>()
-                if (n <= 0) return@memScoped false
-                off += n
-            }
-            true
+        return try {
+            writePinned(fd, bytes, 0, bytes.size)
         } finally {
             close(fd)
         }
