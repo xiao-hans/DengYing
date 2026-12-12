@@ -167,12 +167,12 @@ fun DetailScreen(
     val downloadGate = rememberDownloadPermissionGate()
 
     val adaptiveSpec = LocalAdaptiveSpec.current
-    if (!vm.screenOnlyFullscreen && !adaptiveSpec.isLargeScreen) ConsumePortraitOrientation()
+    if (pageActive && !vm.screenOnlyFullscreen && !adaptiveSpec.isLargeScreen) ConsumePortraitOrientation()
 
     val fullscreen = rememberFullscreenState()
 
-    androidx.compose.runtime.LaunchedEffect(vm.screenOnlyFullscreen) {
-        if (vm.screenOnlyFullscreen) fullscreen.enter(landscape = true)
+    androidx.compose.runtime.LaunchedEffect(pageActive, vm.screenOnlyFullscreen) {
+        if (pageActive && vm.screenOnlyFullscreen) fullscreen.enter(landscape = true)
     }
 
     val route = vm.pendingPlayerRoute
@@ -193,6 +193,9 @@ fun DetailScreen(
                 }
                 androidx.lifecycle.Lifecycle.Event.ON_START -> {
                     vm.resumeInlineIfPlaying()
+                }
+                androidx.lifecycle.Lifecycle.Event.ON_RESUME -> {
+                    if (vm.pendingPlayerRoute == null) vm.consumeDeferredFullscreenExit()
                 }
                 else -> Unit
             }

@@ -39,7 +39,6 @@ import com.dengying.player.ui.components.tactileClickable
 import com.dengying.player.ui.layout.LocalAdaptiveSpec
 import com.dengying.player.ui.platform.PlatformBackHandler
 import com.dengying.player.ui.platform.VideoSurface
-import com.dengying.player.ui.platform.rememberIsLandscape
 import com.dengying.player.ui.platform.shouldRevealVideoSurface
 import com.dengying.player.ui.platform.videoSurfaceIsBelowCompose
 import com.dengying.player.ui.theme.Palette
@@ -66,7 +65,13 @@ fun PlayerScreen(
     }
     val s = vm.state
 
-    PlatformBackHandler { onBack() }
+    PlatformBackHandler {
+        if (s.showCastSheet) {
+            vm.dismissCastSheet()
+        } else {
+            onBack()
+        }
+    }
 
     DisposableEffect(Unit) {
         com.dengying.player.ui.UiDepsHolder.get().engineHost.surfaceActive()
@@ -75,8 +80,6 @@ fun PlayerScreen(
             com.dengying.player.ui.UiDepsHolder.get().engineHost.surfaceInactive()
         }
     }
-
-    val isLandscape = rememberIsLandscape()
 
     var surfaceBound by remember { mutableStateOf(false) }
     val revealVideoSurface = shouldRevealVideoSurface(
@@ -143,6 +146,49 @@ fun PlayerScreen(
             }
         }
 
+        if (s.errMsg.isEmpty()) {
+            InlinePlayer(
+                engine = vm.engine,
+                title = s.title,
+                episodeName = params.episodeName,
+                episodeIndex = s.curEpIndex,
+                episodeCount = params.epNames.size,
+                isPlaying = s.isPlaying,
+                curTime = if (s.dragging) s.dragValue else s.curTime,
+                totalTime = s.totalTime,
+                buffering = s.buffering,
+                errMsg = s.errMsg,
+                status = s.status,
+                active = true,
+                canPrev = vm.hasEp(-1),
+                canNext = vm.hasEp(1),
+                onTogglePlay = { vm.togglePlay() },
+                onSeek = { pos -> vm.onDrag(pos); vm.onDragEnd() },
+                onPrev = { vm.switchEpisode(-1) },
+                onNext = { vm.switchEpisode(1) },
+                fullscreen = true,
+                onEnterFullscreen = {
+                    val portraitVideo = s.videoW > 0 && s.videoH > 0 && s.videoW < s.videoH
+                    fullscreen.enter(landscape = !portraitVideo)
+                    vm.scheduleHide()
+                },
+                onExitFullscreen = { onBack() },
+                speed = s.speed,
+                onSpeedChange = { vm.setSpeed(it) },
+                onBoostStart = { vm.beginBoost() },
+                onBoostEnd = { vm.endBoost() },
+                onCast = { vm.onCastClick() },
+                live = params.live,
+                zoomMode = vm.zoomMode,
+                onZoomModeChange = { vm.cycleZoomMode() },
+                controlSizeDp = LocalAdaptiveSpec.current.fullscreenPrimaryDp,
+                progressHeightDp = 20f,
+                progressThumbDp = 9f,
+                fillContainer = true,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+
         if (s.noticeMsg.isNotEmpty() && s.errMsg.isEmpty()) {
             Text(
                 text = s.noticeMsg,
@@ -166,51 +212,6 @@ fun PlayerScreen(
                     .background(Color(0xB80B0E16), CapsuleShape)
                     .border(0.6.dp, Color.White.copy(alpha = 0.24f), CapsuleShape)
                     .padding(horizontal = 16.dp, vertical = 8.dp),
-            )
-        }
-
-        if (s.errMsg.isEmpty()) {
-            InlinePlayer(
-                engine = vm.engine,
-                title = s.title,
-                episodeName = params.episodeName,
-                episodeIndex = s.curEpIndex,
-                episodeCount = params.epNames.size,
-                isPlaying = s.isPlaying,
-                curTime = if (s.dragging) s.dragValue else s.curTime,
-                totalTime = s.totalTime,
-                buffering = s.buffering,
-                errMsg = s.errMsg,
-                status = s.status,
-                active = true,
-                canPrev = vm.hasEp(-1),
-                canNext = vm.hasEp(1),
-                onTogglePlay = { vm.togglePlay() },
-                onSeek = { pos -> vm.onDrag(pos); vm.onDragEnd() },
-                onPrev = { vm.switchEpisode(-1) },
-                onNext = { vm.switchEpisode(1) },
-                fullscreen = isLandscape,
-                onEnterFullscreen = {
-                    val portraitVideo = s.videoW > 0 && s.videoH > 0 && s.videoW < s.videoH
-                    fullscreen.enter(landscape = !portraitVideo)
-                    vm.scheduleHide()
-                },
-                onExitFullscreen = {
-                    fullscreen.exit()
-                    vm.scheduleHide()
-                },
-                speed = s.speed,
-                onSpeedChange = { vm.setSpeed(it) },
-                onBoostStart = { vm.beginBoost() },
-                onBoostEnd = { vm.endBoost() },
-                onCast = { vm.onCastClick() },
-                live = params.live,
-                zoomMode = vm.zoomMode,
-                onZoomModeChange = { vm.cycleZoomMode() },
-                controlSizeDp = LocalAdaptiveSpec.current.fullscreenPrimaryDp,
-                progressHeightDp = 20f,
-                progressThumbDp = 9f,
-                modifier = Modifier.fillMaxSize(),
             )
         }
 
