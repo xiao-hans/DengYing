@@ -38,12 +38,13 @@ import com.dengying.player.ui.components.GlassPage
 import com.dengying.player.ui.components.GlassSurface
 import com.dengying.player.ui.components.Poster
 import com.dengying.player.ui.components.ScrollEdgeScrim
+import com.dengying.player.ui.components.tactileClickable
 import com.dengying.player.ui.layout.LocalAdaptiveSpec
 import com.dengying.player.ui.navigation.Routes
 import com.dengying.player.ui.theme.Palette
 import com.dengying.player.ui.viewmodel.HistoryViewModel
 
-/** 毫秒 → `m:ss`（与原工程同格式） */
+/** 将毫秒时长格式化为 `m:ss` 字符串。 */
 private fun fmtTime(ms: Long): String {
     val totalSec = ms / 1000
     val m = totalSec / 60
@@ -69,8 +70,6 @@ fun HistoryScreen(
         spec.contentMaxDp.dp
     }
 
-    // 【透射源】顶栏是 overlay、历史列表是 content（兄弟层）：
-    // 列表上滑时从顶栏背后穿过，玻璃返回环与「清空」透出真实封面。
     GlassPage(
         modifier = Modifier.fillMaxSize(),
         content = {
@@ -80,7 +79,6 @@ fun HistoryScreen(
             .windowInsetsPadding(WindowInsets.statusBars),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        // 让出顶栏高度（顶栏在 overlay 层，不参与内容排版）
         Spacer(Modifier.height(56.dp))
 
         if (s.tip.isNotEmpty()) {
@@ -93,7 +91,6 @@ fun HistoryScreen(
         }
 
         if (s.list.isEmpty()) {
-            // FR-508：区分「读取中」「读失败」「确无记录」「数据由更高版本写入」
             EmptyView(
                 when {
                     s.loading -> "读取中"
@@ -111,7 +108,20 @@ fun HistoryScreen(
                     GlassSurface(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 2.dp),
+                            .padding(vertical = 2.dp)
+                            .tactileClickable(pressedScale = 0.975f) {
+                                onOpenDetail(
+                                    Routes.detail(
+                                        vodId = item.vod_id,
+                                        source = item.source,
+                                        name = item.vod_name,
+                                        pic = item.vod_pic,
+                                        vodUri = item.vod_uri ?: "",
+                                        resumeEpisode = item.episodeIndex,
+                                        autoPlay = true,
+                                    ),
+                                )
+                            },
                         shape = RoundedCornerShape(18.dp),
                         elevation = 4.dp,
                         liquid = false,
@@ -119,19 +129,6 @@ fun HistoryScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable {
-                                    onOpenDetail(
-                                        Routes.detail(
-                                            vodId = item.vod_id,
-                                            source = item.source,
-                                            name = item.vod_name,
-                                            pic = item.vod_pic,
-                                            vodUri = item.vod_uri ?: "",
-                                            resumeEpisode = item.episodeIndex,
-                                            autoPlay = true,
-                                        )
-                                    )
-                                }
                                 .padding(12.dp),
                         ) {
                             Poster(

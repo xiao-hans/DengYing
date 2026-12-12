@@ -64,6 +64,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
@@ -141,13 +142,9 @@ private class PrismSpark(
 )
 
 /**
- * 顶栏「灯影」Logo 岛专属彩蛋 —— 「光影棱镜放映厅」。
+ * 顶栏「灯影」Logo 岛触发的「光影棱镜放映厅」彩蛋遮罩层。
  *
- * - 从 Logo 岛坐标直接射出一束影院放映机丁达尔光束，同时释出一颗真实光学折射液态玻璃水晶透镜；
- * - 拖动水晶透镜时，放映机光束实时追踪透镜并在另一侧色散出七色光谱光扇，背后 35mm 胶片与光影签语
- *   穿过透镜产生真实的 AGSL / SkSL 放大折射与 RGB 色差；
- * - 轻点水晶透镜激发光学涟漪 + 棱镜星尘爆发，翻阅下一帧电影签语；
- * - 收起时水晶透镜沿弹簧弧线飞回左上角灯笼岛内融合消失。
+ * 渲染从 Logo 岛射出的光束与可拖拽折射水晶透镜，拖动时产生光谱色散与 AGSL / SkSL 折射效果，点击切换签语，收起时沿弹簧轨迹回弹隐藏。
  */
 @Composable
 fun LanternEasterEggOverlay(
@@ -156,7 +153,6 @@ fun LanternEasterEggOverlay(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    // 保持挂载直到飞回动画完成，确保收起时有完整的“归巢”轨迹
     var mounted by remember { mutableStateOf(false) }
     var closing by remember { mutableStateOf(false) }
 
@@ -170,6 +166,7 @@ fun LanternEasterEggOverlay(
 
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
+    val haptics = LocalHapticFeedback.current
     val accent = Palette.CinemaAccent
     val onAccent = Palette.OnCinemaAccent
     val eggBackdrop = rememberLayerBackdrop()
@@ -178,14 +175,11 @@ fun LanternEasterEggOverlay(
     var hasInteracted by remember { mutableStateOf(false) }
     var isDragging by remember { mutableStateOf(false) }
 
-    // 入场/退场进度：0f=收纳在 Logo 岛内，1f=完全展开
     val reveal = remember { Animatable(0f) }
-    // 水晶透镜自由坐标（用户拖动后的偏移，以屏幕像素计）
     val orbX = remember { Animatable(0f) }
     val orbY = remember { Animatable(0f) }
     val orbPulse = remember { Animatable(1f) }
 
-    // 拖动速度用于水银液滴弹性拉扯形变
     var velX by remember { mutableFloatStateOf(0f) }
     var velY by remember { mutableFloatStateOf(0f) }
     var clockSec by remember { mutableFloatStateOf(0f) }
@@ -237,11 +231,13 @@ fun LanternEasterEggOverlay(
         scope.launch {
             reveal.animateTo(
                 targetValue = 0f,
-                animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing),
+                animationSpec = spring(dampingRatio = 0.88f, stiffness = 360f),
             )
-            mounted = false
-            closing = false
-            onDismiss()
+            if (closing) {
+                mounted = false
+                closing = false
+                onDismiss()
+            }
         }
     }
 
@@ -249,7 +245,6 @@ fun LanternEasterEggOverlay(
         triggerClose()
     }
 
-    // 实时物理时钟：驱动微尘漂浮、涟漪扩散、星尘衰减与液滴速度回弹
     LaunchedEffect(mounted) {
         var lastNanos = 0L
         while (mounted) {
@@ -307,12 +302,12 @@ fun LanternEasterEggOverlay(
         }
         val homeCenter = Offset(widthPx * 0.5f, heightPx * 0.40f)
 
-        // 展开动画：从 Logo 岛弹出到黄金视觉焦点的弹性轨迹
         LaunchedEffect(visible, widthPx, heightPx) {
             if (visible && !closing) {
-                orbX.snapTo(homeCenter.x)
-                orbY.snapTo(homeCenter.y)
-                reveal.snapTo(0f)
+                if (reveal.value < 0.05f) {
+                    orbX.snapTo(homeCenter.x)
+                    orbY.snapTo(homeCenter.y)
+                }
                 reveal.animateTo(
                     targetValue = 1f,
                     animationSpec = spring(
@@ -325,13 +320,13 @@ fun LanternEasterEggOverlay(
         }
 
         val t = reveal.value.coerceIn(0f, 1f)
-        // 当前透镜真实屏幕位置：t=0 在灯笼岛中心，t=1 在自由拖放位置
         val liveOrbX = safeOrigin.x + (orbX.value - safeOrigin.x) * t
         val liveOrbY = safeOrigin.y + (orbY.value - safeOrigin.y) * t
         val liveOrbCenter = Offset(liveOrbX, liveOrbY)
 
         fun advanceQuote() {
             hasInteracted = true
+            haptics.tick()
             quoteIndex = (quoteIndex + 1) % CINEMA_QUOTES.size
             emitPrismBurst(liveOrbCenter)
             scope.launch {
@@ -346,8 +341,6 @@ fun LanternEasterEggOverlay(
             }
         }
 
-        // ---- 被水晶棱镜实时采样的深邃放映厅世界（Layer 1） ----
-        // 轻点幕布任意空白处：水晶棱镜会带着弹性弧线追光滑到指尖，并激起柔和涟漪
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -395,7 +388,6 @@ fun LanternEasterEggOverlay(
                 )
             }
 
-            // 中央 35mm 电影胶片签语（可被水晶透镜盖在上方实时放大折射）
             Column(
                 modifier = Modifier
                     .align(Alignment.Center)
@@ -458,7 +450,6 @@ fun LanternEasterEggOverlay(
             }
         }
 
-        // ---- Layer 2：真实光学折射液态玻璃水晶棱镜（浮于采样世界之上，零自采样） ----
         val speed = hypot(velX, velY)
         val stretch = (speed / 2400f).coerceIn(0f, 0.20f)
         val motionAngleDeg = if (speed > 20f) (atan2(velY, velX) * 180f / PI.toFloat()) else 0f
@@ -563,7 +554,6 @@ fun LanternEasterEggOverlay(
                     ),
                 contentAlignment = Alignment.Center,
             ) {
-                // 反向抵消运动旋转，让水晶核心里的微弱灯笼印记永远端正
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -581,7 +571,6 @@ fun LanternEasterEggOverlay(
             }
         }
 
-        // ---- 左上角光源原点：灯笼发光锚点，点它立刻收起归巢 ----
         Box(
             modifier = Modifier
                 .offset {
@@ -604,7 +593,6 @@ fun LanternEasterEggOverlay(
             )
         }
 
-        // ---- 底部极简交互提示与操作胶囊 ----
         val hintAlpha by animateFloatAsState(
             targetValue = if (hasInteracted) 0f else 0.72f * t,
             animationSpec = tween(420),
@@ -631,9 +619,9 @@ fun LanternEasterEggOverlay(
             ) {
                 Box(
                     modifier = Modifier
+                        .tactileClickable(pressedScale = 0.94f, onClick = { advanceQuote() })
                         .clip(CapsuleShape)
                         .background(accent, CapsuleShape)
-                        .clickable { advanceQuote() }
                         .padding(horizontal = 20.dp, vertical = 11.dp),
                 ) {
                     Text(
@@ -645,10 +633,10 @@ fun LanternEasterEggOverlay(
                 }
                 Box(
                     modifier = Modifier
+                        .tactileClickable(pressedScale = 0.94f, haptic = true, onClick = { triggerClose() })
                         .clip(CapsuleShape)
                         .background(Color.White.copy(alpha = 0.12f), CapsuleShape)
                         .border(0.75.dp, Color.White.copy(alpha = 0.28f), CapsuleShape)
-                        .clickable { triggerClose() }
                         .padding(horizontal = 20.dp, vertical = 11.dp),
                 ) {
                     Text(
@@ -678,7 +666,6 @@ private fun DrawScope.drawScreeningRoom(
     shockwaves: List<ShockwaveRing>,
     sparks: List<PrismSpark>,
 ) {
-    // 1. 影院深邃底色与微光晕染
     drawRect(
         brush = Brush.radialGradient(
             colors = listOf(
@@ -691,10 +678,8 @@ private fun DrawScope.drawScreeningRoom(
         ),
     )
 
-    // 2. 左右两侧 35mm 电影胶片齿孔（匀速慢滚，致敬电影放映机）
     drawFilmPerforations(clockSec = clockSec, accent = accent)
 
-    // 3. 计算从左上角灯笼光源指向水晶透镜的单位向量
     val dx = orbCenter.x - origin.x
     val dy = orbCenter.y - origin.y
     val dist = hypot(dx, dy).coerceAtLeast(1f)
@@ -703,7 +688,6 @@ private fun DrawScope.drawScreeningRoom(
     val px = -uy
     val py = ux
 
-    // 4. 放映机丁达尔主光束（灯笼 → 水晶透镜）
     val startHalf = 10f
     val endHalf = orbRadius * 0.92f
     val beamPath = Path().apply {
@@ -727,7 +711,6 @@ private fun DrawScope.drawScreeningRoom(
         blendMode = BlendMode.Plus,
     )
 
-    // 光束内核细亮线
     val coreHalf = orbRadius * 0.34f
     val corePath = Path().apply {
         moveTo(origin.x + px * 3f, origin.y + py * 3f)
@@ -750,11 +733,10 @@ private fun DrawScope.drawScreeningRoom(
         blendMode = BlendMode.Plus,
     )
 
-    // 5. 水晶棱镜远端七色光谱色散扇（真正按入射角物理出射！）
     val baseAngle = atan2(uy, ux)
     val fanLength = size.maxDimension * 0.85f
     val bandCount = PRISM_SPECTRUM.size
-    val totalSpreadRad = 0.56f // 约 ±16° 优雅光谱扇角
+    val totalSpreadRad = 0.56f
     val bandStep = totalSpreadRad / bandCount
     for (idx in 0 until bandCount) {
         val a0 = baseAngle - totalSpreadRad / 2f + idx * bandStep
@@ -789,7 +771,6 @@ private fun DrawScope.drawScreeningRoom(
         )
     }
 
-    // 透镜背后的焦散亮晕（透过真实透镜看会呈现高对比光晕）
     drawCircle(
         brush = Brush.radialGradient(
             colors = listOf(
@@ -805,7 +786,6 @@ private fun DrawScope.drawScreeningRoom(
         blendMode = BlendMode.Plus,
     )
 
-    // 6. 漂浮在空气里的光影微尘（落入光束附近时被照亮闪烁）
     for (mote in dustMotes) {
         val yNorm = ((mote.yFrac - clockSec * mote.speedY) % 1f + 1f) % 1f
         val xJitter = sin(clockSec * 0.85f + mote.driftPhase) * 14f
@@ -823,7 +803,6 @@ private fun DrawScope.drawScreeningRoom(
         )
     }
 
-    // 7. 点击激发的扩散光学涟漪
     for (ring in shockwaves) {
         val eased = 1f - (1f - ring.progress) * (1f - ring.progress)
         val r = orbRadius * 0.7f + eased * size.minDimension * 0.62f
@@ -844,7 +823,6 @@ private fun DrawScope.drawScreeningRoom(
         )
     }
 
-    // 8. 棱镜爆发星尘粒子
     for (p in sparks) {
         val a = p.life.coerceIn(0f, 1f)
         drawCircle(
@@ -867,7 +845,6 @@ private fun DrawScope.drawFilmPerforations(clockSec: Float, accent: Color) {
     val holeColor = Color.White.copy(alpha = 0.08f)
     val railColor = accent.copy(alpha = 0.09f)
 
-    // 细胶片轨道边线
     drawLine(
         color = railColor,
         start = Offset(leftX + holeW + 7.dp.toPx(), 0f),

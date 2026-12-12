@@ -45,6 +45,7 @@ import com.dengying.player.ui.components.LiquidSegmentedControl
 import com.dengying.player.ui.components.ScrollEdgeScrim
 import com.dengying.player.ui.components.ThemeAccentOrb
 import com.dengying.player.ui.components.formatBytesText
+import com.dengying.player.ui.components.tactileClickable
 import com.dengying.player.ui.prefs.PlaybackPrefs
 import com.dengying.player.ui.theme.Palette
 import com.dengying.player.ui.theme.ThemeAccent
@@ -249,10 +250,14 @@ private fun ThemeAppearanceCard() {
                             Column(
                                 modifier = Modifier
                                     .weight(1f)
+                                    .tactileClickable(
+                                        pressedScale = 0.94f,
+                                        haptic = !selected,
+                                        onClick = { ThemePrefs.selectAccent(accent) },
+                                    )
                                     .clip(tileShape)
                                     .background(tileBg, tileShape)
                                     .border(1.dp, tileBorder, tileShape)
-                                    .clickable { ThemePrefs.selectAccent(accent) }
                                     .padding(vertical = 10.dp, horizontal = 6.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally,
                             ) {

@@ -1,5 +1,6 @@
 package com.dengying.player.ui.components
 
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -22,12 +23,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.material3.Text
-import androidx.compose.ui.graphics.Color
 import com.dengying.player.platform.PlatformLock
 import com.dengying.player.ui.theme.Palette
 import kotlinx.coroutines.Dispatchers
@@ -39,26 +41,9 @@ import kotlinx.coroutines.withContext
 private const val CACHE_LIMIT = 120
 
 /**
- * 远程海报图（KMP P4-3c 升舱到 `:ui/commonMain`）。
+ * 海报内存 LRU 缓存，最多保留 120 张已解码的 `ImageBitmap`。
  *
- * 【为什么手写而不是用 Coil/Glide】
- * 产品契约 SEC-001 要求「不接入第三方 SDK」。海报加载需要的全部能力是：
- * 内存缓存 + 后台下载 + 失败占位，约 60 行。为省这 60 行引一个图片库，
- * 换来的是一份第三方依赖与它自带的线程池、磁盘缓存、生命周期观察者。
- *
- * ## 升舱时拆出去的三块平台能力
- *
- * - 下载：`PosterFetch`（expect，`jvmSharedMain` 一份 actual，Android/JVM 共用）
- * - 解码：`PosterDecoder`（expect，Android 走 `BitmapFactory`、JVM 走 Skia —— 两份实现）
- * - 锁：`PlatformLock`（`:shared` 的门面，JVM 侧是 `synchronized`）
- *
- * 留在本文件的只有跨平台可判定的部分：LRU 缓存、单飞去重、TLS 降级策略、占位渲染。
- *
- * ## 缓存只做内存（LRU 上限 120 张）
- *
- * 迁移前用 `LinkedHashMap(120, 0.75f, true)` 的 accessOrder + `removeEldestEntry`。
- * 后者是 **Java 特有 API**，commonMain 没有，故改为手工维护顺序：命中时把 key
- * 移到末尾（最近使用），超限时删掉表头（最久未使用）。语义等价，且不依赖平台集合。
+ * 通过 `LinkedHashMap` 手动维护访问顺序（命中移至表尾，超限淘汰表头），不依赖 JVM 专属集合 API。
  */
 private object PosterCache {
     /** 访问顺序：表尾 = 最近使用，表头 = 最久未使用 */
@@ -69,7 +54,7 @@ private object PosterCache {
 
     fun get(url: String): ImageBitmap? = lock.withLock {
         val hit = order.remove(url)
-        if (hit != null) order[url] = hit // 重新插入 = 移到表尾
+        if (hit != null) order[url] = hit
         hit
     }
 
@@ -84,25 +69,9 @@ private object PosterCache {
 }
 
 /**
- * 海报下载并发上限。
+ * 海报下载的单主机与全局并发上限。
  *
- * 【为什么需要】`PosterFetch` 不走 `ConcurrencyGate`（那是源站 API 的闸门，
- * 海报来自图床，语义不同），于是**没有任何上限**：一屏 30 张海报就是 30 条并发
- * 连接，与列表/详情的 API 请求抢同一个系统连接池，在弱网下把关键请求挤慢。
- *
- * 【为什么是 3 而不是最初的 6】真机冷启 A/B（docs/04 §16.18.6.2，三个源站图床
- * 各 9–49 张样本）显示源站图床对同源并发是**排队**而非并行：
- *
- * | 并发 | 源站图床 p50 | 豆瓣图床 p50 |
- * |---|---|---|
- * | 1 | 359–411 ms | 92 ms |
- * | 3 | 386–467 ms | 90 ms |
- * | 6 | 1307–1373 ms | 80 ms |
- *
- * 服务端把同源请求串行处理，第 k 张的等待 ≈ k × 单张耗时，所以并发 6 时
- * 每张都要排满一整轮，p50 涨到 3.5 倍；并发 3 仍有 3 倍吞吐而 p50 几乎不变。
- * 豆瓣图床不受影响（全程 80–92 ms），说明这是源站图床的特性，不是我们的调度问题。
- * 海报是装饰性资源，一点可接受，一屏首图晚 1.3 秒不可接受。
+ * 海报下载独立于源站 API 调度闸门，限制单主机与全局并发数可避免图床请求占满连接池或触发源站同源排队阻塞。
  */
 private const val POSTER_PER_HOST_CONCURRENCY = 3
 private const val POSTER_GLOBAL_CONCURRENCY = 9
@@ -132,12 +101,6 @@ private suspend fun loadPoster(url: String): ImageBitmap? {
 /** 真正取字节 + 解码（并发上限由 [PosterLoader] 的信号量保证） */
 private suspend fun fetchAndDecode(url: String): ImageBitmap? {
     return try {
-        // 【TLS 握手失败 → 降级 http 再试一次】
-        // 实测 hhmage.com（hhzy 的图床）有线路在 443 上返回**别的域名的证书**
-        // （签的是 xinlangtupian.com），Android 严格校验下握手必败；而同域名
-        // 80 端口取图正常（2026-10 实测 200）。故 https 拿不到图时用 http 重试：
-        // 降级只发生在「https 已经失败」这一情形，正常线路仍走 https；海报是
-        // 非敏感位图，network_security_config 本就整体放行明文（源站 API 同理）。
         val bytes = PosterFetch.fetch(url)
             ?: if (url.startsWith("https://")) PosterFetch.fetch("http://" + url.substring(8)) else null
         if (bytes == null || bytes.isEmpty()) return null
@@ -145,7 +108,6 @@ private suspend fun fetchAndDecode(url: String): ImageBitmap? {
         val image = withContext(Dispatchers.Default) { PosterDecoder.decode(bytes) } ?: return null
         return image
     } catch (e: Exception) {
-        // 单张海报失败不影响整屏：显示占位即可
         null
     }
 }
@@ -163,21 +125,34 @@ fun Poster(
     contentScale: ContentScale = ContentScale.Crop,
     title: String = "",
 ) {
-    var bitmap by remember(url) { mutableStateOf(PosterCache.get(url)) }
+    val initialBitmap = remember(url) { PosterCache.get(url) }
+    var bitmap by remember(url) { mutableStateOf(initialBitmap) }
     var failed by remember(url) { mutableStateOf(false) }
+    val reveal = remember(url) { Animatable(if (initialBitmap != null) 1f else 0f) }
 
     LaunchedEffect(url) {
         failed = false
         if (url.isEmpty()) return@LaunchedEffect
-        PosterCache.get(url)?.let { bitmap = it; return@LaunchedEffect }
+        if (bitmap != null) {
+            if (reveal.value < 1f) reveal.snapTo(1f)
+            return@LaunchedEffect
+        }
+        PosterCache.get(url)?.let {
+            bitmap = it
+            reveal.snapTo(1f)
+            return@LaunchedEffect
+        }
         val first = loadPoster(url)
         if (first != null) {
             bitmap = first
+            reveal.animateTo(1f, tween(durationMillis = 220, easing = DyMotion.FluidEase))
         } else {
-            // 失败后再试一次：绕开单飞直接取字节，避免拿到第一次的同一个失败结果。
             val retry = loadPosterAfterFailure(url)
             bitmap = retry
             failed = retry == null
+            if (retry != null) {
+                reveal.animateTo(1f, tween(durationMillis = 220, easing = DyMotion.FluidEase))
+            }
         }
     }
 
@@ -188,12 +163,29 @@ fun Poster(
     ) {
         val b = bitmap
         when {
-            b != null -> Image(
-                bitmap = b,
-                contentDescription = null,
-                contentScale = contentScale,
-                modifier = Modifier.fillMaxSize(),
-            )
+            b != null -> {
+                if (reveal.value < 0.99f) {
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .background(Palette.SearchBg.copy(alpha = 0.65f)),
+                    )
+                }
+                Image(
+                    bitmap = b,
+                    contentDescription = null,
+                    contentScale = contentScale,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            val r = reveal.value
+                            alpha = r
+                            val s = 1f + (1f - r) * 0.032f
+                            scaleX = s
+                            scaleY = s
+                        },
+                )
+            }
             url.isEmpty() || failed -> PosterFallback(title = title)
             else -> PosterLoadingPlaceholder()
         }
@@ -221,7 +213,6 @@ private fun PosterLoadingPlaceholder() {
 private fun PosterFallback(title: String) {
     val (c1, c2) = posterFallbackColors(title)
     Box(
-        // 海报兜底使用固定深色渐变；白色首字/播放图标只叠在这层海报占位图上
         modifier = Modifier.fillMaxSize().background(
             Brush.linearGradient(listOf(Color(c1), Color(c2))),
         ),

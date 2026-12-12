@@ -1,5 +1,16 @@
 package com.dengying.player.ui.navigation
 
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
@@ -7,8 +18,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -20,7 +35,11 @@ import androidx.savedstate.read
 import com.dengying.player.data.download.DownloadCenter
 import com.dengying.player.ui.AppStartupSignals
 import com.dengying.player.ui.layout.AdaptiveSpec
+import com.dengying.player.ui.components.DyMotion
+import com.dengying.player.ui.components.NavTransitionSheet
 import com.dengying.player.ui.components.NoopBackdrop
+import com.dengying.player.ui.platform.videoSurfaceIsBelowCompose
+import com.dengying.player.ui.theme.Palette
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.dengying.player.ui.layout.LocalAdaptiveSpec
@@ -48,23 +67,10 @@ import com.dengying.player.ui.update.UpdateNoticeDialog
 import com.dengying.player.ui.viewmodel.PlayerViewModel
 
 /**
- * 全应用的路由表与返回栈。
+ * 应用统一导航宿主，在 `:ui` 内维护全部页面路由与单返回栈以保证横竖屏切换时返回栈稳定。
  *
- * 【为什么在 `:ui` 而不是 `:app`】
- * 路由的目标页面（含登录 / 注册共 9 个 Screen）与参数编解码（[Routes]）全部住在 `:ui`，
- * 把 NavHost 留在 `:app` 会让壳层反向依赖每一个页面。搬进来之后 `:app`
- * 只剩「Activity + 系统栏 + 调试入口」三件事，iOS 侧将来用同一份
- * NavHost 起 ComposeUIViewController 即可。
- *
- * 【为什么单 NavHost、单 Activity】
- * 播放页进入全屏要横屏，多 Activity 会在转屏时重建整条返回栈，
- * 用户按返回会回到"上一个 Activity"而不是详情页。单 Activity + Compose 导航
- * 让返回栈稳定，转屏只重组播放页。
- *
- * @param debugRoute 仅 debug 构建会用：一条待跳转的播放路由。由平台壳
- *   （`MainActivity`）从 Intent 里取出后传入，本函数消费后立即回调
- *   [onDebugRouteConsumed] 让壳清空，避免重组时重复跳。
- * @param onDebugRouteConsumed 消费完成通知；默认空实现，便于预览与测试。
+ * @param debugRoute 仅用于调试构建的初始直达播放路由，消费后立即回调 [onDebugRouteConsumed] 清空以防重组重复跳转
+ * @param onDebugRouteConsumed 调试路由消费完成后的回调，默认为空实现
  */
 @Composable
 fun DengYingNavHost(
@@ -77,7 +83,6 @@ fun DengYingNavHost(
 ) {
     val nav = rememberNavController()
 
-    // 调试路由：一旦被写入就跳转并清空，避免重组时重复跳
     LaunchedEffect(debugRoute) {
         if (!debugRoute.isNullOrEmpty()) {
             onDebugRouteConsumed()
@@ -94,75 +99,121 @@ fun DengYingNavHost(
         }
     }
 
-    // 当前路由：离开播放页时兜底恢复方向
     val backStackEntry by nav.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route
 
-    // 全屏状态由**系统方向**驱动（`LocalConfiguration.orientation`），
-    // 不在应用侧另存一个布尔——这是照成熟做法重写的关键，见 ui/platform/Fullscreen.kt 的说明
     val fullscreen = rememberFullscreenState()
 
-    // 离开播放页时兜底：只要不在播放页就回竖屏。
-    // 不依赖任何一次点击是否成功，异常状态能自愈。
     LaunchedEffect(currentRoute) {
         if (currentRoute != null && !currentRoute.startsWith(Routes.PLAYER)) {
             fullscreen.exit()
         }
     }
 
-    // 仅在根级更新弹窗展示时启用全屏采样，平时零额外图层录制开销；
-    // 常规页面由各自的 GlassPage(content, overlay) 提供独立 LayerBackdrop。
     val updateDialogInfo = UpdateNoticeController.dialogInfo
     val rootDialogBackdrop = rememberLayerBackdrop()
     val deps = remember { UiDepsHolder.get() }
-    // 自动检查不阻塞首帧：请求在 IO 上发出，失败只更新「我的」页状态。
-    // 只认冷启动：转屏/重建会让 NavHost 重组，但不应周期性再弹更新提示。
     LaunchedEffect(coldStartAutoCheck) {
         if (!coldStartAutoCheck) return@LaunchedEffect
-        // 【让位给首屏】冷启动时更新检查和首页首批、发现页首条解析抢同一个
-        // 出网闸（6 席）。等首屏内容出现（最多 8s）再以 Background 档启动，
-        // 用户先看到内容；更新提示晚几秒没有感知（计划 18 §12.2）。
         AppStartupSignals.awaitFirstContent(8_000)
         kotlinx.coroutines.withContext(com.dengying.player.data.net.NetPriority.Background) {
             UpdateNoticeController.autoCheckOnColdStart(deps)
         }
     }
-    // 【鸿蒙没有系统返回分发器】Android 的 NavHost 自己接了 OnBackPressedDispatcher，
-    // 这里只给 `systemBackNeedsHost` 的平台补一条路由级返回：有上一页时 popBackStack；
-    // 根页不注册 → dispatch 返回 false → 系统按默认行为退出应用（与 Android 根页一致）。
     if (systemBackNeedsHost) {
         PlatformBackHandler(enabled = nav.previousBackStackEntry != null) {
             nav.popBackStack()
         }
     }
-    // 【大屏断点只在这里读一次】页面各自包 BoxWithConstraints 会重复 subcompose，
-    // 且不同层级测到的尺寸容易互相打架。这里只把结果下发，NavHost 的调用点不变：
-    // 转屏/改窗口只让消费方重组，导航栈、pager 与播放会话都不重建。
+    val currentEntryId = backStackEntry?.id
+    val navTrail = remember { mutableListOf<String>() }
+    var isPopNav by remember { mutableStateOf(false) }
+    if (currentEntryId != null && currentEntryId != navTrail.lastOrNull()) {
+        val existingIdx = navTrail.indexOf(currentEntryId)
+        if (existingIdx >= 0) {
+            isPopNav = true
+            while (navTrail.size > existingIdx + 1) navTrail.removeAt(navTrail.lastIndex)
+        } else {
+            isPopNav = false
+            navTrail.add(currentEntryId)
+        }
+    }
+
+    val isDark = Palette.IsDark
+    val appBg = Palette.AppBg
+    val keepTransparentForOhosPlayer =
+        videoSurfaceIsBelowCompose && currentRoute?.startsWith(Routes.PLAYER) == true
+
     AdaptiveRoot {
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .background(if (keepTransparentForOhosPlayer) Color.Transparent else appBg)
                 .then(if (updateDialogInfo != null) Modifier.layerBackdrop(rootDialogBackdrop) else Modifier),
         ) {
-        NavHost(navController = nav, startDestination = Routes.INDEX) {
+        NavHost(
+            navController = nav,
+            startDestination = Routes.INDEX,
+            enterTransition = {
+                slideInHorizontally(animationSpec = DyMotion.NavSlideSpring) { it }
+            },
+            exitTransition = {
+                val target = targetState.destination.route.orEmpty()
+                val verticalOrBloom = target.startsWith(Routes.SEARCH) ||
+                    target.startsWith(Routes.LOGIN) ||
+                    target.startsWith(Routes.REGISTER) ||
+                    target.startsWith(Routes.PLAYER) ||
+                    target.startsWith(Routes.LIVE_PLAYER) ||
+                    (target.startsWith(Routes.DETAIL) && DiscoverHero.isPending())
+                if (verticalOrBloom) {
+                    scaleOut(animationSpec = DyMotion.NavDepthSpring, targetScale = 0.95f)
+                } else {
+                    slideOutHorizontally(animationSpec = DyMotion.NavSlideSpring) { -(it * 0.28f).toInt() } +
+                        scaleOut(animationSpec = DyMotion.NavDepthSpring, targetScale = 0.94f)
+                }
+            },
+            popEnterTransition = {
+                val from = initialState.destination.route.orEmpty()
+                val verticalOrBloom = from.startsWith(Routes.SEARCH) ||
+                    from.startsWith(Routes.LOGIN) ||
+                    from.startsWith(Routes.REGISTER) ||
+                    from.startsWith(Routes.PLAYER) ||
+                    from.startsWith(Routes.LIVE_PLAYER)
+                if (verticalOrBloom) {
+                    scaleIn(animationSpec = DyMotion.NavDepthSpring, initialScale = 0.95f)
+                } else {
+                    slideInHorizontally(animationSpec = DyMotion.NavPopSlideSpring) { -(it * 0.28f).toInt() } +
+                        scaleIn(animationSpec = DyMotion.NavDepthSpring, initialScale = 0.94f)
+                }
+            },
+            popExitTransition = {
+                slideOutHorizontally(animationSpec = DyMotion.NavPopSlideSpring) { it }
+            },
+        ) {
 
-        composable(Routes.INDEX) {
-            IndexScreen(
-                onOpenSearch = { kw -> nav.navigate(Routes.search(kw)) },
-                onOpenFavorites = { nav.navigate(Routes.FAVORITES) },
-                onOpenHistory = { nav.navigate(Routes.HISTORY) },
-                onOpenDownloads = { nav.navigate(Routes.DOWNLOADS) },
-                onOpenSettings = { nav.navigate(Routes.SETTINGS) },
-                onOpenSourceStatus = { nav.navigate(Routes.SOURCE_STATUS) },
-                onOpenLiveChannels = { nav.navigate(Routes.LIVE_CHANNELS) },
-                onOpenLogin = { nav.navigate(Routes.LOGIN) },
-                onOpenDetail = { route ->
-                    if (!DiscoverPlaybackRules.isDiscoveryHandoffRoute(route)) {
-                        DiscoverHero.clear()
-                    }
-                    nav.navigate(route)
-                },
-            )
+        composable(Routes.INDEX) { entry ->
+            NavTransitionSheet(
+                isDark = isDark,
+                isCurrentEntry = currentEntryId == entry.id,
+                isPop = isPopNav,
+            ) {
+                IndexScreen(
+                    onOpenSearch = { kw -> nav.navigate(Routes.search(kw)) },
+                    onOpenFavorites = { nav.navigate(Routes.FAVORITES) },
+                    onOpenHistory = { nav.navigate(Routes.HISTORY) },
+                    onOpenDownloads = { nav.navigate(Routes.DOWNLOADS) },
+                    onOpenSettings = { nav.navigate(Routes.SETTINGS) },
+                    onOpenSourceStatus = { nav.navigate(Routes.SOURCE_STATUS) },
+                    onOpenLiveChannels = { nav.navigate(Routes.LIVE_CHANNELS) },
+                    onOpenLogin = { nav.navigate(Routes.LOGIN) },
+                    onOpenDetail = { route ->
+                        if (!DiscoverPlaybackRules.isDiscoveryHandoffRoute(route)) {
+                            DiscoverHero.clear()
+                        }
+                        nav.navigate(route)
+                    },
+                )
+            }
         }
 
         composable(
@@ -170,18 +221,42 @@ fun DengYingNavHost(
             arguments = listOf(
                 navArgument("kw") { type = NavType.StringType; defaultValue = "" },
             ),
+            enterTransition = {
+                fadeIn(tween(150, easing = DyMotion.FluidEase)) +
+                    slideInVertically(spring(dampingRatio = 0.88f, stiffness = 400f)) { -it / 16 } +
+                    scaleIn(
+                        animationSpec = spring(dampingRatio = 0.88f, stiffness = 400f),
+                        initialScale = 0.94f,
+                        transformOrigin = TransformOrigin(0.5f, 0.08f),
+                    )
+            },
+            popExitTransition = {
+                fadeOut(tween(140, easing = DyMotion.ExitEase)) +
+                    slideOutVertically(spring(dampingRatio = 0.92f, stiffness = 460f)) { -it / 16 } +
+                    scaleOut(
+                        animationSpec = spring(dampingRatio = 0.92f, stiffness = 460f),
+                        targetScale = 0.95f,
+                        transformOrigin = TransformOrigin(0.5f, 0.08f),
+                    )
+            },
         ) { entry ->
-            SearchScreen(
-                onBack = { nav.popBackStack() },
-                onOpenDetail = { route ->
-                    if (!DiscoverPlaybackRules.isDiscoveryHandoffRoute(route)) {
-                        DiscoverHero.clear()
-                    }
-                    nav.navigate(route)
-                },
-                // 从首页榜单点进来的关键词；空串 = 普通进页
-                initialKeyword = entry.arguments?.stringArg("kw") ?: "",
-            )
+            NavTransitionSheet(
+                isDark = isDark,
+                isCurrentEntry = currentEntryId == entry.id,
+                isPop = isPopNav,
+                verticalModal = true,
+            ) {
+                SearchScreen(
+                    onBack = { nav.popBackStack() },
+                    onOpenDetail = { route ->
+                        if (!DiscoverPlaybackRules.isDiscoveryHandoffRoute(route)) {
+                            DiscoverHero.clear()
+                        }
+                        nav.navigate(route)
+                    },
+                    initialKeyword = entry.arguments?.stringArg("kw") ?: "",
+                )
+            }
         }
 
         composable(
@@ -192,6 +267,14 @@ fun DengYingNavHost(
                 navArgument("source") { type = NavType.StringType; defaultValue = "" },
                 navArgument("headers") { type = NavType.StringType; defaultValue = "" },
             ),
+            enterTransition = {
+                scaleIn(DyMotion.NavDepthSpring, initialScale = 0.93f) +
+                    fadeIn(tween(180, easing = DyMotion.FluidEase))
+            },
+            popExitTransition = {
+                slideOutVertically(DyMotion.NavPopSlideSpring) { it } +
+                    fadeOut(tween(160, easing = DyMotion.ExitEase))
+            },
         ) { entry ->
             val a = entry.arguments
             DetailScreen(
@@ -226,27 +309,36 @@ fun DengYingNavHost(
                 navArgument("startAtMs") { type = NavType.LongType; defaultValue = -1L },
                 navArgument("year") { type = NavType.IntType; defaultValue = 0 },
             ),
+            enterTransition = {
+                if (DiscoverHero.isPending()) {
+                    fadeIn(tween(170, easing = DyMotion.FluidEase))
+                } else {
+                    slideInHorizontally(animationSpec = DyMotion.NavSlideSpring) { it }
+                }
+            },
         ) { entry ->
             val a = entry.arguments
-            // 【P-06】"本页是否仍是栈顶"由导航状态直接回答。
-            // 用 `entry.id` 比对而不是只比路由：返回栈里可能有多个详情页，
-            // 只有最上面那个该显示内嵌画面，下面被遮住的那个只留黑底。
-            // 该判据在 `popBackStack()` 调用时立即成立，与转场动画无关。
-            val isTopEntry = backStackEntry?.id == entry.id
-            DetailScreen(
-                vodId = a?.longArg("vodId") ?: 0L,
-                source = dec(a?.stringArg("source")),
-                name = dec(a?.stringArg("name")),
-                pic = dec(a?.stringArg("pic")),
-                vodUri = dec(a?.stringArg("vodUri")),
-                resumeEpisode = a?.intArg("resumeEpisode") ?: -1,
-                autoPlay = a?.boolArg("autoPlay") ?: false,
-                startAtMs = a?.longArg("startAtMs") ?: -1L,
-                year = a?.intArg("year") ?: 0,
-                onBack = { nav.popBackStack() },
-                onOpenPlayer = { route -> nav.navigate(route) },
-                pageActive = isTopEntry,
-            )
+            val isTopEntry = currentEntryId == entry.id
+            NavTransitionSheet(
+                isDark = isDark,
+                isCurrentEntry = isTopEntry,
+                isPop = isPopNav,
+            ) {
+                DetailScreen(
+                    vodId = a?.longArg("vodId") ?: 0L,
+                    source = dec(a?.stringArg("source")),
+                    name = dec(a?.stringArg("name")),
+                    pic = dec(a?.stringArg("pic")),
+                    vodUri = dec(a?.stringArg("vodUri")),
+                    resumeEpisode = a?.intArg("resumeEpisode") ?: -1,
+                    autoPlay = a?.boolArg("autoPlay") ?: false,
+                    startAtMs = a?.longArg("startAtMs") ?: -1L,
+                    year = a?.intArg("year") ?: 0,
+                    onBack = { nav.popBackStack() },
+                    onOpenPlayer = { route -> nav.navigate(route) },
+                    pageActive = isTopEntry,
+                )
+            }
         }
 
         composable(
@@ -255,18 +347,16 @@ fun DengYingNavHost(
                 "&episodeIndex={episodeIndex}&episodeName={episodeName}" +
                 "&altUrls={altUrls}&epUrls={epUrls}&epNames={epNames}&startAtMs={startAtMs}" +
                 "&headersJson={headersJson}&localFile={localFile}&live={live}",
-            // 【退场仍用滑动】播放画面现在是 TextureView（参与正常 View 图层合成），
-            // alpha 淡出理论上不会再有 SurfaceView 打洞渲染的帧滞留问题；
-            // 这里保留 220ms 滑动是为了不额外改动转场行为，二者都可用。
+            enterTransition = {
+                slideInVertically(animationSpec = DyMotion.NavSlideSpring) { it / 5 } +
+                    scaleIn(DyMotion.NavDepthSpring, initialScale = 0.94f) +
+                    fadeIn(tween(180, easing = DyMotion.FluidEase))
+            },
             popExitTransition = {
-                androidx.compose.animation.slideOutVertically(
-                    animationSpec = androidx.compose.animation.core.tween(220),
-                ) { it }
+                slideOutVertically(animationSpec = DyMotion.NavPopSlideSpring) { it }
             },
             exitTransition = {
-                androidx.compose.animation.slideOutVertically(
-                    animationSpec = androidx.compose.animation.core.tween(220),
-                ) { -it }
+                slideOutVertically(animationSpec = DyMotion.NavPopSlideSpring) { -it }
             },
             arguments = listOf(
                 navArgument("url") { type = NavType.StringType; defaultValue = "" },
@@ -282,9 +372,7 @@ fun DengYingNavHost(
                 navArgument("altUrls") { type = NavType.StringType; defaultValue = "" },
                 navArgument("epUrls") { type = NavType.StringType; defaultValue = "" },
                 navArgument("epNames") { type = NavType.StringType; defaultValue = "" },
-                // FR-705：内嵌态切全屏时带过来的起播位置
                 navArgument("startAtMs") { type = NavType.LongType; defaultValue = 0L },
-                // FR-705：适配器换链产出的请求头（避免播放页重新换链）
                 navArgument("headersJson") { type = NavType.StringType; defaultValue = "" },
                 navArgument("localFile") { type = NavType.BoolType; defaultValue = false },
                 navArgument("live") { type = NavType.BoolType; defaultValue = false },
@@ -305,9 +393,7 @@ fun DengYingNavHost(
                 altUrls = splitList(dec(a?.stringArg("altUrls"))),
                 epUrls = splitList(dec(a?.stringArg("epUrls"))),
                 epNames = splitList(dec(a?.stringArg("epNames"))),
-                // FR-705：内嵌态切全屏时带过来的起播位置
                 startAtMs = a?.longArg("startAtMs") ?: 0L,
-                // FR-705：适配器换链产出的请求头
                 headersJson = dec(a?.stringArg("headersJson")),
                 localFile = a?.boolArg("localFile") ?: false,
                 live = a?.boolArg("live") ?: false,
@@ -315,11 +401,6 @@ fun DengYingNavHost(
             PlayerScreen(
                 params = params,
                 onBack = {
-                    // 【返回语义】换源/解析失败后用户按返回，期望是「回到这部片的详情页」，
-                    // 而不是退出应用。分两种情况：
-                    //   a) 栈里下面就是详情页（绝大多数路径）→ 正常回退
-                    //   b) 播放页是直接进来的（调试入口、将来的「继续观看」直达）
-                    //      → 用 params 里的 source/vodId 构造详情页路由，并**替换**本页
                     val prev = nav.previousBackStackEntry?.destination?.route
                     if (prev != null && (prev.startsWith(Routes.DETAIL) || prev.startsWith(Routes.DOWNLOADS))) {
                         nav.popBackStack()
@@ -333,7 +414,6 @@ fun DengYingNavHost(
                                 vodUri = params.vodUri,
                             ),
                         ) {
-                            // 用替换而不是叠加：否则再按一次返回会回到刚失败的播放页
                             popUpTo(Routes.PLAYER) { inclusive = true }
                         }
                     } else {
@@ -344,79 +424,133 @@ fun DengYingNavHost(
             )
         }
 
-        composable(Routes.FAVORITES) {
-            FavoritesScreen(
-                onBack = { nav.popBackStack() },
-                onOpenDetail = { route -> nav.navigate(route) },
-                onOpenHistory = { nav.navigate(Routes.HISTORY) },
-                onOpenSourceStatus = { nav.navigate(Routes.SOURCE_STATUS) },
-            )
+        composable(Routes.FAVORITES) { entry ->
+            NavTransitionSheet(
+                isDark = isDark,
+                isCurrentEntry = currentEntryId == entry.id,
+                isPop = isPopNav,
+            ) {
+                FavoritesScreen(
+                    onBack = { nav.popBackStack() },
+                    onOpenDetail = { route -> nav.navigate(route) },
+                    onOpenHistory = { nav.navigate(Routes.HISTORY) },
+                    onOpenSourceStatus = { nav.navigate(Routes.SOURCE_STATUS) },
+                )
+            }
         }
 
-        composable(Routes.HISTORY) {
-            HistoryScreen(
-                onBack = { nav.popBackStack() },
-                onOpenDetail = { route -> nav.navigate(route) },
-            )
+        composable(Routes.HISTORY) { entry ->
+            NavTransitionSheet(
+                isDark = isDark,
+                isCurrentEntry = currentEntryId == entry.id,
+                isPop = isPopNav,
+            ) {
+                HistoryScreen(
+                    onBack = { nav.popBackStack() },
+                    onOpenDetail = { route -> nav.navigate(route) },
+                )
+            }
         }
 
-        composable(Routes.SOURCE_STATUS) {
-            SourceStatusScreen(onBack = { nav.popBackStack() })
+        composable(Routes.SOURCE_STATUS) { entry ->
+            NavTransitionSheet(
+                isDark = isDark,
+                isCurrentEntry = currentEntryId == entry.id,
+                isPop = isPopNav,
+            ) {
+                SourceStatusScreen(onBack = { nav.popBackStack() })
+            }
         }
 
-        composable(Routes.LIVE_CHANNELS) {
-            LiveChannelsScreen(
-                onBack = { nav.popBackStack() },
-                onOpenLive = { route -> nav.navigate(route) },
-            )
+        composable(Routes.LIVE_CHANNELS) { entry ->
+            NavTransitionSheet(
+                isDark = isDark,
+                isCurrentEntry = currentEntryId == entry.id,
+                isPop = isPopNav,
+            ) {
+                LiveChannelsScreen(
+                    onBack = { nav.popBackStack() },
+                    onOpenLive = { route -> nav.navigate(route) },
+                )
+            }
         }
 
-        composable(Routes.SETTINGS) {
-            SettingsScreen(onBack = { nav.popBackStack() })
+        composable(Routes.SETTINGS) { entry ->
+            NavTransitionSheet(
+                isDark = isDark,
+                isCurrentEntry = currentEntryId == entry.id,
+                isPop = isPopNav,
+            ) {
+                SettingsScreen(onBack = { nav.popBackStack() })
+            }
         }
 
-        composable(Routes.DOWNLOADS) {
-            DownloadsScreen(
-                onBack = { nav.popBackStack() },
-                onOpenPlayer = { item ->
-                    // 【断网也要能播】下载项直接进播放页并带 localFile=true。
-                    // 之前走详情页路由，离线时详情请求失败（「详情加载失败：桔子
-                    // 无数据或请求失败」），本地文件根本没机会起播。iOS/鸿蒙
-                    // 早就走播放页直连，这里对齐。
-                    val localUrl = DownloadCenter.localPlayUrl(item)
-                    if (localUrl.isNotEmpty()) {
-                        nav.navigate(
-                            Routes.player(
-                                url = localUrl,
-                                title = item.vodName,
-                                vodId = item.vodId,
-                                source = item.source,
-                                vodName = item.vodName,
-                                vodPic = item.vodPic,
-                                vodUri = "",
-                                lineFrom = "离线下载",
-                                episodeIndex = item.episodeIndex,
-                                episodeName = item.episodeName,
-                                altUrls = emptyList(),
-                                epUrls = emptyList(),
-                                epNames = emptyList(),
-                                localFile = true,
-                            ),
-                        )
-                    }
-                },
-            )
+        composable(Routes.DOWNLOADS) { entry ->
+            NavTransitionSheet(
+                isDark = isDark,
+                isCurrentEntry = currentEntryId == entry.id,
+                isPop = isPopNav,
+            ) {
+                DownloadsScreen(
+                    onBack = { nav.popBackStack() },
+                    onOpenPlayer = { item ->
+                        val localUrl = DownloadCenter.localPlayUrl(item)
+                        if (localUrl.isNotEmpty()) {
+                            nav.navigate(
+                                Routes.player(
+                                    url = localUrl,
+                                    title = item.vodName,
+                                    vodId = item.vodId,
+                                    source = item.source,
+                                    vodName = item.vodName,
+                                    vodPic = item.vodPic,
+                                    vodUri = "",
+                                    lineFrom = "离线下载",
+                                    episodeIndex = item.episodeIndex,
+                                    episodeName = item.episodeName,
+                                    altUrls = emptyList(),
+                                    epUrls = emptyList(),
+                                    epNames = emptyList(),
+                                    localFile = true,
+                                ),
+                            )
+                        }
+                    },
+                )
+            }
         }
 
-        composable(Routes.LOGIN) {
-            LoginScreen(
-                onBack = { nav.popBackStack() },
-                onOpenRegister = { nav.navigate(Routes.REGISTER) },
-            )
+        composable(
+            route = Routes.LOGIN,
+            enterTransition = { slideInVertically(DyMotion.NavSlideSpring) { it } },
+            popExitTransition = { slideOutVertically(DyMotion.NavPopSlideSpring) { it } },
+        ) { entry ->
+            NavTransitionSheet(
+                isDark = isDark,
+                isCurrentEntry = currentEntryId == entry.id,
+                isPop = isPopNav,
+                verticalModal = true,
+            ) {
+                LoginScreen(
+                    onBack = { nav.popBackStack() },
+                    onOpenRegister = { nav.navigate(Routes.REGISTER) },
+                )
+            }
         }
 
-        composable(Routes.REGISTER) {
-            RegisterScreen(onBack = { nav.popBackStack() })
+        composable(
+            route = Routes.REGISTER,
+            enterTransition = { slideInVertically(DyMotion.NavSlideSpring) { it } },
+            popExitTransition = { slideOutVertically(DyMotion.NavPopSlideSpring) { it } },
+        ) { entry ->
+            NavTransitionSheet(
+                isDark = isDark,
+                isCurrentEntry = currentEntryId == entry.id,
+                isPop = isPopNav,
+                verticalModal = true,
+            ) {
+                RegisterScreen(onBack = { nav.popBackStack() })
+            }
         }
         }
         }
@@ -438,25 +572,21 @@ fun DengYingNavHost(
                     opened
                 },
                 onOpenApk = {
-                    // Gitee 的附件 MIME 是 application/zip，浏览器会把 APK 存成 .zip；
-                    // 主按钮改走 GitHub 的 APK 直链，拿到的文件才是 .apk。
                     val apkUrl = UpdateChecker.githubApkUrl(info.version)
                     val opened = apkUrl != null && deps.openExternalUrl(apkUrl)
                     if (opened) UpdateNoticeController.dismissDialog()
                     opened
                 },
-                backdrop = if (updateDialogInfo != null) rootDialogBackdrop else NoopBackdrop,
+                backdrop = rootDialogBackdrop,
             )
         }
     }
 }
 
 /**
- * 大屏断点的唯一读取点：量一次窗口，把 [AdaptiveSpec] 下发到整棵 UI 树。
+ * 应用根部窗口尺寸测量节点，仅测算一次当前约束并将 [AdaptiveSpec] 注入 `LocalAdaptiveSpec`。
  *
- * 不放在各页面里：页面各包一层 `BoxWithConstraints` 会重复 subcompose，
- * 且嵌套层级不同时测到的尺寸会互相矛盾。`NavHost` 的调用点保持原样，
- * 所以窗口尺寸变化只触发重组，不重建导航栈、pager 与播放会话。
+ * 窗口尺寸变化时仅触发组合更新，不重建导航栈、分页器或播放会话。
  */
 @Composable
 private fun AdaptiveRoot(content: @Composable () -> Unit) {
@@ -470,19 +600,7 @@ private fun AdaptiveRoot(content: @Composable () -> Unit) {
     }
 }
 
-/**
- * 参数读取扩展。
- *
- * 【为什么需要这一层】JB 的 KMP navigation 里 `NavBackStackEntry.arguments` 是
- * `androidx.savedstate.SavedState`，不再是 Android 的 `Bundle`，因此没有
- * `getString`/`getLong` 这套方法。跨平台读取入口是 `SavedState.read { }`，
- * 块内 `SavedStateReader` 提供 `getXxxOrNull`。这里只包一层，避免 22 个调用点
- * 各写一次 `read { }`。
- *
- * 语义与迁移前的 `Bundle.getXxx` 一致：键不存在或类型不符都返回 null，
- * 由调用点用 `?: 默认值` 兜底（迁移前也是这么写的，默认值与 `navArgument`
- * 的 `defaultValue` 是两层保险）。
- */
+/** 跨平台 `SavedState` 路由参数安全读取扩展，键不存在或类型不匹配时返回 `null`，由调用方提供默认值兜底。 */
 private fun SavedState.stringArg(key: String): String? = read { getStringOrNull(key) }
 private fun SavedState.longArg(key: String): Long? = read { getLongOrNull(key) }
 private fun SavedState.intArg(key: String): Int? = read { getIntOrNull(key) }

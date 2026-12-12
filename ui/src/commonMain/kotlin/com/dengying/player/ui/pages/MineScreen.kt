@@ -51,6 +51,7 @@ import com.dengying.player.ui.components.LiquidSegmentedControl
 import com.dengying.player.ui.components.PosterDecoder
 import com.dengying.player.ui.components.PosterFetch
 import com.dengying.player.ui.components.formatBytesText
+import com.dengying.player.ui.components.tactileClickable
 import com.dengying.player.ui.theme.Palette
 import com.dengying.player.ui.theme.ThemeMode
 import com.dengying.player.ui.theme.ThemePrefs
@@ -135,7 +136,6 @@ fun MineScreen(
             .verticalScroll(rememberScrollState())
             .padding(top = topPadding, bottom = bottomPadding),
     ) {
-        // ---- 页头：大标题 + 设置钮 ----
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -157,18 +157,23 @@ fun MineScreen(
         }
         Spacer(Modifier.height(10.dp))
 
-        // ---- 个人信息卡 ----
         GlassSurface(
             modifier = Modifier
                 .padding(horizontal = 16.dp)
-                .fillMaxWidth(),
+                .fillMaxWidth()
+                .then(
+                    if (!loggedIn) {
+                        Modifier.tactileClickable(pressedScale = 0.975f, onClick = onOpenLogin)
+                    } else {
+                        Modifier
+                    },
+                ),
             shape = RoundedCornerShape(24.dp),
             liquid = false,
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable(enabled = !loggedIn, onClick = onOpenLogin)
                     .padding(16.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -226,7 +231,6 @@ fun MineScreen(
             }
         }
 
-        // ---- 收藏 / 观看历史双格指标卡 ----
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -250,7 +254,6 @@ fun MineScreen(
             )
         }
 
-        // ---- 外观主题：可拖拽液态玻璃分段控制器 ----
         GlassSurface(
             modifier = Modifier
                 .padding(start = 16.dp, end = 16.dp, top = 12.dp)
@@ -275,7 +278,6 @@ fun MineScreen(
             }
         }
 
-        // ---- Apple HIG Inset Grouped 功能列表 ----
         val updateChecking = UpdateNoticeController.state == UpdateCheckState.Checking
         val downloadSubtitle = run {
             val items = DownloadCenter.snapshot()
@@ -338,14 +340,15 @@ private fun MineMetricCard(
     modifier: Modifier = Modifier,
 ) {
     GlassSurface(
-        modifier = modifier.height(82.dp),
+        modifier = modifier
+            .height(82.dp)
+            .tactileClickable(pressedScale = 0.96f, haptic = true, onClick = onClick),
         shape = RoundedCornerShape(20.dp),
         liquid = false,
     ) {
         Row(
             modifier = Modifier
                 .fillMaxSize()
-                .clickable(onClick = onClick)
                 .padding(horizontal = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -386,7 +389,7 @@ private fun MineGroupRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = enabled, onClick = onClick)
+            .tactileClickable(enabled = enabled, pressedScale = 0.98f, haptic = true, onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

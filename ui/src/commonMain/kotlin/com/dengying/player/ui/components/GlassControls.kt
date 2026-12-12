@@ -39,7 +39,9 @@ import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.isSpecified
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -71,9 +73,9 @@ private val ControlSize = 44.dp
 private val FieldShape = RoundedCornerShape(16.dp)
 
 /**
- * 真实液态玻璃交互按钮（移植自 `Kyant0/AndroidLiquidGlass 2.0.2` `LiquidButton`）：
- * - 按下产生平滑液态微胀、阻尼跟手位移、方向弹性拉伸与触控点高光；
- * - 传 [tint] 时走 `BlendMode.Hue + 78% 染色玻璃`（用于每页唯一的主 CTA）。
+ * 液态玻璃交互按钮。
+ *
+ * 按下时提供微胀、阻尼位移、方向拉伸与触控点高光反馈；传入 [tint] 时启用 Hue 混合染色效果作为主操作按钮。
  */
 @Composable
 fun LiquidGlassButton(
@@ -180,13 +182,23 @@ fun LiquidGlassButton(
             .then(if (isInteractive && enabled) interactiveHighlight.modifier else Modifier)
             .then(if (isInteractive && enabled) interactiveHighlight.gestureModifier else Modifier)
     } else {
-        // 处在内容层（如设置页/表单内）：干净高光微胀实体胶囊，杜绝自引用
         val fallbackBg = when {
             tint.isSpecified -> tint
             dark -> Glass.ClearSurface
             else -> Palette.SearchBg
         }
         Modifier
+            .then(
+                if (isInteractive && enabled) {
+                    Modifier.graphicsLayer {
+                        val s = lerp(1f, 0.965f, interactiveHighlight.pressProgress)
+                        scaleX = s
+                        scaleY = s
+                    }
+                } else {
+                    Modifier
+                },
+            )
             .then(
                 if (!isDark && tint.isSpecified) {
                     Modifier.shadow(
@@ -210,6 +222,7 @@ fun LiquidGlassButton(
             .then(if (isInteractive && enabled) interactiveHighlight.gestureModifier else Modifier)
     }
 
+    val haptics = LocalHapticFeedback.current
     Row(
         modifier = modifier
             .then(drawMod)
@@ -218,7 +231,10 @@ fun LiquidGlassButton(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
                 role = Role.Button,
-                onClick = onClick,
+                onClick = {
+                    haptics.tick()
+                    onClick()
+                },
             ),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
@@ -306,10 +322,9 @@ fun GlassClearButton(
 }
 
 /**
- * 液态玻璃输入框（告别生硬 Material3 `OutlinedTextField`）：
- * - 在悬浮浮层（如搜索页顶栏）呈现真实折射胶囊玻璃；
- * - 在表单内容卡（登录/注册页）呈现干净抬升输入槽；
- * - 聚焦态平滑亮起琥珀光环。
+ * 液态玻璃风格文本输入框。
+ *
+ * 支持悬浮折射胶囊与表单抬升输入槽两种表面形态，聚焦时呈现琥珀色光环。
  */
 @Composable
 fun GlassTextField(

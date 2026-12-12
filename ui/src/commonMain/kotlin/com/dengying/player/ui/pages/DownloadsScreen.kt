@@ -1,8 +1,13 @@
 package com.dengying.player.ui.pages
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -40,6 +45,7 @@ import com.dengying.player.data.download.DownloadCenter
 import com.dengying.player.data.download.DownloadGroup
 import com.dengying.player.data.download.groupDownloads
 import com.dengying.player.ui.components.CapsuleShape
+import com.dengying.player.ui.components.DyMotion
 import com.dengying.player.ui.components.EmptyView
 import com.dengying.player.ui.components.GlassBackButton
 import com.dengying.player.ui.components.GlassChip
@@ -48,6 +54,7 @@ import com.dengying.player.ui.components.GlassPage
 import com.dengying.player.ui.components.GlassSurface
 import com.dengying.player.ui.components.Poster
 import com.dengying.player.ui.components.ScrollEdgeScrim
+import com.dengying.player.ui.components.tactileClickable
 import com.dengying.player.ui.components.formatBytesText
 import com.dengying.player.ui.layout.LocalAdaptiveSpec
 import com.dengying.player.ui.theme.Palette
@@ -167,11 +174,7 @@ private fun DownloadGroupCard(
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
             Row(
-                modifier = Modifier.clickable(
-                    interactionSource = MutableInteractionSource(),
-                    indication = null,
-                    onClick = onToggle,
-                ),
+                modifier = Modifier.tactileClickable(pressedScale = 0.98f, haptic = true, onClick = onToggle),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Poster(
@@ -223,25 +226,33 @@ private fun DownloadGroupCard(
                     modifier = Modifier.padding(start = 6.dp),
                 )
             }
-            if (!collapsed) {
-                Spacer(Modifier.height(8.dp))
-                group.items.forEach { item ->
-                    DownloadItemRow(
-                        item = item,
-                        onPlay = { onOpenPlayer(item) },
-                        onRetry = { onRetry(item) },
-                        onRemove = { onRemove(item) },
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End,
-                ) {
-                    GlassChip(
-                        text = "删除本影片全部任务",
-                        compact = true,
-                        onClick = onRemoveGroup,
-                    )
+            AnimatedVisibility(
+                visible = !collapsed,
+                enter = fadeIn(tween(180, easing = DyMotion.FluidEase)) +
+                    expandVertically(spring(dampingRatio = 0.86f, stiffness = 420f)),
+                exit = fadeOut(tween(140, easing = DyMotion.ExitEase)) +
+                    shrinkVertically(spring(dampingRatio = 0.86f, stiffness = 420f)),
+            ) {
+                Column(Modifier.fillMaxWidth()) {
+                    Spacer(Modifier.height(8.dp))
+                    group.items.forEach { item ->
+                        DownloadItemRow(
+                            item = item,
+                            onPlay = { onOpenPlayer(item) },
+                            onRetry = { onRetry(item) },
+                            onRemove = { onRemove(item) },
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        GlassChip(
+                            text = "删除本影片全部任务",
+                            compact = true,
+                            onClick = onRemoveGroup,
+                        )
+                    }
                 }
             }
         }
@@ -291,11 +302,7 @@ private fun DownloadItemRow(
         Box(
             modifier = Modifier
                 .height(40.dp)
-                .clickable(
-                    interactionSource = MutableInteractionSource(),
-                    indication = null,
-                    onClick = onRemove,
-                )
+                .tactileClickable(pressedScale = 0.92f, haptic = true, onClick = onRemove)
                 .padding(horizontal = 12.dp),
             contentAlignment = Alignment.Center,
         ) {

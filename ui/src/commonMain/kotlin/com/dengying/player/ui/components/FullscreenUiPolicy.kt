@@ -53,12 +53,9 @@ internal data class TapOutcome(
 )
 
 /**
- * 单击画面的判定（DVP §9）。
+ * 判定全屏画面单击后的面板与控制栏动作。
  *
- * 有面板打开时，点画面（= 面板外）的语义就是「收起面板」，且**连同上下栏
- * 一起收起**（docs/17 §9.1）：用户点画面就是要看画面，面板和控制层一起让开。
- * 两个面板都没开时照旧翻转控制层。
- * 双击（播放/暂停）不经过这里，行为不变。
+ * 存在展开面板时收起面板并同步隐藏上下控制栏；无面板展开时仅翻转控制栏显隐，不影响双击手势。
  */
 internal fun resolveSurfaceTap(zoomOpen: Boolean, speedOpen: Boolean): TapOutcome =
     if (zoomOpen || speedOpen) {
@@ -66,6 +63,56 @@ internal fun resolveSurfaceTap(zoomOpen: Boolean, speedOpen: Boolean): TapOutcom
     } else {
         TapOutcome(zoomOpen = false, speedOpen = false, controls = ControlsAction.Toggle)
     }
+
+/** 双击播放器画面的水平三分区语义：左 30% 累加快退 10 秒，中 40% 切换播放或暂停，右 30% 累加快进 10 秒。 */
+internal enum class DoubleTapZone {
+    Rewind,
+    TogglePlay,
+    Forward,
+}
+
+internal const val DOUBLE_TAP_SEEK_STEP_MS: Long = 10_000L
+
+internal fun resolveDoubleTapZone(
+    tapX: Float,
+    viewWidth: Float,
+): DoubleTapZone {
+    if (viewWidth <= 0f) return DoubleTapZone.TogglePlay
+    val ratio = (tapX / viewWidth).coerceIn(0f, 1f)
+    return when {
+        ratio < 0.30f -> DoubleTapZone.Rewind
+        ratio > 0.70f -> DoubleTapZone.Forward
+        else -> DoubleTapZone.TogglePlay
+    }
+}
+
+/** 计算连续左右双击累加后的目标位置（毫秒），安全钳位在 `0..totalMs`。 */
+internal fun computeDoubleTapSeekTarget(
+    baseMs: Long,
+    deltaMs: Long,
+    totalMs: Long,
+): Long {
+    val raw = baseMs + deltaMs
+    return if (totalMs > 0L) raw.coerceIn(0L, totalMs) else raw.coerceAtLeast(0L)
+}
+
+/**
+ * 仲裁滑动关闭手势应顺势关闭还是弹回原位。
+ *
+ * 拖拽位移超过容器比例阈值（默认 32%）或同向甩动速度越过阈值（默认 650 px/s）时关闭；反向急甩（速度低于 -320 px/s）时强制弹回。
+ */
+internal fun shouldDismissSwipe(
+    dragOffsetPx: Float,
+    velocityPxPerSec: Float,
+    containerSizePx: Float,
+    distanceFraction: Float = 0.32f,
+    flingVelocityPxPerSec: Float = 650f,
+): Boolean {
+    if (containerSizePx <= 0f) return false
+    if (velocityPxPerSec < -320f) return false
+    if (velocityPxPerSec >= flingVelocityPxPerSec && dragOffsetPx > 12f) return true
+    return dragOffsetPx >= containerSizePx * distanceFraction
+}
 
 /** 播放中、无下拉、未拖动、未 seek、无错误时，3 秒后自动隐藏上下栏。 */
 internal fun shouldAutoHideControls(
@@ -91,10 +138,9 @@ internal fun shouldMountVideoSurface(
 ): Boolean = !hidden && hasEngine && !resolving
 
 /**
- * 是否显示加载转圈层：
- * - 点播：`buffering` 或 `status` 非空或尚未拿到总时长（`totalTime <= 0`）
- * - 直播：直播流时长恒为 0（`C.TIME_UNSET`），不能用 `totalTime <= 0` 判定，
- *   只在 `buffering` / `status` 非空 / 尚未开播（`!isPlaying`）时显示。
+ * 判断是否显示播放器加载遮罩层。
+ *
+ * 点播模式在 `buffering`、存在状态文本或未获取有效总时长（`totalTime <= 0`）时显示；直播流时长恒为 0，仅在 `buffering`、存在状态文本或尚未开播（`!isPlaying`）时显示。
  */
 internal fun shouldShowLoadingOverlay(
     buffering: Boolean,
@@ -131,9 +177,6 @@ private fun hsvToArgb(hue: Float, saturation: Float, value: Float): Long {
         else -> triple(c, 0f, x)
     }
     fun channel(v: Float) = ((v + m) * 255).toLong().coerceIn(0L, 255L)
-    // 【必须用 0xFF000000L 直接按位或】Compose 的 Color(Long) 只取低 32 位再左移：
-    // 写成 `0xFF000000L shl 24` 会把 alpha 挤出 32 位，低 32 位只剩 RGB，alpha=0，
-    // 兜底渐变就成了全透明——卡片看着是「白板」，正是 2026-11-21 真机复现的问题。
     return 0xFF000000L or (channel(r) shl 16) or (channel(g) shl 8) or channel(b)
 }
 
