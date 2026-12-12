@@ -81,6 +81,9 @@ class Store(private val store: KeyValueStore) {
     private val newerLock = PlatformLock()
     private val newerKeys = HashSet<String>()
 
+    /** 串行化播放历史的读写与清空事务，保证异步 [saveHistory]、同步 [saveHistoryBlocking] 与 [clearHistory] 共享同一临界区。 */
+    private val historyLock = PlatformLock()
+
     private fun markNewer(key: String) {
         newerLock.withLock { newerKeys.add(key) }
     }
@@ -266,9 +269,12 @@ class Store(private val store: KeyValueStore) {
     suspend fun getHistory(): List<HistoryItem> {
         if (!ensure()) return emptyList()
         return withContext(ioDispatcher) {
-            readList(KEY_HIS) { arr -> historyOf(arr) }
+            historyLock.withLock { readHistoryLocked() }
         }
     }
+
+    private fun readHistoryLocked(): List<HistoryItem> =
+        readList(KEY_HIS) { arr -> historyOf(arr) }
 
     private fun historyOf(arr: JsonArray): List<HistoryItem> =
         (0 until JsonX.len(arr)).mapNotNull { i ->
@@ -299,21 +305,23 @@ class Store(private val store: KeyValueStore) {
             return false
         }
         return withContext(ioDispatcher) {
-            try {
-                val next = getHistory()
-                    .filterNot {
-                        it.vod_id == item.vod_id && it.source == item.source &&
-                            it.episodeIndex == item.episodeIndex
-                    }
-                    .toMutableList()
-                next.add(0, item)
-                val pruned = LedgerPrune.pruneLedger(
-                    next.map { LedgerEntry(it) }, MAX_HISTORY
-                ).map { it.item }
-                writeList(KEY_HIS, historyJson(pruned), "saveHistory")
-            } catch (e: Exception) {
-                warnWrite("saveHistory", e)
-                false
+            historyLock.withLock {
+                try {
+                    val next = readHistoryLocked()
+                        .filterNot {
+                            it.vod_id == item.vod_id && it.source == item.source &&
+                                it.episodeIndex == item.episodeIndex
+                        }
+                        .toMutableList()
+                    next.add(0, item)
+                    val pruned = LedgerPrune.pruneLedger(
+                        next.map { LedgerEntry(it) }, MAX_HISTORY
+                    ).map { it.item }
+                    writeList(KEY_HIS, historyJson(pruned), "saveHistory")
+                } catch (e: Exception) {
+                    warnWrite("saveHistory", e)
+                    false
+                }
             }
         }
     }
@@ -333,35 +341,23 @@ class Store(private val store: KeyValueStore) {
      * @return 是否已成功落盘
      */
     fun saveHistoryBlocking(item: HistoryItem): Boolean {
-        return try {
-            val list = runCatching { getHistoryBlocking() }.getOrDefault(emptyList())
-            val next = list.filterNot {
-                it.vod_id == item.vod_id && it.source == item.source &&
-                    it.episodeIndex == item.episodeIndex
-            }.toMutableList()
-            next.add(0, item)
-            val pruned = LedgerPrune.pruneLedger(next.map { LedgerEntry(it) }, MAX_HISTORY)
-                .map { it.item }
-            val raw = readListRaw(KEY_HIS)
-            if (!StoreEnvelope.canOverwrite(raw)) {
-                Log.w("DY/Store", "write saveHistoryBlocking blocked: key holds newer-version data")
-                return false
+        return historyLock.withLock {
+            try {
+                val list = runCatching { readHistoryLocked() }.getOrDefault(emptyList())
+                val next = list.filterNot {
+                    it.vod_id == item.vod_id && it.source == item.source &&
+                        it.episodeIndex == item.episodeIndex
+                }.toMutableList()
+                next.add(0, item)
+                val pruned = LedgerPrune.pruneLedger(next.map { LedgerEntry(it) }, MAX_HISTORY)
+                    .map { it.item }
+                writeList(KEY_HIS, historyJson(pruned), "saveHistoryBlocking")
+            } catch (e: Exception) {
+                warnWrite("saveHistoryBlocking", e)
+                false
             }
-            val ok = store.putString(
-                KEY_HIS,
-                StoreEnvelope.encodePayload(historyJson(pruned).toString()),
-                sync = true,
-            )
-            if (!ok) Log.w("DY/Store", "write saveHistoryBlocking not persisted: putString returned false")
-            ok
-        } catch (e: Exception) {
-            warnWrite("saveHistoryBlocking", e)
-            false
         }
     }
-
-    private fun getHistoryBlocking(): List<HistoryItem> =
-        readList(KEY_HIS) { arr -> historyOf(arr) }
 
     /** 取某集的上次播放进度（按 影片 + 线路 + 集数 精确查找） */
     suspend fun getEpisodePosition(vodId: Long, source: String, episodeIndex: Int): Long =
@@ -385,11 +381,13 @@ class Store(private val store: KeyValueStore) {
             return false
         }
         return withContext(ioDispatcher) {
-            try {
-                writeList(KEY_HIS, JsonX.buildArray(emptyList()), "clearHistory")
-            } catch (e: Exception) {
-                warnWrite("clearHistory", e)
-                false
+            historyLock.withLock {
+                try {
+                    writeList(KEY_HIS, JsonX.buildArray(emptyList()), "clearHistory")
+                } catch (e: Exception) {
+                    warnWrite("clearHistory", e)
+                    false
+                }
             }
         }
     }

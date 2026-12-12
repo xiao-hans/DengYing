@@ -4,8 +4,13 @@ import com.dengying.player.core.HistoryItem
 import com.dengying.player.data.json.StoreEnvelope
 import com.dengying.player.platform.FileKeyValueStore
 import com.dengying.player.platform.KeyValueStore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -120,6 +125,126 @@ class StoreHistoryTest {
             assertEquals(1, list.size)
             assertEquals(30_000L, list[0].position)
             assertEquals(2, list[0].episodeIndex)
+        } finally {
+            f.delete()
+        }
+    }
+
+    @Test
+    fun concurrent_save_history_preserves_both_episodes() = runBlocking {
+        val (base, f) = tempStore()
+        try {
+            val readCount = AtomicInteger(0)
+            val firstEnteredRead = CountDownLatch(1)
+            val bothRead = CountDownLatch(2)
+            val kv = object : KeyValueStore by base {
+                override fun getString(key: String, defValue: String): String {
+                    val v = base.getString(key, defValue)
+                    if (key == "history") {
+                        val n = readCount.incrementAndGet()
+                        if (n == 1) {
+                            firstEnteredRead.countDown()
+                            bothRead.countDown()
+                            bothRead.await(150, TimeUnit.MILLISECONDS)
+                        } else if (n == 2) {
+                            bothRead.countDown()
+                        }
+                    }
+                    return v
+                }
+            }
+            val store = Store(kv)
+            store.init()
+
+            val first = async(Dispatchers.IO) { store.saveHistory(item(10_000L, ep = 0)) }
+            assertTrue(firstEnteredRead.await(2, TimeUnit.SECONDS))
+            val second = async(Dispatchers.IO) { store.saveHistory(item(20_000L, ep = 1)) }
+
+            assertTrue(first.await())
+            assertTrue(second.await())
+
+            val episodes = store.getHistory().map { it.episodeIndex }.toSet()
+            assertEquals(setOf(0, 1), episodes, "并发保存不同集不能互相覆盖丢失")
+        } finally {
+            f.delete()
+        }
+    }
+
+    @Test
+    fun concurrent_save_history_and_blocking_preserves_both_episodes() = runBlocking {
+        val (base, f) = tempStore()
+        try {
+            val readCount = AtomicInteger(0)
+            val firstEnteredRead = CountDownLatch(1)
+            val bothRead = CountDownLatch(2)
+            val kv = object : KeyValueStore by base {
+                override fun getString(key: String, defValue: String): String {
+                    val v = base.getString(key, defValue)
+                    if (key == "history") {
+                        val n = readCount.incrementAndGet()
+                        if (n == 1) {
+                            firstEnteredRead.countDown()
+                            bothRead.countDown()
+                            bothRead.await(150, TimeUnit.MILLISECONDS)
+                        } else if (n == 2) {
+                            bothRead.countDown()
+                        }
+                    }
+                    return v
+                }
+            }
+            val store = Store(kv)
+            store.init()
+
+            val asyncWrite = async(Dispatchers.IO) { store.saveHistory(item(15_000L, ep = 0)) }
+            assertTrue(firstEnteredRead.await(2, TimeUnit.SECONDS))
+            val blockingWrite = async(Dispatchers.IO) { store.saveHistoryBlocking(item(25_000L, ep = 1)) }
+
+            assertTrue(asyncWrite.await())
+            assertTrue(blockingWrite.await())
+
+            val episodes = store.getHistory().map { it.episodeIndex }.toSet()
+            assertEquals(setOf(0, 1), episodes, "异步与同步历史写入并发时必须串行，不能丢失记录")
+        } finally {
+            f.delete()
+        }
+    }
+
+    @Test
+    fun clear_history_serializes_with_in_flight_save_history() = runBlocking {
+        val (base, f) = tempStore()
+        try {
+            val readCount = AtomicInteger(0)
+            val firstEnteredRead = CountDownLatch(1)
+            val clearEnteredWrite = CountDownLatch(1)
+            val kv = object : KeyValueStore by base {
+                override fun getString(key: String, defValue: String): String {
+                    val v = base.getString(key, defValue)
+                    if (key == "history" && readCount.incrementAndGet() == 1) {
+                        firstEnteredRead.countDown()
+                        clearEnteredWrite.await(150, TimeUnit.MILLISECONDS)
+                    }
+                    return v
+                }
+
+                override fun putString(key: String, value: String, sync: Boolean): Boolean {
+                    val ok = base.putString(key, value, sync)
+                    if (key == "history" && value.contains("\"payload\":\"[]\"")) {
+                        clearEnteredWrite.countDown()
+                    }
+                    return ok
+                }
+            }
+            val store = Store(kv)
+            store.init()
+
+            val save = async(Dispatchers.IO) { store.saveHistory(item(10_000L, ep = 0)) }
+            assertTrue(firstEnteredRead.await(2, TimeUnit.SECONDS))
+            val clear = async(Dispatchers.IO) { store.clearHistory() }
+
+            assertTrue(save.await())
+            assertTrue(clear.await())
+            assertTrue(store.getHistory().isEmpty(), "save 开始后再触发 clear，最终必须为空，不能被旧 save 写回")
         } finally {
             f.delete()
         }
