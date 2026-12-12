@@ -8,6 +8,7 @@ import com.dengying.player.player.PlayerListener
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.useContents
 import kotlin.concurrent.Volatile
+import kotlin.math.abs
 import platform.AVFoundation.AVLayerVideoGravityResizeAspect
 import platform.AVFoundation.AVPlayer
 import platform.AVFoundation.AVPlayerItem
@@ -73,6 +74,12 @@ class AvPlayerEngine : PlayerEngine {
     /** Surface 挂上/摘下由 host 通知，用于区分「主动暂停」与「意外停住」 */
     private var surfaceAttached = false
 
+    /** 目标倍速：暂停或未就绪时保存，恢复播放及新媒体就绪后统一应用，避免暂停态调用 `setRate` 意外起播。 */
+    private var targetSpeed: Float = 1f
+
+    /** 是否处于期望播放态，供就绪/起播回调同步 [targetSpeed]。 */
+    private var wantPlay: Boolean = false
+
     init {
         layer.videoGravity = AVLayerVideoGravityResizeAspect
         installTimeObserver()
@@ -99,6 +106,7 @@ class AvPlayerEngine : PlayerEngine {
             PlaybackProbe.note("engine-headers-dropped", "len=${headersJson.length}")
         }
         readyFired = false
+        wantPlay = false
         lastBuffering = null
         lastPlaying = null
         lastDurationMs = 0L
@@ -114,16 +122,23 @@ class AvPlayerEngine : PlayerEngine {
     }
 
     override fun play() {
-        player.play()
-        PlaybackProbe.note("engine-play", "")
+        wantPlay = true
+        if (targetSpeed != 1f) {
+            player.setRate(targetSpeed)
+        } else {
+            player.play()
+        }
+        PlaybackProbe.note("engine-play", "speed=$targetSpeed")
     }
 
     override fun pause() {
+        wantPlay = false
         player.pause()
         PlaybackProbe.note("engine-pause", "")
     }
 
     override fun stop() {
+        wantPlay = false
         player.pause()
         player.replaceCurrentItemWithPlayerItem(null)
         currentUrl = null
@@ -139,10 +154,15 @@ class AvPlayerEngine : PlayerEngine {
     }
 
     override fun setSpeed(speed: Float) {
-        if (player.rate != 0f) player.setRate(speed)
+        val clamped = if (speed > 0f && !speed.isNaN()) speed else 1f
+        targetSpeed = clamped
+        if (player.rate != 0f) {
+            player.setRate(clamped)
+        }
     }
 
     override fun release() {
+        wantPlay = false
         player.pause()
         currentUrl = null
         timeObserver?.let { player.removeTimeObserver(it) }
@@ -231,6 +251,9 @@ class AvPlayerEngine : PlayerEngine {
         }
 
         val playing = player.timeControlStatus == AVPlayerTimeControlStatusPlaying
+        if (playing && wantPlay && abs(player.rate - targetSpeed) > 0.01f) {
+            player.setRate(targetSpeed)
+        }
         if (playing != lastPlaying) {
             lastPlaying = playing
             if (playing) {
