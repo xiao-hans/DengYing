@@ -11,6 +11,26 @@ internal data class DownloadResumeMeta(
     val expectedTotalBytes: Long = -1L,
 )
 
+/** 直链多 Range 并发分块持久化状态，落在任务目录的 `chunks.json`。 */
+internal data class DownloadChunkState(
+    val index: Int,
+    val start: Long,
+    val end: Long,
+    val written: Long = 0L,
+) {
+    val length: Long get() = end - start + 1L
+    val done: Boolean get() = written >= length
+}
+
+internal data class DownloadMultiRangePlan(
+    val resolvedUrl: String,
+    val headers: Map<String, String> = emptyMap(),
+    val etag: String = "",
+    val lastModified: String = "",
+    val totalBytes: Long,
+    val chunks: List<DownloadChunkState>,
+)
+
 /** HLS 任务持久化分片清单，落在任务目录的 `hls_plan.json`。 */
 internal data class DownloadHlsResource(
     val localName: String,
@@ -102,6 +122,58 @@ internal object DownloadResumeStore {
         )
         return DownloadStorage.writeText("$dir/hls_plan.json", json.toString())
     }
+
+    fun readMultiRange(dir: String): DownloadMultiRangePlan? {
+        val raw = DownloadStorage.readHead("$dir/chunks.json", MAX_JSON_BYTES)?.decodeToString()
+            ?: return null
+        val o = JsonX.parseObject(raw) ?: return null
+        val resolvedUrl = JsonX.str(o, "resolvedUrl", "")
+        val totalBytes = JsonX.long(o, "totalBytes", -1L)
+        val arr = JsonX.optArray(o, "chunks") ?: return null
+        if (resolvedUrl.isEmpty() || totalBytes <= 0L) return null
+        val chunks = ArrayList<DownloadChunkState>(JsonX.len(arr))
+        for (i in 0 until JsonX.len(arr)) {
+            val item = JsonX.optObjectAt(arr, i) ?: return null
+            val index = JsonX.int(item, "index", -1)
+            val start = JsonX.long(item, "start", -1L)
+            val end = JsonX.long(item, "end", -1L)
+            val written = JsonX.long(item, "written", 0L).coerceAtLeast(0L)
+            if (index < 0 || start < 0L || end < start) return null
+            chunks += DownloadChunkState(index, start, end, minOf(written, end - start + 1L))
+        }
+        if (chunks.isEmpty()) return null
+        return DownloadMultiRangePlan(
+            resolvedUrl = resolvedUrl,
+            headers = readHeaders(JsonX.optObject(o, "headers")),
+            etag = JsonX.str(o, "etag", ""),
+            lastModified = JsonX.str(o, "lastModified", ""),
+            totalBytes = totalBytes,
+            chunks = chunks,
+        )
+    }
+
+    fun writeMultiRange(dir: String, plan: DownloadMultiRangePlan): Boolean {
+        val headerObject = JsonX.buildObject(*plan.headers.map { it.key to it.value as Any? }.toTypedArray())
+        val chunksArray = JsonX.buildArray(plan.chunks.map {
+            JsonX.buildObject(
+                "index" to it.index,
+                "start" to it.start,
+                "end" to it.end,
+                "written" to it.written,
+            )
+        })
+        val json = JsonX.buildObject(
+            "resolvedUrl" to plan.resolvedUrl,
+            "headers" to headerObject,
+            "etag" to plan.etag,
+            "lastModified" to plan.lastModified,
+            "totalBytes" to plan.totalBytes,
+            "chunks" to chunksArray,
+        )
+        return DownloadStorage.writeText("$dir/chunks.json", json.toString())
+    }
+
+    fun deleteMultiRange(dir: String): Boolean = DownloadStorage.delete("$dir/chunks.json")
 
     private fun readHeaders(o: kotlinx.serialization.json.JsonObject?): Map<String, String> {
         if (o == null) return emptyMap()

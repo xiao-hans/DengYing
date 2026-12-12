@@ -108,10 +108,13 @@ object HttpClient {
         binary: Boolean,
     ): Any? {
         val t0 = Clock.elapsedMs()
-        val isBg = currentCoroutineContext()[NetPriority]?.background == true
+        val priority = currentCoroutineContext()[NetPriority]
+        val isBg = priority?.background == true
+        val isDownload = priority?.download == true
         val reqGroup = currentCoroutineContext()[NetRequestGroup]?.group
+        val gate = if (isDownload) ConcurrencyGate.download else ConcurrencyGate.outbound
         var waitedMs = 0L
-        val pair = ConcurrencyGate.outbound.run(background = isBg, group = reqGroup) {
+        val pair = gate.run(background = isBg, group = reqGroup) {
             waitedMs = Clock.elapsedMs() - t0
             val raw = HttpTransport.send(method, url, body, headers, connectMs, readMs, binary)
             raw to (Clock.elapsedMs() - t0)
@@ -196,10 +199,13 @@ object HttpClient {
             return it(url, mergeHeaders(headers), connectMs, readMs, onResponse, onChunk)
         }
         val t0 = Clock.elapsedMs()
-        val isBg = currentCoroutineContext()[NetPriority]?.background == true
+        val priority = currentCoroutineContext()[NetPriority]
+        val isBg = priority?.background == true
+        val isDownload = priority?.download == true
         val reqGroup = currentCoroutineContext()[NetRequestGroup]?.group
+        val gate = if (isDownload) ConcurrencyGate.download else ConcurrencyGate.outbound
         val merged = mergeHeaders(headers)
-        val pair = ConcurrencyGate.outbound.run(background = isBg, group = reqGroup) {
+        val pair = gate.run(background = isBg, group = reqGroup) {
             val raw = HttpTransport.streamGet(url, merged, connectMs, readMs, onResponse, onChunk)
             raw to (Clock.elapsedMs() - t0)
         } ?: return HttpBinaryResult(0, ByteArray(0), 0)

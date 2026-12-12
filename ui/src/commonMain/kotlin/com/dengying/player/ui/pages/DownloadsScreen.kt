@@ -56,6 +56,7 @@ import com.dengying.player.ui.components.Poster
 import com.dengying.player.ui.components.ScrollEdgeScrim
 import com.dengying.player.ui.components.tactileClickable
 import com.dengying.player.ui.components.formatBytesText
+import com.dengying.player.ui.components.formatSpeedText
 import com.dengying.player.ui.layout.LocalAdaptiveSpec
 import com.dengying.player.ui.theme.Palette
 
@@ -90,8 +91,16 @@ fun DownloadsScreen(
                     EmptyView("还没有下载。进入影片详情，点「下载」后选集即可离线保存")
                 } else {
                     val used = items.sumOf { maxOf(0L, it.bytes) }
+                    val runningItems = items.filter { it.status == DownloadCenter.Status.RUNNING }
+                    val totalSpeedText = formatSpeedText(runningItems.sumOf { maxOf(0L, it.bytesPerSec) })
+                    val summaryText = buildString {
+                        append("${items.size} 个任务")
+                        if (runningItems.isNotEmpty()) append(" · 并发 ${runningItems.size} 个")
+                        append(" · ${formatBytesText(used)}")
+                        if (totalSpeedText.isNotEmpty()) append(" · $totalSpeedText")
+                    }
                     Text(
-                        text = "${items.size} 个任务 · ${formatBytesText(used)}",
+                        text = summaryText,
                         style = MaterialTheme.typography.labelSmall,
                         color = Palette.TextSecondary,
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
@@ -316,15 +325,22 @@ private fun DownloadItemRow(
 }
 
 private fun groupStatusText(group: DownloadGroup): String = when (group.status) {
-    DownloadCenter.Status.RUNNING -> "下载中 ${(group.progress * 100).toInt()}%"
+    DownloadCenter.Status.RUNNING -> {
+        val speed = formatSpeedText(group.bytesPerSec)
+        val base = "下载中 ${(group.progress * 100).toInt()}%"
+        if (speed.isNotEmpty()) "$base · $speed" else base
+    }
     DownloadCenter.Status.QUEUED -> "排队中"
     DownloadCenter.Status.FAILED -> "有 ${group.failedCount} 个任务失败"
     DownloadCenter.Status.DONE -> "全部完成"
 }
 
 private fun itemStatusText(item: DownloadCenter.Item): String = when (item.status) {
-    DownloadCenter.Status.RUNNING ->
-        "下载中 ${(item.progress * 100).toInt()}% · ${formatBytesText(item.bytes)}"
+    DownloadCenter.Status.RUNNING -> {
+        val speed = formatSpeedText(item.bytesPerSec)
+        val base = "下载中 ${(item.progress * 100).toInt()}% · ${formatBytesText(item.bytes)}"
+        if (speed.isNotEmpty()) "$base · $speed" else base
+    }
     DownloadCenter.Status.QUEUED -> "排队中"
     DownloadCenter.Status.DONE -> "已下载 · ${formatBytesText(item.bytes)}"
     DownloadCenter.Status.FAILED ->

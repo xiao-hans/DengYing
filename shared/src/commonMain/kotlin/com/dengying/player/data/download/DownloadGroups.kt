@@ -17,6 +17,8 @@ data class DownloadGroup(
     val progress: Float,
     val status: DownloadCenter.Status,
     val failedCount: Int,
+    val bytesPerSec: Long = 0L,
+    val runningCount: Int = 0,
 ) {
     val canPlay: Boolean get() = items.any { it.canPlay }
 }
@@ -46,6 +48,7 @@ fun groupDownloads(items: List<DownloadCenter.Item>): List<DownloadGroup> {
             sorted.any { it.status == DownloadCenter.Status.FAILED } -> DownloadCenter.Status.FAILED
             else -> DownloadCenter.Status.DONE
         }
+        val running = sorted.filter { it.status == DownloadCenter.Status.RUNNING }
         DownloadGroup(
             key = key,
             vodName = sorted.firstOrNull()?.vodName.orEmpty(),
@@ -57,6 +60,8 @@ fun groupDownloads(items: List<DownloadCenter.Item>): List<DownloadGroup> {
             progress = progress,
             status = status,
             failedCount = sorted.count { it.status == DownloadCenter.Status.FAILED },
+            bytesPerSec = running.sumOf { maxOf(0L, it.bytesPerSec) },
+            runningCount = running.size,
         )
     }.sortedByDescending { group -> group.items.maxOfOrNull { it.createdAt } ?: 0L }
 }

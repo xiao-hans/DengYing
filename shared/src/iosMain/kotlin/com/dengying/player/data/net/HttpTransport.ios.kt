@@ -42,6 +42,10 @@ import kotlin.coroutines.resumeWithException
 @OptIn(ExperimentalForeignApi::class)
 actual object HttpTransport {
 
+    actual val supportsEarlyStreamAbort: Boolean = true
+
+    actual val recommendedDownloadConnections: Int = 18
+
     actual suspend fun send(
         method: String,
         url: String,

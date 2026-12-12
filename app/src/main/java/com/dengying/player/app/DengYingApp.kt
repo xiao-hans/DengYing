@@ -72,7 +72,7 @@ class DengYingApp : Application(), UiDeps {
         instance = this
 
         if (System.getProperty("http.maxConnections").isNullOrBlank()) {
-            System.setProperty("http.maxConnections", "24")
+            System.setProperty("http.maxConnections", "64")
         }
         runCatching {
             if (android.net.http.HttpResponseCache.getInstalled() == null) {

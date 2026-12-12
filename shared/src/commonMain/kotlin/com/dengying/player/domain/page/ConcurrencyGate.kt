@@ -221,9 +221,17 @@ class ConcurrencyGate(limit: Int, reservedForForeground: Int = 0) {
         /** 保留给前台请求的并发空位数，确保详情、搜索与翻页请求在后台预搜活跃时仍可优先执行。 */
         const val FOREGROUND_RESERVED = 2
 
-        /** 全局单例：`HttpClient` 的全部出网路径都经它 */
+        /** 离线下载独立出站并发上限：与 API 闸门隔离，支撑 3 任务 × 多分片全速并发。 */
+        const val DOWNLOAD_LIMIT = 48
+
+        /** 全局单例：`HttpClient` 的 API/详情/播放出网路径经它 */
         val outbound: ConcurrencyGate by lazy {
             ConcurrencyGate(OUTBOUND_LIMIT, FOREGROUND_RESERVED)
+        }
+
+        /** 离线下载专用并发闸门，避免挤压前台 API 与搜索请求。 */
+        val download: ConcurrencyGate by lazy {
+            ConcurrencyGate(DOWNLOAD_LIMIT, reservedForForeground = 0)
         }
     }
 }

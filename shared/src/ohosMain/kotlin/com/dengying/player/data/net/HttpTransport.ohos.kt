@@ -47,6 +47,10 @@ import kotlin.coroutines.resume
 @OptIn(ExperimentalForeignApi::class, ExperimentalNativeApi::class)
 actual object HttpTransport {
 
+    actual val supportsEarlyStreamAbort: Boolean = false
+
+    actual val recommendedDownloadConnections: Int = 18
+
     /** 等待回注的续体：id → (resume 函数, 是否二进制响应)。锁在 [pendingLock] 下访问。 */
     private class Slot(
         val resumeWith: (RawResponse) -> Unit,

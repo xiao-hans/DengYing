@@ -4,6 +4,7 @@ import com.dengying.player.core.capsOf
 import com.dengying.player.data.json.JsonX
 import com.dengying.player.data.net.HlsUtil
 import com.dengying.player.data.net.HttpClient
+import com.dengying.player.data.net.HttpTransport
 import com.dengying.player.data.net.NetPriority
 import com.dengying.player.data.net.StreamAbortException
 import com.dengying.player.data.net.StreamDisposition
@@ -15,21 +16,19 @@ import com.dengying.player.platform.PlatformLock
 import com.dengying.player.platform.ioDispatcher
 import com.dengying.player.player.PlaybackProbe
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import kotlinx.serialization.json.JsonObject
@@ -47,13 +46,33 @@ object DownloadCenter {
     /** 全局同时运行的下载任务数。 */
     const val MAX_ACTIVE_JOBS = 3
 
-    /** 直链与 HLS 分片共用的全局连接预算。 */
-    const val DOWNLOAD_CONNECTION_BUDGET = 3
+    /** 直链与 HLS 分片共用的最大公平连接预算上限（桌面/Android 默认 48 路：3 任务 × 16 路或单任务突发 24 路）。 */
+    const val DOWNLOAD_CONNECTION_BUDGET = 48
+
+    /** 单个 HLS 任务首片试探窗口大小；首片成功后经 AIMD 快速拉满至 [MAX_WORKERS_PER_TASK]。 */
+    const val INITIAL_HLS_WORKERS = 3
+
+    /** 单个 HLS 任务最大并发分片工作协程数。 */
+    const val MAX_WORKERS_PER_TASK = 24
+
+    /** 单个直链大文件多 Range 最大并发分块数。 */
+    const val DIRECT_MAX_WORKERS_PER_TASK = 16
+
+    /** 单个分片/分块瞬断时就地重试次数，避免重启整条播放列表。 */
+    private const val INLINE_SEGMENT_MAX_RETRY = 2
+
+    /** 滑动测速窗口（1.5 秒）与最小有效跨度（300ms）。 */
+    private const val SPEED_WINDOW_MS = 1500L
+    private const val SPEED_MIN_SPAN_MS = 300L
+
+    /** 热路径分块进度本地聚合门槛，降低高并发锁竞争。 */
+    private const val DELTA_BATCH_BYTES = 64 * 1024
+    private const val DELTA_BATCH_MS = 120L
 
     /** 单次任务最多自动重试 3 次（共 4 次尝试）。 */
     private const val MAX_RETRY = 3
 
-    /** HLS 同一任务连续失败达到此值立即熔断。 */
+    /** HLS / 多分块同一任务连续失败达到此值立即熔断。 */
     private const val HLS_FAILURE_FUSE = 5
 
     /** UI 进度推送节流：100ms 或 0.5%。 */
@@ -63,6 +82,9 @@ object DownloadCenter {
     /** KV 进度落盘节流：2000ms 或累计新增 2MiB。 */
     private const val DISK_INTERVAL_MS = 2000L
     private const val DISK_MIN_DELTA_BYTES = 2L * 1024L * 1024L
+
+    /** 多 Range 直链分块启用门槛（默认 4 MiB；仅测试可调小验证并发路径）。 */
+    internal var multiRangeMinBytes: Long = 4L * 1024L * 1024L
 
     enum class Status { QUEUED, RUNNING, DONE, FAILED }
 
@@ -95,8 +117,39 @@ object DownloadCenter {
         val createdAt: Long,
         val retryAttempt: Int = 0,
         val rawEpisodeUrl: String = "",
+        /** 瞬时下载速度（字节/秒），仅内存实时展示，不持久化。 */
+        val bytesPerSec: Long = 0L,
     ) {
         val canPlay: Boolean get() = status == Status.DONE && localPath.isNotEmpty()
+    }
+
+    private class SpeedTracker(initialAtMs: Long, initialBytes: Long) {
+        private val samples = ArrayDeque<Pair<Long, Long>>().apply {
+            addLast(initialAtMs to initialBytes)
+        }
+        private var maxBytes: Long = initialBytes
+        var lastBps: Long = 0L
+            private set
+
+        fun record(now: Long, bytes: Long): Long {
+            val monotonic = maxOf(maxBytes, bytes)
+            maxBytes = monotonic
+            val tail = samples.lastOrNull()
+            if (tail == null || now - tail.first >= 80L) {
+                samples.addLast(now to monotonic)
+            } else {
+                samples[samples.lastIndex] = now to monotonic
+            }
+            while (samples.size > 2 && now - samples[1].first >= SPEED_WINDOW_MS) {
+                samples.removeFirst()
+            }
+            val oldest = samples.first()
+            val span = now - oldest.first
+            if (span >= SPEED_MIN_SPAN_MS) {
+                lastBps = ((monotonic - oldest.second).coerceAtLeast(0L) * 1000L) / span
+            }
+            return lastBps
+        }
     }
 
     private data class Pending(
@@ -153,11 +206,14 @@ object DownloadCenter {
     private var nextRunToken: Long = 0L
     private var store: KeyValueStore? = null
     private var loaded = false
-    private val connectionBudget = Semaphore(DOWNLOAD_CONNECTION_BUDGET)
+    private val connectionBudget = FairDownloadBudget(
+        HttpTransport.recommendedDownloadConnections.coerceIn(6, DOWNLOAD_CONNECTION_BUDGET),
+    )
     private var urlResolver: PlayUrlResolver? = null
     private val taskStates = HashMap<String, TaskState>()
     private val lastProgress = HashMap<String, Pair<Long, Float>>()
     private val lastDiskWrite = HashMap<String, Pair<Long, Long>>()
+    private val speedTrackers = HashMap<String, SpeedTracker>()
 
     private val _itemsFlow = MutableStateFlow<List<Item>>(emptyList())
     val itemsFlow: StateFlow<List<Item>> = _itemsFlow.asStateFlow()
@@ -195,9 +251,9 @@ object DownloadCenter {
 
     fun init(kv: KeyValueStore) {
         var shouldDrain = false
-        lock.withLock {
+        val publish = lock.withLock {
             store = kv
-            if (loaded) return@withLock
+            if (loaded) return@withLock null
             loaded = true
             items.clear()
             items.addAll(loadLocked(kv))
@@ -215,6 +271,7 @@ object DownloadCenter {
                                 status = Status.FAILED,
                                 error = "本地文件已丢失，请重新下载",
                                 progress = 0f,
+                                bytesPerSec = 0L,
                             )
                         changed = true
                     }
@@ -227,24 +284,28 @@ object DownloadCenter {
                                 status = Status.QUEUED,
                                 error = "",
                                 bytes = knownBytes,
+                                bytesPerSec = 0L,
                             )
                         val resume = DownloadResumeStore.readResume(dir)
                         val hlsPlan = DownloadResumeStore.readHlsPlan(dir)
+                        val multiPlan = DownloadResumeStore.readMultiRange(dir)
                         val resolvedUrl =
-                            resume?.resolvedUrl?.ifEmpty { null }
+                            multiPlan?.resolvedUrl?.ifEmpty { null }
+                                ?: resume?.resolvedUrl?.ifEmpty { null }
                                 ?: hlsPlan?.variantUrl?.ifEmpty { null }
                                 ?: ""
                         val rawUrl = item.rawEpisodeUrl.ifEmpty { resolvedUrl }
+                        val headers = multiPlan?.headers?.ifEmpty { resume?.headers } ?: resume?.headers.orEmpty()
                         val token = ++nextRunToken
                         taskRunTokens[item.id] = token
                         taskStates[item.id] =
                             TaskState(
                                 resolvedUrl = resolvedUrl,
-                                headers = resume?.headers.orEmpty(),
+                                headers = headers,
                                 rawEpisodeUrl = rawUrl,
-                                expectedTotal = resume?.expectedTotalBytes ?: -1L,
-                                etag = resume?.etag.orEmpty(),
-                                lastModified = resume?.lastModified.orEmpty(),
+                                expectedTotal = multiPlan?.totalBytes ?: resume?.expectedTotalBytes ?: -1L,
+                                etag = multiPlan?.etag?.ifEmpty { resume?.etag } ?: resume?.etag.orEmpty(),
+                                lastModified = multiPlan?.lastModified?.ifEmpty { resume?.lastModified } ?: resume?.lastModified.orEmpty(),
                             )
                         pending.addLast(
                             Pending(
@@ -257,7 +318,7 @@ object DownloadCenter {
                                     episodeIndex = item.episodeIndex,
                                     episodeName = item.episodeName,
                                     url = resolvedUrl,
-                                    headers = resume?.headers.orEmpty(),
+                                    headers = headers,
                                     rawEpisodeUrl = rawUrl,
                                 ),
                                 token,
@@ -269,18 +330,19 @@ object DownloadCenter {
                 }
             }
             if (changed) persistLocked(sync = true)
-            publishLocked()
-            if (shouldDrain) {
-                scope.launch {
-                    yield()
-                    drain()
-                }
+            snapshotPublishLocked()
+        } ?: return
+        dispatchObservers(publish)
+        if (shouldDrain) {
+            scope.launch {
+                yield()
+                drain()
             }
         }
     }
 
     internal fun resetForTest() {
-        lock.withLock {
+        val publish = lock.withLock {
             for (running in jobs.values) running.job.cancel()
             jobs.clear()
             pending.clear()
@@ -290,10 +352,13 @@ object DownloadCenter {
             taskStates.clear()
             lastProgress.clear()
             lastDiskWrite.clear()
+            speedTrackers.clear()
             loaded = false
             store = null
-            publishLocked()
+            snapshotPublishLocked()
         }
+        connectionBudget.resetForTest()
+        dispatchObservers(publish)
     }
 
     /** 注入短效地址重解析器；未注入时遇到过期地址直接失败。 */
@@ -342,15 +407,14 @@ object DownloadCenter {
                 createdAt = Clock.nowMs(),
                 rawEpisodeUrl = req.rawEpisodeUrl.ifEmpty { req.url },
             )
-        var accepted = false
-        lock.withLock {
+        val publish = lock.withLock {
             val oldIndex = items.indexOfFirst { it.id == id }
             val old = if (oldIndex >= 0) items[oldIndex] else null
             if (old != null) {
                 if (old.status == Status.QUEUED || old.status == Status.RUNNING ||
                     old.status == Status.DONE
                 ) {
-                    return@withLock
+                    return@withLock null
                 }
                 items.removeAt(oldIndex)
             }
@@ -358,7 +422,7 @@ object DownloadCenter {
             if (!persistLocked(sync = true)) {
                 items.removeAt(items.lastIndex)
                 if (old != null) items.add(oldIndex, old)
-                return@withLock
+                return@withLock null
             }
             jobs.remove(id)?.job?.cancel()
             pending.removeAll { it.id == id }
@@ -371,10 +435,9 @@ object DownloadCenter {
                     rawEpisodeUrl = fresh.rawEpisodeUrl,
                 )
             pending.addLast(Pending(id, req.copy(rawEpisodeUrl = fresh.rawEpisodeUrl), token))
-            publishLocked()
-            accepted = true
-        }
-        if (!accepted) return false
+            snapshotPublishLocked()
+        } ?: return false
+        dispatchObservers(publish)
         drain()
         DownloadProbe.note("enqueue", "id=$id ep=${req.episodeIndex}")
         return true
@@ -383,41 +446,43 @@ object DownloadCenter {
     /** 用户主动重试：状态改回 QUEUED，保留 .part 和清单，走续传路径。 */
     fun retry(id: String): Boolean {
         if (!isAvailable()) return false
-        var accepted = false
-        lock.withLock {
+        val publish = lock.withLock {
             val index = items.indexOfFirst { it.id == id }
-            if (index < 0 || items[index].status != Status.FAILED) return@withLock
+            if (index < 0 || items[index].status != Status.FAILED) return@withLock null
             val item = items[index]
             val state = taskStates[id]
             val dir = safeDownloadDir(id)
             val resume = DownloadResumeStore.readResume(dir)
             val hlsPlan = DownloadResumeStore.readHlsPlan(dir)
+            val multiPlan = DownloadResumeStore.readMultiRange(dir)
             val resolvedUrl =
                 state?.resolvedUrl?.ifEmpty { null }
+                    ?: multiPlan?.resolvedUrl?.ifEmpty { null }
                     ?: resume?.resolvedUrl?.ifEmpty { null }
                     ?: hlsPlan?.variantUrl?.ifEmpty { null }
                     ?: ""
             val rawUrl = item.rawEpisodeUrl.ifEmpty { state?.rawEpisodeUrl.orEmpty() }.ifEmpty { resolvedUrl }
             val canResolve = resolvedUrl.isNotEmpty() || rawUrl.contains("://") || urlResolver != null
-            if (!canResolve) return@withLock
-            items[index] = item.copy(status = Status.QUEUED, error = "", progress = 0f)
+            if (!canResolve) return@withLock null
+            items[index] = item.copy(status = Status.QUEUED, error = "", progress = 0f, bytesPerSec = 0L)
             if (!persistLocked(sync = true)) {
                 items[index] = item
-                return@withLock
+                return@withLock null
             }
             jobs.remove(id)?.job?.cancel()
             pending.removeAll { it.id == id }
             val token = ++nextRunToken
             taskRunTokens[id] = token
-            val nextHeaders = state?.headers?.ifEmpty { resume?.headers }.orEmpty()
+            val nextHeaders = state?.headers?.ifEmpty { multiPlan?.headers ?: resume?.headers }
+                ?: multiPlan?.headers ?: resume?.headers.orEmpty()
             taskStates[id] =
                 TaskState(
                     resolvedUrl = resolvedUrl,
                     headers = nextHeaders,
                     rawEpisodeUrl = rawUrl,
-                    expectedTotal = resume?.expectedTotalBytes ?: state?.expectedTotal ?: -1L,
-                    etag = resume?.etag ?: state?.etag.orEmpty(),
-                    lastModified = resume?.lastModified ?: state?.lastModified.orEmpty(),
+                    expectedTotal = multiPlan?.totalBytes ?: resume?.expectedTotalBytes ?: state?.expectedTotal ?: -1L,
+                    etag = multiPlan?.etag?.ifEmpty { resume?.etag } ?: resume?.etag ?: state?.etag.orEmpty(),
+                    lastModified = multiPlan?.lastModified?.ifEmpty { resume?.lastModified } ?: resume?.lastModified ?: state?.lastModified.orEmpty(),
                 )
             pending.addLast(
                 Pending(
@@ -436,22 +501,22 @@ object DownloadCenter {
                     token,
                 ),
             )
-            publishLocked()
-            accepted = true
-        }
-        if (accepted) drain()
-        return accepted
+            snapshotPublishLocked()
+        } ?: return false
+        dispatchObservers(publish)
+        drain()
+        return true
     }
 
     fun remove(id: String): Boolean {
-        val removed =
+        val publish =
             lock.withLock {
                 val idx = items.indexOfFirst { it.id == id }
-                if (idx < 0) return@withLock false
+                if (idx < 0) return@withLock null
                 val removedItem = items.removeAt(idx)
                 if (!persistLocked(sync = true)) {
                     items.add(idx, removedItem)
-                    return@withLock false
+                    return@withLock null
                 }
                 taskRunTokens.remove(id)
                 pending.removeAll { it.id == id }
@@ -459,10 +524,10 @@ object DownloadCenter {
                 taskStates.remove(id)
                 lastProgress.remove(id)
                 lastDiskWrite.remove(id)
-                publishLocked()
-                true
-            }
-        if (!removed) return false
+                speedTrackers.remove(id)
+                snapshotPublishLocked()
+            } ?: return false
+        dispatchObservers(publish)
         DownloadStorage.deleteTree(safeDownloadDir(id))
         PlaybackProbe.note("download-remove", "id=$id")
         return true
@@ -482,13 +547,13 @@ object DownloadCenter {
     }
 
     fun clearAll(): Boolean {
-        val persisted =
+        val publish =
             lock.withLock {
                 val backup = items.toList()
                 items.clear()
                 if (!persistLocked(sync = true)) {
                     items.addAll(backup)
-                    return@withLock false
+                    return@withLock null
                 }
                 taskRunTokens.clear()
                 pending.clear()
@@ -497,10 +562,10 @@ object DownloadCenter {
                 taskStates.clear()
                 lastProgress.clear()
                 lastDiskWrite.clear()
-                publishLocked()
-                true
-            }
-        if (!persisted) return false
+                speedTrackers.clear()
+                snapshotPublishLocked()
+            } ?: return false
+        dispatchObservers(publish)
         val ok = DownloadStorage.deleteAll()
         PlaybackProbe.note("download-clear", "ok=$ok")
         return ok
@@ -508,19 +573,21 @@ object DownloadCenter {
 
     /** 系统前台服务配额耗尽：取消在途任务，保留 .part，置为可续传的 FAILED。 */
     fun pauseOnSystemQuota(message: String) {
-        lock.withLock {
+        val publish = lock.withLock {
             taskRunTokens.clear()
             pending.clear()
             for (running in jobs.values) running.job.cancel()
             jobs.clear()
+            speedTrackers.clear()
             for (index in items.indices) {
                 if (items[index].status == Status.RUNNING || items[index].status == Status.QUEUED) {
-                    items[index] = items[index].copy(status = Status.FAILED, error = message)
+                    items[index] = items[index].copy(status = Status.FAILED, error = message, bytesPerSec = 0L)
                 }
             }
             persistLocked(sync = true)
-            publishLocked()
+            snapshotPublishLocked()
         }
+        dispatchObservers(publish)
         PlaybackProbe.note("dload-fgs-quota", "paused")
     }
 
@@ -563,7 +630,7 @@ object DownloadCenter {
         val job =
             scope.launch {
                 try {
-                    withContext(NetPriority.Background) { runJob(next.id, next.req, next.runToken) }
+                    withContext(NetPriority.Download) { runJob(next.id, next.req, next.runToken) }
                 } finally {
                     finishRun(next.id, next.runToken)
                 }
@@ -609,7 +676,9 @@ object DownloadCenter {
         if (resolver != null) {
             val target =
                 runCatching {
-                    resolver.invoke(req.source, req.vodId, req.episodeIndex, raw)
+                    withContext(NetPriority.Background) {
+                        resolver.invoke(req.source, req.vodId, req.episodeIndex, raw)
+                    }
                 }.getOrNull()
             if (target != null && target.url.contains("://")) {
                 state.resolvedUrl = target.url
@@ -637,9 +706,10 @@ object DownloadCenter {
         lock.withLock {
             lastProgress.remove(id)
             lastDiskWrite.remove(id)
+            speedTrackers.remove(id)
         }
         if (!update(id, runToken, status = Status.RUNNING, sync = true) {
-                it.copy(status = Status.RUNNING, progress = 0f, error = "", retryAttempt = 0)
+                it.copy(status = Status.RUNNING, progress = 0f, error = "", retryAttempt = 0, bytesPerSec = 0L)
             } && !isRunActive(id, runToken)
         ) {
             return
@@ -649,12 +719,13 @@ object DownloadCenter {
             state.consecutiveFailures = 0
             val dir = safeDownloadDir(id)
             val hasHlsPlan = DownloadResumeStore.readHlsPlan(dir) != null
-            if (state.resolvedUrl.isEmpty() && !hasHlsPlan) {
+            val hasMultiPlan = DownloadResumeStore.readMultiRange(dir) != null
+            if (state.resolvedUrl.isEmpty() && !hasHlsPlan && !hasMultiPlan) {
                 val resolved = resolveInitialUrl(id, req, state)
                 if (!isRunActive(id, runToken)) return
                 if (!resolved) {
                     update(id, runToken, status = Status.FAILED, sync = true) {
-                        it.copy(status = Status.FAILED, error = "下载地址已失效，请重新下载")
+                        it.copy(status = Status.FAILED, error = "下载地址已失效，请重新下载", bytesPerSec = 0L)
                     }
                     DownloadProbe.note("failed", "id=$id reason=unresolved")
                     return
@@ -663,8 +734,7 @@ object DownloadCenter {
             if (!isRunActive(id, runToken)) return
             val isHls =
                 hasHlsPlan ||
-                    HlsUtil.isM3u8(state.resolvedUrl) ||
-                    state.resolvedUrl.contains(".m3u8", ignoreCase = true)
+                    (!hasMultiPlan && (HlsUtil.isM3u8(state.resolvedUrl) || state.resolvedUrl.contains(".m3u8", ignoreCase = true)))
             val outcome = executeWithRetry(id, req, state, isHls, runToken)
             if (!isRunActive(id, runToken)) return
             when (outcome) {
@@ -677,11 +747,12 @@ object DownloadCenter {
                                 bytes = outcome.bytes,
                                 localPath = outcome.relPath,
                                 error = "",
+                                bytesPerSec = 0L,
                             )
                         }
                     if (!persisted) {
                         update(id, runToken, status = null, sync = false) {
-                            it.copy(status = Status.FAILED, error = "保存下载记录失败，请重试")
+                            it.copy(status = Status.FAILED, error = "保存下载记录失败，请重试", bytesPerSec = 0L)
                         }
                         DownloadProbe.note("failed", "id=$id reason=persist-failed")
                     } else {
@@ -691,14 +762,14 @@ object DownloadCenter {
 
                 is DownloadOutcome.Retryable -> {
                     update(id, runToken, status = Status.FAILED, sync = true) {
-                        it.copy(status = Status.FAILED, error = outcome.message)
+                        it.copy(status = Status.FAILED, error = outcome.message, bytesPerSec = 0L)
                     }
                     DownloadProbe.note("failed", "id=$id reason=${outcome.message}")
                 }
 
                 is DownloadOutcome.Failure -> {
                     update(id, runToken, status = Status.FAILED, sync = true) {
-                        it.copy(status = Status.FAILED, error = outcome.message)
+                        it.copy(status = Status.FAILED, error = outcome.message, bytesPerSec = 0L)
                     }
                     DownloadProbe.note("failed", "id=$id reason=${outcome.message}")
                 }
@@ -713,6 +784,7 @@ object DownloadCenter {
                     if (taskRunTokens[id] == runToken) {
                         lastProgress.remove(id)
                         lastDiskWrite.remove(id)
+                        speedTrackers.remove(id)
                     }
                     items.none { it.id == id }
                 }
@@ -784,12 +856,14 @@ object DownloadCenter {
         state.refreshUsed = true
         val resolver = lock.withLock { urlResolver }
         val target =
-            resolver?.invoke(
-                req.source,
-                req.vodId,
-                req.episodeIndex,
-                state.rawEpisodeUrl.ifEmpty { req.rawEpisodeUrl },
-            ) ?: run {
+            withContext(NetPriority.Background) {
+                resolver?.invoke(
+                    req.source,
+                    req.vodId,
+                    req.episodeIndex,
+                    state.rawEpisodeUrl.ifEmpty { req.rawEpisodeUrl },
+                )
+            } ?: run {
                 DownloadProbe.note("url-refresh", "id=$id reason=$reason result=missing")
                 return false
             }
@@ -808,6 +882,16 @@ object DownloadCenter {
                 ),
             )
         }
+        val multi = DownloadResumeStore.readMultiRange(dir)
+        if (multi != null) {
+            DownloadResumeStore.writeMultiRange(
+                dir,
+                multi.copy(
+                    resolvedUrl = target.url,
+                    headers = target.headers.ifEmpty { multi.headers },
+                ),
+            )
+        }
         DownloadProbe.note("url-refresh", "id=$id reason=$reason result=ok")
         return true
     }
@@ -817,18 +901,32 @@ object DownloadCenter {
         req: Request,
         state: TaskState,
         runToken: Long,
+        allowMultiRange: Boolean = true,
     ): DownloadOutcome {
         val ext = extensionOf(state.resolvedUrl, "mp4")
         val dir = safeDownloadDir(id)
         val finalRel = "$dir/video.$ext"
         val partRel = "$dir/video.$ext.part"
         try {
+            val existingMulti = if (allowMultiRange) DownloadResumeStore.readMultiRange(dir) else null
+            if (existingMulti != null) {
+                if (DownloadStorage.exists(partRel)) {
+                    state.resolvedUrl = existingMulti.resolvedUrl
+                    if (existingMulti.headers.isNotEmpty()) state.headers = existingMulti.headers
+                    state.expectedTotal = existingMulti.totalBytes
+                    state.etag = existingMulti.etag
+                    state.lastModified = existingMulti.lastModified
+                    return runMultiRangePlan(id, req, state, runToken, dir, partRel, finalRel, existingMulti)
+                }
+                DownloadResumeStore.deleteMultiRange(dir)
+            }
+
             var partSize = DownloadStorage.sizeOf(partRel).takeIf { it > 0 } ?: 0L
             if (partSize > 0 && looksLikeHtmlPage(DownloadStorage.readHead(partRel, 256) ?: ByteArray(0))) {
                 DownloadStorage.delete(partRel)
                 partSize = 0L
             }
-            var resumeMeta = DownloadResumeStore.readResume(dir)
+            val resumeMeta = DownloadResumeStore.readResume(dir)
             if (partSize > 0 && resumeMeta == null) {
                 DownloadStorage.delete(partRel)
                 partSize = 0L
@@ -860,110 +958,191 @@ object DownloadCenter {
                     var html = false
                     var alreadyComplete = false
                     var rangeReset = false
+                    var upgradeToMultiRange = false
+                    var upgradeTotal = -1L
+                    var upgradeEtag = ""
+                    var upgradeLastModified = ""
                 }
+            var appendSink: DownloadSink? = null
+            var pendingReportBytes = 0
+            var lastReportAt = Clock.elapsedMs()
             val outcome =
-                withPermit {
-                    HttpClient.sendStreamingWithHeaders(
-                        requestUrl,
-                        headers,
-                        connectMs = 12000,
-                        readMs = 120000,
-                        onResponse = { code, responseHeaders ->
-                            if (!isRunActive(id, runToken)) {
-                                captured.aborted = true
-                                return@sendStreamingWithHeaders StreamDisposition.ABORT
-                            }
-                            captured.status = code
-                            captured.headers = responseHeaders
-                            when (code) {
-                                in 200..299 -> {
-                                    val total = contentLengthOf(responseHeaders)
-                                    if (code == 206) {
-                                        val parsed = parseContentRange(responseHeaders["content-range"].orEmpty())
-                                        if (parsed == null || parsed.first != rangeStart ||
-                                            (state.expectedTotal > 0 && parsed.second != state.expectedTotal)
-                                        ) {
-                                            captured.aborted = true
-                                            DownloadStorage.delete(partRel)
-                                            captured.written = 0L
+                try {
+                    connectionBudget.withPermit(id) {
+                        HttpClient.sendStreamingWithHeaders(
+                            requestUrl,
+                            headers,
+                            connectMs = 12000,
+                            readMs = 120000,
+                            onResponse = { code, responseHeaders ->
+                                if (!isRunActive(id, runToken)) {
+                                    captured.aborted = true
+                                    return@sendStreamingWithHeaders StreamDisposition.ABORT
+                                }
+                                captured.status = code
+                                captured.headers = responseHeaders
+                                when (code) {
+                                    in 200..299 -> {
+                                        val total = contentLengthOf(responseHeaders)
+                                        if (code == 206) {
+                                            val parsed = parseContentRange(responseHeaders["content-range"].orEmpty())
+                                            if (parsed == null || parsed.first != rangeStart ||
+                                                (state.expectedTotal > 0 && parsed.second != state.expectedTotal)
+                                            ) {
+                                                captured.aborted = true
+                                                DownloadStorage.delete(partRel)
+                                                captured.written = 0L
+                                                StreamDisposition.ABORT
+                                            } else {
+                                                captured.written = rangeStart
+                                                state.expectedTotal = parsed.second
+                                                responseHeaders["etag"]?.takeIf { it.isNotEmpty() }?.let { state.etag = it }
+                                                responseHeaders["last-modified"]?.takeIf { it.isNotEmpty() }?.let { state.lastModified = it }
+                                                DownloadResumeStore.writeResume(
+                                                    dir,
+                                                    DownloadResumeMeta(
+                                                        resolvedUrl = requestUrl,
+                                                        headers = state.headers,
+                                                        etag = state.etag,
+                                                        lastModified = state.lastModified,
+                                                        expectedTotalBytes = state.expectedTotal,
+                                                    ),
+                                                )
+                                                val sink = DownloadStorage.openAppendSink(partRel, 256 * 1024)
+                                                if (sink == null) {
+                                                    captured.aborted = true
+                                                    StreamDisposition.ABORT
+                                                } else {
+                                                    appendSink = sink
+                                                    StreamDisposition.PROCEED
+                                                }
+                                            }
+                                        } else {
+                                            val acceptRanges = responseHeaders["accept-ranges"].orEmpty()
+                                            val canUpgradeMulti = allowMultiRange &&
+                                                partSize == 0L &&
+                                                code == 200 &&
+                                                total >= multiRangeMinBytes &&
+                                                HttpTransport.supportsEarlyStreamAbort &&
+                                                acceptRanges.contains("bytes", ignoreCase = true)
+                                            if (canUpgradeMulti) {
+                                                DownloadStorage.delete(partRel)
+                                                captured.upgradeTotal = total
+                                                captured.upgradeEtag = responseHeaders["etag"].orEmpty()
+                                                captured.upgradeLastModified = responseHeaders["last-modified"].orEmpty()
+                                                captured.upgradeToMultiRange = true
+                                                state.expectedTotal = total
+                                                state.etag = captured.upgradeEtag
+                                                state.lastModified = captured.upgradeLastModified
+                                                DownloadResumeStore.writeResume(
+                                                    dir,
+                                                    DownloadResumeMeta(
+                                                        resolvedUrl = requestUrl,
+                                                        headers = state.headers,
+                                                        etag = state.etag,
+                                                        lastModified = state.lastModified,
+                                                        expectedTotalBytes = state.expectedTotal,
+                                                    ),
+                                                )
+                                                StreamDisposition.ABORT
+                                            } else {
+                                                DownloadStorage.delete(partRel)
+                                                captured.written = 0L
+                                                state.expectedTotal = total
+                                                state.etag = responseHeaders["etag"].orEmpty()
+                                                state.lastModified = responseHeaders["last-modified"].orEmpty()
+                                                DownloadResumeStore.writeResume(
+                                                    dir,
+                                                    DownloadResumeMeta(
+                                                        resolvedUrl = requestUrl,
+                                                        headers = state.headers,
+                                                        etag = state.etag,
+                                                        lastModified = state.lastModified,
+                                                        expectedTotalBytes = state.expectedTotal,
+                                                    ),
+                                                )
+                                                val sink = DownloadStorage.openAppendSink(partRel, 256 * 1024)
+                                                if (sink == null) {
+                                                    captured.aborted = true
+                                                    StreamDisposition.ABORT
+                                                } else {
+                                                    appendSink = sink
+                                                    StreamDisposition.PROCEED
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    412, 416 -> {
+                                        if (rangeStart > 0 && state.expectedTotal > 0 && rangeStart == state.expectedTotal) {
+                                            captured.written = rangeStart
+                                            captured.alreadyComplete = true
                                             StreamDisposition.ABORT
                                         } else {
-                                            captured.written = rangeStart
-                                            state.expectedTotal = parsed.second
-                                            responseHeaders["etag"]?.takeIf { it.isNotEmpty() }?.let { state.etag = it }
-                                            responseHeaders["last-modified"]?.takeIf { it.isNotEmpty() }?.let { state.lastModified = it }
-                                            DownloadResumeStore.writeResume(
-                                                dir,
-                                                DownloadResumeMeta(
-                                                    resolvedUrl = requestUrl,
-                                                    headers = state.headers,
-                                                    etag = state.etag,
-                                                    lastModified = state.lastModified,
-                                                    expectedTotalBytes = state.expectedTotal,
-                                                ),
-                                            )
-                                            StreamDisposition.PROCEED
+                                            DownloadStorage.delete(partRel)
+                                            captured.written = 0L
+                                            captured.rangeReset = true
+                                            StreamDisposition.ABORT
                                         }
-                                    } else {
-                                        DownloadStorage.delete(partRel)
-                                        captured.written = 0L
-                                        state.expectedTotal = total
-                                        state.etag = responseHeaders["etag"].orEmpty()
-                                        state.lastModified = responseHeaders["last-modified"].orEmpty()
-                                        DownloadResumeStore.writeResume(
-                                            dir,
-                                            DownloadResumeMeta(
-                                                resolvedUrl = requestUrl,
-                                                headers = state.headers,
-                                                etag = state.etag,
-                                                lastModified = state.lastModified,
-                                                expectedTotalBytes = state.expectedTotal,
-                                            ),
-                                        )
-                                        StreamDisposition.PROCEED
                                     }
-                                }
 
-                                412, 416 -> {
-                                    if (rangeStart > 0 && state.expectedTotal > 0 && rangeStart == state.expectedTotal) {
-                                        captured.written = rangeStart
-                                        captured.alreadyComplete = true
+                                    401, 403, 410 -> {
+                                        attemptRefresh = true
                                         StreamDisposition.ABORT
-                                    } else {
-                                        DownloadStorage.delete(partRel)
-                                        captured.written = 0L
-                                        captured.rangeReset = true
+                                    }
+
+                                    else -> {
                                         StreamDisposition.ABORT
                                     }
                                 }
-
-                                401, 403, 410 -> {
-                                    attemptRefresh = true
-                                    StreamDisposition.ABORT
-                                }
-
-                                else -> {
-                                    StreamDisposition.ABORT
+                            },
+                        ) { chunk ->
+                            if (!isRunActive(id, runToken)) throw CancellationException("removed")
+                            if (captured.status !in 200..299 || captured.aborted) return@sendStreamingWithHeaders
+                            if (chunk.isEmpty()) return@sendStreamingWithHeaders
+                            if (!captured.headChecked) {
+                                captured.headChecked = true
+                                if (looksLikeHtmlPage(chunk.copyOf(minOf(1024, chunk.size)))) {
+                                    captured.html = true
+                                    throw StreamAbortException("html")
                                 }
                             }
-                        },
-                    ) { chunk ->
-                        if (!isRunActive(id, runToken)) throw CancellationException("removed")
-                        if (captured.status !in 200..299 || captured.aborted) return@sendStreamingWithHeaders
-                        if (chunk.isEmpty()) return@sendStreamingWithHeaders
-                        if (!captured.headChecked) {
-                            captured.headChecked = true
-                            if (looksLikeHtmlPage(chunk.copyOf(minOf(1024, chunk.size)))) {
-                                captured.html = true
-                                throw StreamAbortException("html")
+                            val writtenOk = appendSink?.write(chunk) ?: DownloadStorage.appendBytes(partRel, chunk)
+                            if (!writtenOk) error("写入下载文件失败")
+                            val firstChunk = captured.written == rangeStart
+                            captured.written += chunk.size
+                            pendingReportBytes += chunk.size
+                            val now = Clock.elapsedMs()
+                            if (firstChunk || pendingReportBytes >= DELTA_BATCH_BYTES || now - lastReportAt >= DELTA_BATCH_MS) {
+                                pendingReportBytes = 0
+                                lastReportAt = now
+                                reportProgress(id, captured.written, state.expectedTotal)
                             }
                         }
-                        if (!DownloadStorage.appendBytes(partRel, chunk)) error("写入下载文件失败")
-                        captured.written += chunk.size
+                    }
+                } finally {
+                    if (pendingReportBytes > 0 && captured.written > 0) {
                         reportProgress(id, captured.written, state.expectedTotal)
                     }
+                    appendSink?.close()
                 }
             coroutineContext.ensureActive()
+            if (captured.upgradeToMultiRange) {
+                val multiPlan = buildMultiRangePlan(
+                    resolvedUrl = requestUrl,
+                    headers = state.headers,
+                    etag = captured.upgradeEtag,
+                    lastModified = captured.upgradeLastModified,
+                    totalBytes = captured.upgradeTotal,
+                )
+                if (!DownloadStorage.preallocate(partRel, multiPlan.totalBytes)) {
+                    DownloadStorage.delete(partRel)
+                    DownloadResumeStore.deleteMultiRange(dir)
+                    return downloadFile(id, req, state, runToken, allowMultiRange = false)
+                }
+                DownloadResumeStore.writeMultiRange(dir, multiPlan)
+                return runMultiRangePlan(id, req, state, runToken, dir, partRel, finalRel, multiPlan)
+            }
             if (attemptRefresh) {
                 if (refreshUrl(id, req, state, "http")) {
                     return DownloadOutcome.Retryable(0, "下载地址已更新，正在重新下载")
@@ -985,7 +1164,7 @@ object DownloadCenter {
                 val actualDone = DownloadStorage.sizeOf(partRel)
                 if (actualDone == state.expectedTotal) {
                     if (!isRunActive(id, runToken)) throw CancellationException("removed")
-            if (!DownloadStorage.rename(partRel, finalRel)) error("写入下载文件失败")
+                    if (!DownloadStorage.rename(partRel, finalRel)) error("写入下载文件失败")
                     DownloadProbe.note("file", "bytes=$actualDone status=${captured.status} ${outcome.elapsedMs}ms")
                     return DownloadOutcome.Success(finalRel, actualDone)
                 }
@@ -1046,6 +1225,384 @@ object DownloadCenter {
         }
     }
 
+    private fun buildMultiRangePlan(
+        resolvedUrl: String,
+        headers: Map<String, String>,
+        etag: String,
+        lastModified: String,
+        totalBytes: Long,
+    ): DownloadMultiRangePlan {
+        val chunkSize = if (totalBytes >= 32L * 1024L * 1024L) {
+            4L * 1024L * 1024L
+        } else {
+            maxOf(16L * 1024L, (totalBytes + DIRECT_MAX_WORKERS_PER_TASK - 1L) / DIRECT_MAX_WORKERS_PER_TASK)
+        }
+        val chunks = ArrayList<DownloadChunkState>()
+        var offset = 0L
+        var idx = 0
+        while (offset < totalBytes) {
+            val end = minOf(totalBytes - 1L, offset + chunkSize - 1L)
+            chunks += DownloadChunkState(index = idx++, start = offset, end = end, written = 0L)
+            offset = end + 1L
+        }
+        return DownloadMultiRangePlan(
+            resolvedUrl = resolvedUrl,
+            headers = headers,
+            etag = etag,
+            lastModified = lastModified,
+            totalBytes = totalBytes,
+            chunks = chunks,
+        )
+    }
+
+    private suspend fun runMultiRangePlan(
+        id: String,
+        req: Request,
+        state: TaskState,
+        runToken: Long,
+        dir: String,
+        partRel: String,
+        finalRel: String,
+        plan: DownloadMultiRangePlan,
+    ): DownloadOutcome {
+        val planLock = PlatformLock()
+        val chunkWritten = LongArray(plan.chunks.size) { plan.chunks[it].written }
+        val remaining = ArrayDeque<Int>()
+        for (chunk in plan.chunks) {
+            if (!chunk.done) remaining.addLast(chunk.index)
+        }
+        var totalDoneBytes = chunkWritten.sum()
+        if (totalDoneBytes > 0L) {
+            reportProgress(id, totalDoneBytes, plan.totalBytes)
+        }
+        if (remaining.isEmpty()) {
+            val diskSize = DownloadStorage.sizeOf(partRel)
+            if (diskSize == plan.totalBytes) {
+                if (!isRunActive(id, runToken)) throw CancellationException("removed")
+                DownloadResumeStore.deleteMultiRange(dir)
+                if (!DownloadStorage.rename(partRel, finalRel)) error("写入下载文件失败")
+                return DownloadOutcome.Success(finalRel, diskSize)
+            }
+            DownloadResumeStore.deleteMultiRange(dir)
+            DownloadStorage.delete(partRel)
+            return downloadFile(id, req, state, runToken, allowMultiRange = false)
+        }
+
+        fun snapshotPlanLocked(): DownloadMultiRangePlan =
+            plan.copy(chunks = plan.chunks.map { it.copy(written = chunkWritten[it.index]) })
+
+        var fallbackToSingle = false
+        var needsRefresh = false
+        var rangeReset = false
+        var htmlDetected = false
+        var firstError: DownloadOutcome? = null
+        var consecutiveFailures = 0
+        var aborted = false
+        var lastPersistMs = Clock.elapsedMs()
+
+        val t0 = Clock.elapsedMs()
+        val multiJob = SupervisorJob(coroutineContext[Job])
+        val multiScope = CoroutineScope(coroutineContext + multiJob)
+        val workerCount = minOf(DIRECT_MAX_WORKERS_PER_TASK, remaining.size)
+        val workers = List(workerCount) {
+            multiScope.launch {
+                while (true) {
+                    coroutineContext.ensureActive()
+                    if (!isRunActive(id, runToken)) throw CancellationException("removed")
+                    val chunkIdx = planLock.withLock {
+                        if (aborted || remaining.isEmpty()) -1 else remaining.removeFirst()
+                    }
+                    if (chunkIdx < 0) break
+                    val chunk = plan.chunks[chunkIdx]
+                    var inlineAttempt = 0
+                    var chunkCompleted = false
+                    var fatalOutcome: DownloadOutcome? = null
+                    while (!chunkCompleted && fatalOutcome == null) {
+                        coroutineContext.ensureActive()
+                        if (!isRunActive(id, runToken)) throw CancellationException("removed")
+                        val curWritten = planLock.withLock { chunkWritten[chunkIdx] }
+                        val startOffset = chunk.start + curWritten
+                        val endOffset = chunk.end
+                        if (startOffset > endOffset) {
+                            chunkCompleted = true
+                            break
+                        }
+                        val chunkHeaders = LinkedHashMap(plan.headers)
+                        chunkHeaders["Accept-Encoding"] = "identity"
+                        chunkHeaders["Range"] = "bytes=$startOffset-$endOffset"
+                        val validator = plan.etag.ifEmpty { plan.lastModified }
+                        if (validator.isNotEmpty()) chunkHeaders["If-Range"] = validator
+
+                        var respStatus = 0
+                        var serverIgnoredRange = false
+                        var localRangeMismatch = false
+                        var localNeedsRefresh = false
+                        var localRangeReset = false
+                        var localHtml = false
+                        var headChecked = chunkIdx != 0 || startOffset > 0L
+                        var localWritten = 0L
+                        var localPendingBytes = 0L
+                        var lastFlushMs = Clock.elapsedMs()
+                        var offsetSink: DownloadSink? = null
+                        fun flushMultiProgress(force: Boolean) {
+                            if (localPendingBytes <= 0L) return
+                            val now = Clock.elapsedMs()
+                            if (!force && localPendingBytes < DELTA_BATCH_BYTES && now - lastFlushMs < DELTA_BATCH_MS) return
+                            val delta = localPendingBytes
+                            localPendingBytes = 0L
+                            lastFlushMs = now
+                            val (totalProgressBytes, persistSnapshot) = planLock.withLock {
+                                chunkWritten[chunkIdx] += delta
+                                totalDoneBytes += delta
+                                val snap = if (now - lastPersistMs >= 1000L) {
+                                    lastPersistMs = now
+                                    snapshotPlanLocked()
+                                } else {
+                                    null
+                                }
+                                totalDoneBytes to snap
+                            }
+                            if (persistSnapshot != null) {
+                                DownloadResumeStore.writeMultiRange(dir, persistSnapshot)
+                            }
+                            reportProgress(id, totalProgressBytes, plan.totalBytes)
+                        }
+                        val httpRes = try {
+                            connectionBudget.withPermit(id) {
+                                if (!isRunActive(id, runToken) || planLock.withLock { aborted }) {
+                                    return@withPermit null
+                                }
+                                HttpClient.sendStreamingWithHeaders(
+                                    plan.resolvedUrl,
+                                    chunkHeaders,
+                                    connectMs = 12000,
+                                    readMs = 120000,
+                                    onResponse = { code, respHeaders ->
+                                        if (!isRunActive(id, runToken) || planLock.withLock { aborted }) {
+                                            return@sendStreamingWithHeaders StreamDisposition.ABORT
+                                        }
+                                        respStatus = code
+                                        when (code) {
+                                            206 -> {
+                                                val parsed = parseContentRange(respHeaders["content-range"].orEmpty())
+                                                if (parsed == null || parsed.first != startOffset || parsed.second != plan.totalBytes) {
+                                                    localRangeMismatch = true
+                                                    StreamDisposition.ABORT
+                                                } else {
+                                                    val sink = DownloadStorage.openOffsetSink(partRel, startOffset, 256 * 1024)
+                                                    if (sink == null) {
+                                                        StreamDisposition.ABORT
+                                                    } else {
+                                                        offsetSink = sink
+                                                        StreamDisposition.PROCEED
+                                                    }
+                                                }
+                                            }
+
+                                            200 -> {
+                                                serverIgnoredRange = true
+                                                StreamDisposition.ABORT
+                                            }
+
+                                            401, 403, 410 -> {
+                                                localNeedsRefresh = true
+                                                StreamDisposition.ABORT
+                                            }
+
+                                            412, 416 -> {
+                                                localRangeReset = true
+                                                StreamDisposition.ABORT
+                                            }
+
+                                            else -> StreamDisposition.ABORT
+                                        }
+                                    },
+                                ) { bytes ->
+                                    if (!isRunActive(id, runToken) || planLock.withLock { aborted }) {
+                                        throw CancellationException("removed")
+                                    }
+                                    if (respStatus != 206 || bytes.isEmpty()) return@sendStreamingWithHeaders
+                                    if (!headChecked) {
+                                        headChecked = true
+                                        if (looksLikeHtmlPage(bytes.copyOf(minOf(1024, bytes.size)))) {
+                                            localHtml = true
+                                            throw StreamAbortException("html")
+                                        }
+                                    }
+                                    val expectedRemaining = (endOffset - startOffset + 1L) - localWritten
+                                    if (expectedRemaining <= 0L) return@sendStreamingWithHeaders
+                                    val toWrite = minOf(bytes.size.toLong(), expectedRemaining).toInt()
+                                    val ok = offsetSink?.write(bytes, 0, toWrite) ?: false
+                                    if (!ok) error("写入下载文件失败")
+                                    localWritten += toWrite.toLong()
+                                    localPendingBytes += toWrite.toLong()
+                                    flushMultiProgress(force = false)
+                                }
+                            }
+                        } catch (e: StreamAbortException) {
+                            if (localHtml || e.message == "html") {
+                                localHtml = true
+                            }
+                            null
+                        } finally {
+                            flushMultiProgress(force = true)
+                            offsetSink?.close()
+                        }
+
+                        if (localHtml) {
+                            planLock.withLock {
+                                htmlDetected = true
+                                aborted = true
+                            }
+                            multiJob.cancel()
+                            return@launch
+                        }
+                        if (serverIgnoredRange || localRangeMismatch) {
+                            planLock.withLock {
+                                fallbackToSingle = true
+                                aborted = true
+                            }
+                            multiJob.cancel()
+                            return@launch
+                        }
+                        if (localNeedsRefresh || respStatus in 401..403 || respStatus == 410 ||
+                            (httpRes != null && (httpRes.status in 401..403 || httpRes.status == 410))
+                        ) {
+                            planLock.withLock {
+                                needsRefresh = true
+                                aborted = true
+                            }
+                            multiJob.cancel()
+                            return@launch
+                        }
+                        if (localRangeReset || respStatus == 412 || respStatus == 416) {
+                            planLock.withLock {
+                                rangeReset = true
+                                aborted = true
+                            }
+                            multiJob.cancel()
+                            return@launch
+                        }
+                        if (httpRes == null && planLock.withLock { aborted }) {
+                            return@launch
+                        }
+                        val doneNow = planLock.withLock { chunkWritten[chunkIdx] >= chunk.length }
+                        if (doneNow && (httpRes?.status == 206 || respStatus == 206)) {
+                            val snap = planLock.withLock {
+                                consecutiveFailures = 0
+                                snapshotPlanLocked()
+                            }
+                            DownloadResumeStore.writeMultiRange(dir, snap)
+                            chunkCompleted = true
+                            break
+                        }
+                        val effStatus = when {
+                            respStatus != 0 -> respStatus
+                            httpRes != null -> httpRes.status
+                            else -> 0
+                        }
+                        val out = if (doneNow) {
+                            retryableStatus(effStatus)
+                        } else if (effStatus in 200..299) {
+                            DownloadOutcome.Retryable(effStatus, "文件不完整，正在重试")
+                        } else {
+                            retryableStatus(effStatus)
+                        }
+                        val canInlineRetry = out is DownloadOutcome.Retryable &&
+                            inlineAttempt < INLINE_SEGMENT_MAX_RETRY &&
+                            isRunActive(id, runToken) &&
+                            planLock.withLock { !aborted && consecutiveFailures < HLS_FAILURE_FUSE - 1 }
+                        if (canInlineRetry) {
+                            inlineAttempt++
+                            delay(150L * inlineAttempt)
+                        } else {
+                            fatalOutcome = out
+                        }
+                    }
+
+                    if (fatalOutcome != null) {
+                        val shouldCancel = planLock.withLock {
+                            if (aborted) return@withLock false
+                            consecutiveFailures++
+                            if (firstError == null) firstError = fatalOutcome
+                            aborted = true
+                            true
+                        }
+                        if (shouldCancel) multiJob.cancel()
+                        return@launch
+                    }
+                }
+            }
+        }
+        try {
+            workers.joinAll()
+        } catch (e: CancellationException) {
+            coroutineContext.ensureActive()
+            val latest = planLock.withLock { snapshotPlanLocked() }
+            withContext(NonCancellable) {
+                if (latest.chunks.any { it.written > 0L } && DownloadStorage.exists(partRel)) {
+                    DownloadResumeStore.writeMultiRange(dir, latest)
+                }
+                multiJob.cancelAndJoin()
+            }
+            throw e
+        } finally {
+            withContext(NonCancellable) {
+                multiJob.cancelAndJoin()
+            }
+        }
+
+        if (htmlDetected) {
+            val isTokenSource = lock.withLock {
+                com.dengying.player.core.CmsSources.byKey(req.source)?.let { capsOf(it).token }
+            } == true
+            DownloadResumeStore.deleteMultiRange(dir)
+            DownloadStorage.delete(partRel)
+            if (isTokenSource && refreshUrl(id, req, state, "html")) {
+                return DownloadOutcome.Retryable(0, "下载地址已更新，正在重新下载")
+            }
+            return DownloadOutcome.Failure("下载到的是网页而不是视频，请换源重试")
+        }
+        if (fallbackToSingle) {
+            DownloadResumeStore.deleteMultiRange(dir)
+            DownloadStorage.delete(partRel)
+            return downloadFile(id, req, state, runToken, allowMultiRange = false)
+        }
+        if (needsRefresh) {
+            val latest = planLock.withLock { snapshotPlanLocked() }
+            DownloadResumeStore.writeMultiRange(dir, latest)
+            if (refreshUrl(id, req, state, "http")) {
+                return DownloadOutcome.Retryable(403, "下载地址已更新，正在重新下载")
+            }
+            return DownloadOutcome.Failure("下载地址已失效，请换源重试")
+        }
+        if (rangeReset) {
+            DownloadResumeStore.deleteMultiRange(dir)
+            DownloadStorage.delete(partRel)
+            return DownloadOutcome.Retryable(416, "断点已失效，正在重新下载")
+        }
+        val err = planLock.withLock { firstError }
+        if (err != null) {
+            val latest = planLock.withLock { snapshotPlanLocked() }
+            if (DownloadStorage.exists(partRel)) {
+                DownloadResumeStore.writeMultiRange(dir, latest)
+            }
+            return err
+        }
+        val allDone = planLock.withLock { plan.chunks.all { chunkWritten[it.index] >= it.length } }
+        val actualSize = DownloadStorage.sizeOf(partRel)
+        if (!allDone || actualSize != plan.totalBytes) {
+            val latest = planLock.withLock { snapshotPlanLocked() }
+            DownloadResumeStore.writeMultiRange(dir, latest)
+            return DownloadOutcome.Retryable(0, "文件不完整，正在重试")
+        }
+        if (!isRunActive(id, runToken)) throw CancellationException("removed")
+        DownloadResumeStore.deleteMultiRange(dir)
+        if (!DownloadStorage.rename(partRel, finalRel)) error("写入下载文件失败")
+        DownloadProbe.note("multi", "bytes=$actualSize chunks=${plan.chunks.size} ${Clock.elapsedMs() - t0}ms")
+        return DownloadOutcome.Success(finalRel, actualSize)
+    }
+
     private suspend fun downloadHls(
         id: String,
         req: Request,
@@ -1084,87 +1641,235 @@ object DownloadCenter {
                 DownloadResumeStore.writeHlsPlan(dir, plan)
             }
             var activePlan = plan
+            val currentPlan = activePlan
+            val totalUnits = currentPlan.resources.size
+            var initialDoneBytes = 0L
+            var initialDoneUnits = 0
+            val pendingIndices = ArrayList<Int>(totalUnits)
+            for (index in currentPlan.resources.indices) {
+                val resource = currentPlan.resources[index]
+                val size = DownloadStorage.sizeOf("$dir/${resource.localName}")
+                if (size > 0) {
+                    initialDoneBytes += size
+                    initialDoneUnits++
+                } else {
+                    pendingIndices.add(index)
+                }
+            }
+            if (initialDoneUnits > 0) {
+                reportProgress(id, initialDoneBytes, null, initialDoneUnits, totalUnits)
+            }
+
             val results =
-                withContext(NetPriority.Background) {
+                if (pendingIndices.isEmpty()) {
+                    DownloadOutcome.Success("", initialDoneBytes)
+                } else {
                     val counter = PlatformLock()
-                    val currentPlan = activePlan
                     var firstError: DownloadOutcome? = null
                     var fuseTripped = false
-                    var doneBytes = 0L
-                    var doneUnits = 0
+                    var hasSucceededOnce = initialDoneUnits > 0
+                    var targetWindow = if (initialDoneUnits > 0) 12 else INITIAL_HLS_WORKERS
+                    var successStreak = 0
+                    var throttledOnce = false
+                    var inFlight = 0
+                    var cursor = 0
+                    var doneBytes = initialDoneBytes
+                    var inFlightBytes = 0L
+                    var doneUnits = initialDoneUnits
+                    val slotWaiters = ArrayList<CompletableDeferred<Unit>>()
                     val hlsScopeJob = SupervisorJob(coroutineContext[Job])
                     val segScope = CoroutineScope(coroutineContext + hlsScopeJob)
-                    val tasks =
-                        activePlan.resources.mapIndexed { index, resource ->
-                            segScope.async {
-                                if (counter.withLock { fuseTripped }) {
-                                    return@async null
-                                }
-                                val size = DownloadStorage.sizeOf("$dir/${resource.localName}")
-                                if (size > 0) {
-                                    val pair =
-                                        counter.withLock {
-                                            doneBytes += size
-                                            doneUnits++
-                                            doneBytes to doneUnits
+
+                    fun collectWakeWaitersLocked(): List<CompletableDeferred<Unit>> {
+                        if (slotWaiters.isEmpty()) return emptyList()
+                        val copy = slotWaiters.toList()
+                        slotWaiters.clear()
+                        return copy
+                    }
+
+                    val workerCount = minOf(MAX_WORKERS_PER_TASK, pendingIndices.size)
+                    val workers = List(workerCount) {
+                        segScope.launch {
+                            while (true) {
+                                coroutineContext.ensureActive()
+                                if (!isRunActive(id, runToken)) throw CancellationException("removed")
+                                var segIndex = -1
+                                while (true) {
+                                    var waitSignal: CompletableDeferred<Unit>? = null
+                                    counter.withLock {
+                                        if (fuseTripped || cursor >= pendingIndices.size) {
+                                            segIndex = -1
+                                            return@withLock
                                         }
-                                    reportProgress(id, pair.first, null, pair.second, currentPlan.resources.size)
-                                    return@async DownloadOutcome.Success("", size)
-                                }
-                                val segment =
-                                    withPermit {
-                                        if (!isRunActive(id, runToken) || counter.withLock { fuseTripped }) {
-                                            return@withPermit null
-                                        }
-                                        DownloadStorage.delete("$dir/${resource.localName}.part")
-                                        onSegmentAttempt?.invoke(index + 1)
-                                        if (failSegmentsFrom > 0 && index + 1 >= failSegmentsFrom) {
-                                            DownloadOutcome.Retryable(0, "分片下载注入失败")
+                                        val blockedByWindow = if (!hasSucceededOnce) {
+                                            inFlight >= INITIAL_HLS_WORKERS ||
+                                                state.consecutiveFailures + inFlight >= HLS_FAILURE_FUSE
                                         } else {
-                                            downloadSegment(id, req, state, resource, index, dir, counter, runToken)
+                                            inFlight >= targetWindow
                                         }
-                                    } ?: return@async null
-                                if (segment is DownloadOutcome.Success) {
-                                    val pair =
-                                        counter.withLock {
-                                            doneBytes += segment.bytes
+                                        if (blockedByWindow) {
+                                            val d = CompletableDeferred<Unit>()
+                                            slotWaiters.add(d)
+                                            waitSignal = d
+                                        } else {
+                                            segIndex = pendingIndices[cursor++]
+                                            inFlight++
+                                        }
+                                    }
+                                    if (waitSignal != null) {
+                                        waitSignal!!.await()
+                                        continue
+                                    }
+                                    break
+                                }
+                                if (segIndex < 0) break
+
+                                var accounted = false
+                                try {
+                                    val resource = currentPlan.resources[segIndex]
+                                    var inlineAttempt = 0
+                                    var finalSegOutcome: DownloadOutcome
+                                    var finalAttemptBytes = 0L
+                                    while (true) {
+                                        var attemptBytes = 0L
+                                        var completedOk = false
+                                        try {
+                                            finalSegOutcome = connectionBudget.withPermit(id) {
+                                                if (!isRunActive(id, runToken) || counter.withLock { fuseTripped }) {
+                                                    throw CancellationException("aborted")
+                                                }
+                                                onSegmentAttempt?.invoke(segIndex + 1)
+                                                if (failSegmentsFrom > 0 && segIndex + 1 >= failSegmentsFrom) {
+                                                    DownloadOutcome.Retryable(0, "分片下载注入失败")
+                                                } else {
+                                                    downloadSegment(
+                                                        id = id,
+                                                        req = req,
+                                                        state = state,
+                                                        resource = resource,
+                                                        segmentIndex = segIndex,
+                                                        dir = dir,
+                                                        runToken = runToken,
+                                                        onDeltaBytes = { delta ->
+                                                            if (delta > 0) {
+                                                                attemptBytes += delta.toLong()
+                                                                val snap = counter.withLock {
+                                                                    inFlightBytes += delta.toLong()
+                                                                    Triple(doneBytes + inFlightBytes, doneUnits, totalUnits)
+                                                                }
+                                                                reportProgress(id, snap.first, null, snap.second, snap.third)
+                                                            }
+                                                        },
+                                                    )
+                                                }
+                                            }
+                                            completedOk = finalSegOutcome is DownloadOutcome.Success
+                                        } finally {
+                                            if (!completedOk && attemptBytes > 0L) {
+                                                counter.withLock {
+                                                    inFlightBytes = (inFlightBytes - attemptBytes).coerceAtLeast(0L)
+                                                }
+                                            }
+                                        }
+                                        if (completedOk) {
+                                            finalAttemptBytes = attemptBytes
+                                            break
+                                        }
+                                        val retryStatus = (finalSegOutcome as? DownloadOutcome.Retryable)?.status ?: -1
+                                        val isRateLimit = retryStatus == 429 || retryStatus == 503 || retryStatus == 0
+                                        if (isRateLimit) {
+                                            counter.withLock {
+                                                if (hasSucceededOnce) {
+                                                    throttledOnce = true
+                                                    successStreak = 0
+                                                    targetWindow = maxOf(4, targetWindow / 2)
+                                                }
+                                            }
+                                        }
+                                        val canInlineRetry = finalSegOutcome is DownloadOutcome.Retryable &&
+                                            inlineAttempt < INLINE_SEGMENT_MAX_RETRY &&
+                                            isRunActive(id, runToken) &&
+                                            counter.withLock {
+                                                hasSucceededOnce && !fuseTripped && state.consecutiveFailures < HLS_FAILURE_FUSE - 1
+                                            }
+                                        if (!canInlineRetry) break
+                                        inlineAttempt++
+                                        val backoffMs = if (isRateLimit) {
+                                            if (inlineAttempt == 1) 250L else 600L
+                                        } else {
+                                            150L * inlineAttempt
+                                        }
+                                        delay(backoffMs)
+                                    }
+
+                                    var progressSnap: Triple<Long, Int, Int>? = null
+                                    var logInfo: String? = null
+                                    var shouldCancelSiblings = false
+                                    var toWake: List<CompletableDeferred<Unit>> = emptyList()
+                                    counter.withLock {
+                                        inFlight--
+                                        accounted = true
+                                        if (finalSegOutcome is DownloadOutcome.Success) {
+                                            if (finalAttemptBytes > 0L) {
+                                                inFlightBytes = (inFlightBytes - finalAttemptBytes).coerceAtLeast(0L)
+                                            }
+                                            doneBytes += (finalSegOutcome as DownloadOutcome.Success).bytes
                                             doneUnits++
+                                            hasSucceededOnce = true
                                             state.consecutiveFailures = 0
-                                            doneBytes to doneUnits
-                                        }
-                                    reportProgress(
-                                        id,
-                                        pair.first,
-                                        null,
-                                        pair.second,
-                                        currentPlan.resources.size,
-                                    )
-                                } else {
-                                    val shouldCancelSiblings =
-                                        counter.withLock {
-                                            if (fuseTripped) return@withLock false
+                                            successStreak++
+                                            if (!throttledOnce && targetWindow < 12) {
+                                                targetWindow = 12
+                                            } else if (!throttledOnce && successStreak % 2 == 0 && targetWindow < MAX_WORKERS_PER_TASK) {
+                                                targetWindow = minOf(MAX_WORKERS_PER_TASK, targetWindow + 2)
+                                            } else if (throttledOnce && successStreak % 6 == 0 && targetWindow < MAX_WORKERS_PER_TASK) {
+                                                targetWindow = minOf(MAX_WORKERS_PER_TASK, targetWindow + 1)
+                                            }
+                                            progressSnap = Triple(doneBytes + inFlightBytes, doneUnits, totalUnits)
+                                            if (doneUnits % 20 == 0 || doneUnits == totalUnits) {
+                                                logInfo = "hls id=$id done=$doneUnits/$totalUnits win=$targetWindow"
+                                            }
+                                        } else if (!fuseTripped) {
                                             val failures = ++state.consecutiveFailures
                                             if (failures >= HLS_FAILURE_FUSE) {
                                                 fuseTripped = true
                                                 firstError = DownloadOutcome.Failure("连续分片失败，已停止下载")
-                                                true
-                                            } else {
-                                                if (firstError == null) firstError = segment
-                                                false
+                                                shouldCancelSiblings = true
+                                            } else if (firstError == null) {
+                                                firstError = finalSegOutcome
                                             }
                                         }
+                                        toWake = collectWakeWaitersLocked()
+                                    }
+                                    for (d in toWake) d.complete(Unit)
+                                    progressSnap?.let { reportProgress(id, it.first, null, it.second, it.third) }
+                                    logInfo?.let { info ->
+                                        val bps = _itemsFlow.value.firstOrNull { it.id == id }?.bytesPerSec ?: 0L
+                                        DownloadProbe.note("hls-win", "$info bps=$bps")
+                                    }
                                     if (shouldCancelSiblings) {
                                         hlsScopeJob.cancel()
+                                        break
+                                    }
+                                } finally {
+                                    if (!accounted) {
+                                        val toWake = counter.withLock {
+                                            if (inFlight > 0) inFlight--
+                                            collectWakeWaitersLocked()
+                                        }
+                                        for (d in toWake) d.complete(Unit)
                                     }
                                 }
-                                segment
                             }
                         }
+                    }
                     try {
-                        tasks.awaitAll()
+                        workers.joinAll()
                     } catch (e: CancellationException) {
                         coroutineContext.ensureActive()
                     } finally {
+                        val leftoverWaiters = counter.withLock { collectWakeWaitersLocked() }
+                        for (d in leftoverWaiters) d.cancel()
                         withContext(NonCancellable) {
                             hlsScopeJob.cancelAndJoin()
                         }
@@ -1268,8 +1973,8 @@ object DownloadCenter {
         resource: DownloadHlsResource,
         segmentIndex: Int,
         dir: String,
-        counter: PlatformLock,
         runToken: Long,
+        onDeltaBytes: (Int) -> Unit = {},
     ): DownloadOutcome {
         val partRel = "$dir/${resource.localName}.part"
         if (failSegmentAt == segmentIndex + 1) return DownloadOutcome.Retryable(0, "分片下载注入失败")
@@ -1280,11 +1985,17 @@ object DownloadCenter {
                 var contentLength = -1L
                 var headChecked = false
                 var html = false
+                var openFailed = false
             }
-        val result =
+        val segHeaders = LinkedHashMap(state.headers)
+        segHeaders["Accept-Encoding"] = "identity"
+        var segSink: DownloadSink? = null
+        var pendingDelta = 0
+        var lastDeltaAt = Clock.elapsedMs()
+        val result = try {
             HttpClient.sendStreamingWithHeaders(
                 resource.url,
-                state.headers,
+                segHeaders,
                 connectMs = 12000,
                 readMs = 60000,
                 onResponse = { code, responseHeaders ->
@@ -1293,16 +2004,55 @@ object DownloadCenter {
                     }
                     captured.status = code
                     captured.contentLength = contentLengthOf(responseHeaders)
-                    if (code in 200..299) StreamDisposition.PROCEED else StreamDisposition.ABORT
+                    if (code in 200..299) {
+                        DownloadStorage.delete(partRel)
+                        val sink = DownloadStorage.openAppendSink(partRel, 128 * 1024)
+                        if (sink == null) {
+                            captured.openFailed = true
+                            StreamDisposition.ABORT
+                        } else {
+                            segSink = sink
+                            StreamDisposition.PROCEED
+                        }
+                    } else {
+                        StreamDisposition.ABORT
+                    }
                 },
             ) { chunk ->
                 if (!isRunActive(id, runToken)) throw CancellationException("removed")
+                if (chunk.isEmpty()) return@sendStreamingWithHeaders
                 if (!captured.headChecked) {
                     captured.headChecked = true
-                    if (looksLikeHtmlPage(chunk.copyOf(minOf(1024, chunk.size)))) captured.html = true
+                    if (looksLikeHtmlPage(chunk.copyOf(minOf(1024, chunk.size)))) {
+                        captured.html = true
+                        throw StreamAbortException("html")
+                    }
                 }
-                if (!DownloadStorage.appendBytes(partRel, chunk)) error("写入分片失败")
+                val wrote = segSink?.write(chunk) ?: DownloadStorage.appendBytes(partRel, chunk)
+                if (!wrote) error("写入分片失败")
+                pendingDelta += chunk.size
+                val now = Clock.elapsedMs()
+                if (pendingDelta >= DELTA_BATCH_BYTES || now - lastDeltaAt >= DELTA_BATCH_MS) {
+                    val flush = pendingDelta
+                    pendingDelta = 0
+                    lastDeltaAt = now
+                    onDeltaBytes(flush)
+                }
             }
+        } catch (e: StreamAbortException) {
+            HttpClient.HttpBinaryResult(captured.status, ByteArray(0), 0)
+        } finally {
+            if (pendingDelta > 0) {
+                val flush = pendingDelta
+                pendingDelta = 0
+                onDeltaBytes(flush)
+            }
+            segSink?.close()
+        }
+        if (captured.openFailed) {
+            DownloadStorage.delete(partRel)
+            return DownloadOutcome.Failure("写入分片失败")
+        }
         val actual = DownloadStorage.sizeOf(partRel)
         if (captured.html) {
             DownloadStorage.delete(partRel)
@@ -1339,8 +2089,6 @@ object DownloadCenter {
         if (r.status !in 200..299 || r.body.isEmpty()) error("播放列表请求失败（${r.status}）")
         return r.body
     }
-
-    private suspend inline fun <T> withPermit(crossinline block: suspend () -> T): T = connectionBudget.withPermit { block() }
 
     private fun retryableStatus(status: Int): DownloadOutcome =
         when {
@@ -1388,6 +2136,8 @@ object DownloadCenter {
     private fun savedBytes(dir: String): Long {
         val playlist = "$dir/index.m3u8"
         if (DownloadStorage.exists(playlist)) return DownloadStorage.sizeOf(playlist).coerceAtLeast(0L)
+        val multi = DownloadResumeStore.readMultiRange(dir)
+        if (multi != null) return multi.chunks.sumOf { it.written.coerceAtLeast(0L) }
         val resume = DownloadResumeStore.readResume(dir)
         val path =
             resume?.let {
@@ -1397,7 +2147,7 @@ object DownloadCenter {
         return DownloadStorage.sizeOf(path).takeIf { it > 0 } ?: 0L
     }
 
-    /** 统一进度节流：UI 100ms/0.5%，磁盘 2000ms/2MiB。 */
+    /** 统一进度节流与 EWMA 速率计算：UI 100ms/0.5%，磁盘 2000ms/2MiB，observer 在锁外派发。 */
     private fun reportProgress(
         id: String,
         bytes: Long,
@@ -1415,7 +2165,11 @@ object DownloadCenter {
                 0f
             }
         var notifyProgress: Float? = null
-        lock.withLock {
+        val publish = lock.withLock {
+            val tracker = speedTrackers.getOrPut(id) { SpeedTracker(now, bytes) }
+            val bps = tracker.record(now, bytes)
+
+            var publishPayload: Pair<List<Item>, List<(List<Item>) -> Unit>>? = null
             val (lastAt, lastP) = lastProgress[id] ?: (0L to -1f)
             if (progress >= lastP &&
                 (progress - lastP >= PROGRESS_MIN_DELTA || now - lastAt >= PROGRESS_INTERVAL_MS)
@@ -1424,8 +2178,10 @@ object DownloadCenter {
                 notifyProgress = progress
                 val idx = items.indexOfFirst { it.id == id }
                 if (idx >= 0) {
-                    items[idx] = items[idx].copy(progress = progress, bytes = bytes)
-                    publishLocked()
+                    val cur = items[idx]
+                    val nextBytes = maxOf(cur.bytes, bytes)
+                    items[idx] = cur.copy(progress = progress, bytes = nextBytes, bytesPerSec = bps)
+                    publishPayload = snapshotPublishLocked()
                 }
             }
             val (diskAt, diskBytes) = lastDiskWrite[id] ?: (0L to 0L)
@@ -1433,7 +2189,9 @@ object DownloadCenter {
                 lastDiskWrite[id] = now to bytes
                 persistLocked(sync = false)
             }
+            publishPayload
         }
+        publish?.let { dispatchObservers(it) }
         notifyProgress?.let { onProgress?.invoke(id, it) }
     }
 
@@ -1443,16 +2201,19 @@ object DownloadCenter {
         status: Status?,
         sync: Boolean,
         block: (Item) -> Item,
-    ): Boolean =
-        lock.withLock {
-            if (runToken != null && taskRunTokens[id] != runToken) return@withLock false
+    ): Boolean {
+        var persisted = false
+        val publish = lock.withLock {
+            if (runToken != null && taskRunTokens[id] != runToken) return@withLock null
             val idx = items.indexOfFirst { it.id == id }
-            if (idx < 0) return@withLock false
+            if (idx < 0) return@withLock null
             items[idx] = block(items[idx])
-            val ok = if (status != null) persistLocked(sync = sync) else true
-            publishLocked()
-            ok
-        }
+            persisted = if (status != null) persistLocked(sync = sync) else true
+            snapshotPublishLocked()
+        } ?: return false
+        dispatchObservers(publish)
+        return persisted
+    }
 
     private fun friendlyError(e: Exception): String {
         val raw = e.message ?: ""
@@ -1478,10 +2239,17 @@ object DownloadCenter {
         return ok
     }
 
-    private fun publishLocked() {
+    private fun snapshotPublishLocked(): Pair<List<Item>, List<(List<Item>) -> Unit>> {
         val next = items.toList()
         _itemsFlow.value = next
-        observers.toList().forEach { runCatching { it(next) } }
+        return next to observers.toList()
+    }
+
+    private fun dispatchObservers(payload: Pair<List<Item>, List<(List<Item>) -> Unit>>) {
+        val (next, list) = payload
+        for (observer in list) {
+            runCatching { observer(next) }
+        }
     }
 
     private fun loadLocked(kv: KeyValueStore): List<Item> {

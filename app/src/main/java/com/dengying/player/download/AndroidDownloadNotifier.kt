@@ -16,7 +16,8 @@ internal object AndroidDownloadNotifier {
     const val CHANNEL_ID = "dengying_download"
     const val ID_PROGRESS = 1001
     const val ID_RESULT = 1002
-    private const val KEY_NOTIF_LAST = "download_notif_last_ms"
+    @Volatile
+    private var lastNotifMs: Long = 0L
 
     fun createChannel(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -41,10 +42,18 @@ internal object AndroidDownloadNotifier {
             (running.sumOf { it.progress.toDouble() } / running.size * 100).toInt()
         }
         val bytes = running.sumOf { maxOf(0L, it.bytes) }
+        val totalBps = running.sumOf { maxOf(0L, it.bytesPerSec) }
+        val speedPart = formatSpeed(totalBps)
+        val contentText = buildString {
+            append("并发 ${running.size} 集")
+            if (active > running.size) append(" / 排队 ${active - running.size}")
+            if (speedPart.isNotEmpty()) append(" · $speedPart")
+            append(" · 已下载 ${formatBytes(bytes)}")
+        }
         return NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle("正在下载 $done/${items.size} 集 · $percent%")
-            .setContentText("活跃 $active 集 · 已下载 ${formatBytes(bytes)}")
+            .setContentText(contentText)
             .setOnlyAlertOnce(true)
             .setOngoing(true)
             .setContentIntent(openDownloadsIntent(context))
@@ -71,11 +80,8 @@ internal object AndroidDownloadNotifier {
     fun notifyProgress(context: Context, items: List<DownloadCenter.Item>) {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
         val now = System.currentTimeMillis()
-        val last = context.getSharedPreferences("downloads", Context.MODE_PRIVATE)
-            .getLong(KEY_NOTIF_LAST, 0L)
-        if (now - last < 1000L) return
-        context.getSharedPreferences("downloads", Context.MODE_PRIVATE)
-            .edit().putLong(KEY_NOTIF_LAST, now).apply()
+        if (now - lastNotifMs < 1000L) return
+        lastNotifMs = now
         manager.notify(ID_PROGRESS, buildProgressNotification(context, items))
     }
 
@@ -99,5 +105,14 @@ internal object AndroidDownloadNotifier {
         bytes >= 1024L * 1024L -> "${bytes / (1024L * 1024L)} MB"
         bytes >= 1024L -> "${bytes / 1024L} KB"
         else -> "$bytes B"
+    }
+
+    private fun formatSpeed(bps: Long): String = when {
+        bps >= 1024L * 1024L -> {
+            val tenths = (bps * 10L) / (1024L * 1024L)
+            "${tenths / 10L}.${tenths % 10L} MB/s"
+        }
+        bps >= 1024L -> "${bps / 1024L} KB/s"
+        else -> ""
     }
 }

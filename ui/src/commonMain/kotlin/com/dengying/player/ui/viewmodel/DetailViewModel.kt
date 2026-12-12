@@ -212,6 +212,7 @@ class DetailViewModel(
             PlaybackProbe.note("detail-home-bridge", "hit=true source=$hitSource cache=$cacheLabel")
             curSource = hitSource
             curVodId = hit.vod_id
+            refreshDownloadsNow()
             curName = hit.vod_name
             curPic = hit.vod_pic
             curVodUri = hit.vod_uri ?: ""
@@ -774,6 +775,7 @@ class DetailViewModel(
         preResolveSlot.invalidate()
         curSource = target.sourceKey
         curVodId = target.vodId
+        refreshDownloadsNow()
         curName = target.vodName
         curVodUri = ""
         resumeEp = -1
@@ -2085,9 +2087,8 @@ class DetailViewModel(
             loadDetail()
         }
         viewModelScope.launch {
-            while (true) {
+            DownloadCenter.itemsFlow.collect {
                 refreshDownloadsNow()
-                delay(1000)
             }
         }
         viewModelScope.launch {

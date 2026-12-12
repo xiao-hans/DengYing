@@ -42,6 +42,14 @@ data class RawResponse(
 expect object HttpTransport {
 
     /**
+     * 两阶段 `streamGet` 是否在读取响应体前触发 [onResponse]，从而支持 200 响应在读流前零流量中止（用于直链升级多 Range）。
+     */
+    val supportsEarlyStreamAbort: Boolean
+
+    /** 当前平台网络栈与 I/O 线程池建议的最大并行下载连接预算。 */
+    val recommendedDownloadConnections: Int
+
+    /**
      * 发送一次 HTTP 请求并读完响应体，由各平台在后台线程执行。
      * 实现须不抛异常（网络错误折为 `status = 0`）、不跟随重定向（3xx 原样返回）、2xx 读 `inputStream` 其余读 `errorStream`、不设置 `Accept-Encoding` 以保留系统透明解压，并在结束时无条件 `disconnect()`。
      *
