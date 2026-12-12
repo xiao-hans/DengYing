@@ -10,12 +10,14 @@ import kotlinx.cinterop.plus
 import kotlinx.cinterop.pointed
 import kotlinx.cinterop.set
 import kotlinx.cinterop.toKString
+import platform.posix.EINTR
 import platform.posix.O_APPEND
 import platform.posix.O_CREAT
 import platform.posix.O_RDONLY
 import platform.posix.O_TRUNC
 import platform.posix.O_WRONLY
 import platform.posix.close
+import platform.posix.errno
 import platform.posix.lseek
 import platform.posix.SEEK_END
 import platform.posix.mkdir
@@ -25,6 +27,7 @@ import platform.posix.opendir
 import platform.posix.readdir
 import platform.posix.closedir
 import platform.posix.remove
+import platform.posix.rename as posixRename
 import platform.posix.write
 
 /**
@@ -141,31 +144,51 @@ actual object DownloadStorage {
     actual fun rename(from: String, to: String): Boolean = memScoped {
         val src = pathOf(from) ?: return@memScoped false
         val dst = pathOf(to) ?: return@memScoped false
+        if (src == dst) return@memScoped exists(from)
         val parent = dst.substringBeforeLast('/', "")
         if (parent.isNotEmpty()) ensureDir(parent)
-        if (exists(to)) remove(dst)
+        if (posixRename(src, dst) == 0) return@memScoped true
+
         val inFd = open(src, O_RDONLY)
         if (inFd < 0) return@memScoped false
         val outFd = open(dst, O_CREAT or O_WRONLY or O_TRUNC, 420.convert<UInt>())
-        if (outFd < 0) { close(inFd); return@memScoped false }
-        val ok = try {
+        if (outFd < 0) {
+            close(inFd)
+            return@memScoped false
+        }
+        val copyOk = try {
             val buf = allocArray<ByteVar>(8192)
+            var ok = true
             while (true) {
                 val n = read(inFd, buf, 8192.convert<ULong>()).convert<Int>()
-                if (n <= 0) break
+                if (n == 0) break
+                if (n < 0) {
+                    if (errno == EINTR) continue
+                    ok = false
+                    break
+                }
                 var off = 0
                 while (off < n) {
                     val w = write(outFd, buf.plus(off), (n - off).convert<ULong>()).convert<Int>()
-                    if (w <= 0) return@memScoped false
+                    if (w < 0 && errno == EINTR) continue
+                    if (w <= 0) {
+                        ok = false
+                        break
+                    }
                     off += w
                 }
+                if (!ok) break
             }
-            true
+            ok
         } finally {
             close(inFd)
             close(outFd)
         }
-        ok && remove(src) == 0
+        if (!copyOk) {
+            remove(dst)
+            return@memScoped false
+        }
+        remove(src) == 0
     }
 
     actual fun listParts(relPath: String): List<String> {
@@ -187,7 +210,10 @@ actual object DownloadStorage {
 
     actual fun exists(relPath: String): Boolean {
         val path = pathOf(relPath) ?: return false
-        return open(path, 0) >= 0
+        val fd = open(path, O_RDONLY)
+        if (fd < 0) return false
+        close(fd)
+        return true
     }
 
     actual fun delete(relPath: String): Boolean {

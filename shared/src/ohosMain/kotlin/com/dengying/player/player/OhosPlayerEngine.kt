@@ -238,11 +238,12 @@ class OhosPlayerEngine : PlayerEngine {
         videoWindow = OhosVideoSurfaceBridge.currentWindow()
         loadedUrl = url
         this.headersJson = headersJson
-        pendingSeekMs = startPositionMs
+        val safeStartMs = startPositionMs.coerceAtLeast(0L)
+        pendingSeekMs = safeStartMs
         wantPlay = false
         completedNotified = false
         durationMs = 0L
-        positionMs = startPositionMs
+        positionMs = safeStartMs
         playing = false
         state = STATE_IDLE
 
@@ -337,16 +338,19 @@ class OhosPlayerEngine : PlayerEngine {
         OH_AVPlayer_Pause(p)
     }
 
+    private fun clampSeekMs(ms: Long): Int =
+        ms.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+
     override fun seekTo(positionMs: Long) {
-        this.positionMs = positionMs
+        val targetMs = clampSeekMs(positionMs)
+        this.positionMs = targetMs.toLong()
         val p = player ?: return
         if (state == STATE_PREPARED || state == STATE_PLAYING ||
             state == STATE_PAUSED || state == STATE_COMPLETED
         ) {
-            val seconds = (positionMs / 1000L).toInt()
-            OH_AVPlayer_Seek(p, seconds, SEEK_CLOSEST)
+            OH_AVPlayer_Seek(p, targetMs, SEEK_CLOSEST)
         } else {
-            pendingSeekMs = positionMs
+            pendingSeekMs = targetMs.toLong()
         }
     }
 
@@ -563,8 +567,7 @@ class OhosPlayerEngine : PlayerEngine {
 
     private fun applyPendingSeek(p: CPointer<OH_AVPlayer>) {
         if (pendingSeekMs > 0L) {
-            OH_AVPlayer_Seek(p, (pendingSeekMs / 1000L).toInt(),
-                SEEK_CLOSEST)
+            OH_AVPlayer_Seek(p, clampSeekMs(pendingSeekMs), SEEK_CLOSEST)
             pendingSeekMs = 0L
         }
         if (speed != 1f) {
