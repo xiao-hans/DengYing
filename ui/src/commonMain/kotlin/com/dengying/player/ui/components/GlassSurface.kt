@@ -1,8 +1,8 @@
 package com.dengying.player.ui.components
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Row
@@ -16,6 +16,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -57,13 +58,9 @@ enum class GlassVariant {
 }
 
 /**
- * 全站核心表面原语（基于 `Kyant0/AndroidLiquidGlass 2.0.2`）：
+ * 全站通用的表面容器原语。
  *
- * - **`liquid = true`（且未处在被采样内容层内）**：走真实 `com.kyant.backdrop.drawBackdrop`
- *   光学管线（Vibrancy + 硬件模糊 + SDF 圆角透镜折射 + 45° 菲涅耳高光 + 环境投影）。
- * - **`liquid = false`（或在被采样内容层内）**：遵循 Apple HIG 内容层纪律，渲染为干净的
- *   分层实体卡片（浅色纯白柔影、深色黑曜抬升面 + 0.5dp 顶部微亮高光边），彻底告别旧版
- *   黑框塑料卡与深色发白问题。
+ * 当 `liquid` 为 true 且不在被采样内容层内部时启用 `drawBackdrop` 实时光学模糊与折射管线；否则渲染为按深浅主题分层的实体卡片表面。
  */
 @Composable
 fun GlassSurface(
@@ -187,7 +184,6 @@ fun GlassSurface(
             content = content,
         )
     } else {
-        // Content Layer：干净分层实体卡片（浅色纯白柔影 / 深色影院黑曜抬升面 + 顶部微亮高光边）
         val cardFill = if (fill == stdFill) Palette.CardBg else fill
         val borderColor = Palette.CardBorder
         val shadowColor = Palette.CardShadow
@@ -230,12 +226,7 @@ fun GlassSurface(
     }
 }
 
-/**
- * 现代圆角胶囊：分类标签 / 播放源切换 / 设置档位共用。
- *
- * - 选中态使用琥珀灯影柔色底 + 琥珀边框与高对比文字（`accentSelected=true`）
- *   或抬升亮面卡片，彻底告别旧版粗糙黑边框。
- */
+/** 用于分类标签、播放源切换与设置档位的圆角胶囊组件，选中态支持 `accentSelected` 高亮或抬升亮面样式。 */
 @Composable
 fun GlassChip(
     text: String,
@@ -248,51 +239,57 @@ fun GlassChip(
     val isDark = Palette.IsDark
     val accent = Palette.Brand
     val accentSoft = Palette.AccentSoft
-    val selFill = if (selected && accentSelected) accentSoft else Glass.ChipSelectedFill
-    val idleFill = Glass.ChipFill
-    val borderColor = when {
+    val targetFill = when {
+        selected && accentSelected -> accentSoft
+        selected -> Glass.ChipSelectedFill
+        quiet -> Color.Transparent
+        else -> Glass.ChipFill
+    }
+    val targetBorder = when {
         selected && accentSelected -> accent.copy(alpha = if (isDark) 0.75f else 0.65f)
         selected -> if (isDark) Color.White.copy(alpha = 0.22f) else Palette.CardBorder
+        quiet -> Color.Transparent
         else -> Palette.CardBorder
     }
+    val targetText = when {
+        selected && accentSelected -> accent
+        selected -> Palette.TextPrimary
+        quiet -> Palette.TextSecondary
+        else -> Palette.TextPrimary
+    }
+    val animFill by animateColorAsState(targetFill, DyMotion.ColorTween, label = "chipFill")
+    val animBorder by animateColorAsState(targetBorder, DyMotion.ColorTween, label = "chipBorder")
+    val animText by animateColorAsState(targetText, DyMotion.ColorTween, label = "chipText")
 
     Box(
         modifier = Modifier
             .height(if (compact) 30.dp else 34.dp)
+            .tactileClickable(pressedScale = 0.94f, haptic = true, onClick = onClick)
             .then(
-                when {
-                    selected && accentSelected -> Modifier
-                        .clip(CapsuleShape)
-                        .background(selFill, CapsuleShape)
-                        .border(1.25.dp, borderColor, CapsuleShape)
-
-                    selected -> Modifier
-                        .then(
-                            if (!isDark) {
-                                Modifier.shadow(
-                                    elevation = 3.dp,
-                                    shape = CapsuleShape,
-                                    ambientColor = Palette.CardShadow,
-                                    spotColor = Palette.CardShadow,
-                                )
-                            } else {
-                                Modifier
-                            },
-                        )
-                        .clip(CapsuleShape)
-                        .background(selFill, CapsuleShape)
-                        .border(0.75.dp, borderColor, CapsuleShape)
-
-                    quiet -> Modifier
-                        .clip(CapsuleShape)
-
-                    else -> Modifier
-                        .clip(CapsuleShape)
-                        .background(idleFill, CapsuleShape)
-                        .border(0.5.dp, borderColor, CapsuleShape)
+                if (selected && !accentSelected && !isDark) {
+                    Modifier.shadow(
+                        elevation = 3.dp,
+                        shape = CapsuleShape,
+                        ambientColor = Palette.CardShadow,
+                        spotColor = Palette.CardShadow,
+                    )
+                } else {
+                    Modifier
                 },
             )
-            .clickable(onClick = onClick)
+            .clip(CapsuleShape)
+            .background(animFill, CapsuleShape)
+            .then(
+                if (animBorder.alpha > 0.01f) {
+                    Modifier.border(
+                        width = if (selected && accentSelected) 1.25.dp else 0.75.dp,
+                        color = animBorder,
+                        shape = CapsuleShape,
+                    )
+                } else {
+                    Modifier
+                },
+            )
             .padding(horizontal = if (compact) 11.dp else 14.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -309,12 +306,7 @@ fun GlassChip(
                 text = text,
                 style = if (compact) MaterialTheme.typography.labelMedium else MaterialTheme.typography.bodySmall,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                color = when {
-                    selected && accentSelected -> accent
-                    selected -> Palette.TextPrimary
-                    quiet -> Palette.TextSecondary
-                    else -> Palette.TextPrimary
-                },
+                color = animText,
             )
         }
     }

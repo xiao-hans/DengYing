@@ -13,6 +13,9 @@ import androidx.compose.foundation.MutatorMutex
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
@@ -211,10 +214,9 @@ half4 main(float2 coord) {
 }
 
 /**
- * 弹簧阻尼拖拽物理状态机：驱动 `LiquidBottomDock`、`LiquidToggle`、`LiquidSlider` 与
- * `LiquidSegmentedControl` 的位置追踪、按压液滴膨胀和速度形变。
+ * 弹簧阻尼拖拽物理状态机，驱动液态玻璃控件的位置追踪、按压膨胀与速度形变。
  *
- * 使用 Compose 跨平台 `withFrameNanos` 作为帧时钟与速度采样时间基准，三端零平台依赖。
+ * 使用跨平台 `withFrameNanos` 作为帧时钟与速度采样基准，不依赖平台特定 API。
  */
 class DampedDragAnimation(
     private val animationScope: CoroutineScope,
@@ -228,7 +230,8 @@ class DampedDragAnimation(
     val onDrag: DampedDragAnimation.(size: IntSize, dragAmount: Offset) -> Unit,
 ) {
     private val valueAnimationSpec = spring(1f, 1000f, visibilityThreshold)
-    private val velocityAnimationSpec = spring(0.5f, 300f, visibilityThreshold * 10f)
+    private val transitionAnimationSpec = spring(0.80f, 440f, visibilityThreshold)
+    private val velocityAnimationSpec = spring(0.55f, 320f, visibilityThreshold * 10f)
     private val pressProgressAnimationSpec = spring(1f, 1000f, 0.001f)
     private val scaleXAnimationSpec = spring(0.6f, 250f, 0.001f)
     private val scaleYAnimationSpec = spring(0.7f, 250f, 0.001f)
@@ -242,6 +245,9 @@ class DampedDragAnimation(
     private val mutatorMutex = MutatorMutex()
     private val velocityTracker = VelocityTracker()
     private var lastFrameMs: Long = 0L
+
+    var isUserDragging: Boolean by mutableStateOf(false)
+        private set
 
     val value: Float get() = valueAnimation.value
     val progress: Float
@@ -258,14 +264,17 @@ class DampedDragAnimation(
     val modifier: Modifier = Modifier.pointerInput(Unit) {
         inspectDragGestures(
             onDragStart = { down ->
+                isUserDragging = true
                 onDragStarted(down.position)
                 press()
             },
             onDragEnd = {
+                isUserDragging = false
                 onDragStopped()
                 release()
             },
             onDragCancel = {
+                isUserDragging = false
                 onDragStopped()
                 release()
             },
@@ -316,17 +325,43 @@ class DampedDragAnimation(
         val target = value.coerceIn(valueRange)
         animationScope.launch {
             valueAnimation.snapTo(target)
+            if (abs(velocityAnimation.targetValue) > 0.01f) {
+                velocityAnimation.animateTo(0f, velocityAnimationSpec)
+            }
         }
     }
 
+    /** 跟手同步（如横滑 Pager）：贴合目标位置的同时把位移速度喂给液态拉伸，保持运动连贯性。 */
+    fun snapValueWithVelocity(value: Float) {
+        val target = value.coerceIn(valueRange)
+        val span = (valueRange.endInclusive - valueRange.start).coerceAtLeast(0.001f)
+        val prev = valueAnimation.value
+        val signedSpeed = ((target - prev) / span * 36f).fastCoerceIn(-6f, 6f)
+        animationScope.launch {
+            valueAnimation.snapTo(target)
+            velocityAnimation.animateTo(signedSpeed, velocityAnimationSpec)
+        }
+    }
+
+    /**
+     * 可中途打断的液态弹簧过渡：
+     * 动画播到一半被新目标抢断时保留当前位置与惯性速度顺滑转向，
+     * 同时把实时物理速度喂给拉伸通道，点击切 tab 也有水银液滴拉长回弹感。
+     */
     fun animateToValue(value: Float) {
         animationScope.launch {
             mutatorMutex.mutate {
                 press()
                 val target = value.coerceIn(valueRange)
-                launch { valueAnimation.animateTo(target, valueAnimationSpec) }
-                if (velocity != 0f) {
-                    launch { velocityAnimation.animateTo(0f, velocityAnimationSpec) }
+                val span = (valueRange.endInclusive - valueRange.start).coerceAtLeast(0.001f)
+                launch {
+                    valueAnimation.animateTo(target, transitionAnimationSpec) {
+                        val normalizedVel = (this.velocity / span).fastCoerceIn(-8f, 8f)
+                        animationScope.launch {
+                            velocityAnimation.snapTo(normalizedVel)
+                        }
+                    }
+                    velocityAnimation.animateTo(0f, velocityAnimationSpec)
                 }
                 release()
             }

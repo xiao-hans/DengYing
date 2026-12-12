@@ -35,6 +35,7 @@ import com.dengying.player.ui.components.GlassSurface
 import com.dengying.player.ui.components.LiquidGlassButton
 import com.dengying.player.ui.components.Poster
 import com.dengying.player.ui.components.ScrollEdgeScrim
+import com.dengying.player.ui.components.tactileClickable
 import com.dengying.player.ui.layout.LocalAdaptiveSpec
 import com.dengying.player.ui.navigation.Routes
 import com.dengying.player.ui.theme.Palette
@@ -60,8 +61,6 @@ fun FavoritesScreen(
         spec.contentMaxDp.dp
     }
 
-    // 【透射源】顶栏是 overlay、收藏列表是 content（兄弟层）：
-    // 列表上滑时从顶栏背后穿过，玻璃返回环与标题条透出真实封面。
     GlassPage(
         modifier = Modifier.fillMaxSize(),
         content = {
@@ -71,7 +70,6 @@ fun FavoritesScreen(
             .windowInsetsPadding(WindowInsets.statusBars),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        // 让出顶栏高度（顶栏在 overlay 层，不参与内容排版）
         Spacer(Modifier.height(56.dp))
 
         if (s.tip.isNotEmpty()) {
@@ -84,7 +82,6 @@ fun FavoritesScreen(
         }
 
         if (s.list.isEmpty()) {
-            // FR-508：区分「确无收藏」与「数据在，但由更高版本写入」
             EmptyView(s.newerNotice.ifEmpty { "还没有收藏" })
         } else {
             LazyColumn(
@@ -98,7 +95,18 @@ fun FavoritesScreen(
                     GlassSurface(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 2.dp),
+                            .padding(vertical = 2.dp)
+                            .tactileClickable(pressedScale = 0.975f) {
+                                onOpenDetail(
+                                    Routes.detail(
+                                        vodId = item.vod_id,
+                                        source = item.source,
+                                        name = item.vod_name,
+                                        pic = item.vod_pic,
+                                        vodUri = item.vod_uri ?: "",
+                                    ),
+                                )
+                            },
                         shape = RoundedCornerShape(18.dp),
                         elevation = 4.dp,
                         liquid = false,
@@ -106,17 +114,6 @@ fun FavoritesScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable {
-                                    onOpenDetail(
-                                        Routes.detail(
-                                            vodId = item.vod_id,
-                                            source = item.source,
-                                            name = item.vod_name,
-                                            pic = item.vod_pic,
-                                            vodUri = item.vod_uri ?: "",
-                                        )
-                                    )
-                                }
                                 .padding(12.dp),
                         ) {
                             Poster(
@@ -146,8 +143,8 @@ fun FavoritesScreen(
                                     style = MaterialTheme.typography.labelMedium,
                                     color = Palette.Danger,
                                     modifier = Modifier
+                                        .tactileClickable(pressedScale = 0.92f, haptic = true) { vm.remove(item) }
                                         .background(Palette.DangerSoft, CapsuleShape)
-                                        .clickable { vm.remove(item) }
                                         .padding(horizontal = 12.dp, vertical = 6.dp),
                                 )
                             }

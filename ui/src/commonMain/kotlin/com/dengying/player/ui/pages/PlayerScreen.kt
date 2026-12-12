@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.dp
 import com.dengying.player.playback.cast.CastDevice
 import com.dengying.player.ui.components.CapsuleShape
 import com.dengying.player.ui.components.InlinePlayer
+import com.dengying.player.ui.components.tactileClickable
 import com.dengying.player.ui.layout.LocalAdaptiveSpec
 import com.dengying.player.ui.platform.PlatformBackHandler
 import com.dengying.player.ui.platform.VideoSurface
@@ -213,8 +214,6 @@ fun PlayerScreen(
             )
         }
 
-        // 面板必须放在 InlinePlayer 之后：Box 里后画的在上层。
-        // 放在前面会被全屏视频层整个盖住——状态正确、日志正常，屏幕上却什么都没有。
         if (s.showCastSheet) {
             CastDeviceSheet(
                 devices = s.castDevices,
@@ -235,6 +234,7 @@ private fun ActionChip(text: String, primary: Boolean = false, onClick: () -> Un
     val fg = if (primary) Palette.OnCinemaAccent else Color.White
     Box(
         modifier = Modifier
+            .tactileClickable(pressedScale = 0.94f, haptic = true, onClick = onClick)
             .clip(CapsuleShape)
             .background(bg, CapsuleShape)
             .border(
@@ -242,7 +242,6 @@ private fun ActionChip(text: String, primary: Boolean = false, onClick: () -> Un
                 color = if (primary) Color.White.copy(alpha = 0.35f) else Color.White.copy(alpha = 0.26f),
                 shape = CapsuleShape,
             )
-            .clickable(onClick = onClick)
             .padding(horizontal = 20.dp, vertical = 10.dp),
     ) {
         Text(text = text, style = MaterialTheme.typography.bodyMedium, color = fg)
@@ -250,23 +249,9 @@ private fun ActionChip(text: String, primary: Boolean = false, onClick: () -> Un
 }
 
 /**
- * 投屏设备选择面板（FR-420）。
+ * 投屏设备选择面板，支持设备发现状态展示与设备切换。
  *
- * ## 为什么必须补这块
- *
- * `PlayerViewModel` 里 `onCastClick / onCastDeviceSelected / dismissCastSheet` 与
- * `showCastSheet / castDevices` 这套状态机一直存在，但**上游从未渲染过它** ——
- * 点「投屏」只是把状态置成"搜索中"，界面上什么都没出现，用户看到的就是"点了没反应"。
- * 没有这个面板，任何通道（Google Cast / DLNA）都不可能选中设备。
- *
- * ## 交互口径
- *
- *  - 空列表 == 正在搜索：给一句「正在搜索设备…」和同 Wi-Fi 的提示，而不是一片空白；
- *  - 空列表 + [discoveryTimedOut] == 搜完了也没结果：换成终态「未找到投屏设备」，
- *    并给出下一步动作（确认电视的投屏开关，再点「重新搜索」）。没有这一档时，
- *    「电视没开」「不在同一网络」这两种最常见的情形都只能看到一个不会自己结束的转圈文案；
- *  - 有设备：点一行即 `onCastDeviceSelected`，会话建立后由 ViewModel 关掉面板；
- *  - 右上「重新搜索」重启一轮发现；「关闭」只收起面板，不结束已建立的会话。
+ * 列表为空时显示搜索中提示，若 [discoveryTimedOut] 为真则展示未找到提示与重试引导；点击设备行触发 `onCastDeviceSelected`，右上角操作用于重新搜索，关闭面板不会中断已有投屏会话。
  */
 @Composable
 private fun CastDeviceSheet(
@@ -314,8 +299,6 @@ private fun CastDeviceSheet(
 
             if (devices.isEmpty()) {
                 Text(
-                    // 【不能永远停在「正在搜索」】超时后必须换成终态，否则用户无法区分
-                    // 「还在搜」和「这台电视根本搜不到」，只能一直盯着一个不会结束的提示。
                     text = if (discoveryTimedOut) "未找到投屏设备" else "正在搜索设备…",
                     style = MaterialTheme.typography.bodyMedium,
                     color = Color.White,

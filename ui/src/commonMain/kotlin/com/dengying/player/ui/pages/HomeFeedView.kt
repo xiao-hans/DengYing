@@ -1,10 +1,11 @@
 package com.dengying.player.ui.pages
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,35 +32,40 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.util.lerp
 import com.dengying.player.core.HOME_HOT_TITLE
 import com.dengying.player.core.HomeSection
 import com.dengying.player.core.VideoItem
 import com.dengying.player.ui.components.CapsuleShape
+import com.dengying.player.ui.components.DyMotion
 import com.dengying.player.ui.components.GlassSurface
 import com.dengying.player.ui.components.HomeFeedSkeleton
 import com.dengying.player.ui.components.Poster
+import com.dengying.player.ui.components.tactileClickable
 import com.dengying.player.ui.layout.AdaptiveSpec
 import com.dengying.player.ui.theme.Palette
 import kotlinx.coroutines.delay
+import kotlin.math.abs
 
 private const val SPLIT_GRID_COLUMNS = 2
 private const val HERO_LIMIT = 6
 
 /**
- * 首页版块 → 首屏结构。
+ * 首页版块到首屏结构的纯数据映射。
  *
- * 热播版块拆成「Banner 轮播」+「双列宫格」两段；其余版块原样作为横滑 rail。
- * 纯映射，单测直接跑（见 ui/src/commonTest/.../HomeFeedLayoutTest.kt）。
+ * 将热播版块拆分为 Banner 轮播与双列宫格，其余版块保持为横滑列表。
  */
 internal data class HomeFeedLayout(
     val hero: List<VideoItem>,
@@ -71,7 +77,6 @@ internal fun buildHomeFeedLayout(sections: List<HomeSection>): HomeFeedLayout {
     if (sections.isEmpty()) return HomeFeedLayout(emptyList(), emptyList(), emptyList())
     val hotIndex = sections.indexOfFirst { it.title == HOME_HOT_TITLE }.let { if (it >= 0) it else 0 }
     val hot = sections[hotIndex].items
-    // Banner 轮 6 张，其余进双列宫格；两者不重复。
     val hero = hot.take(HERO_LIMIT)
     val grid = hot.drop(hero.size)
     val rails = sections.filterIndexed { i, s -> i != hotIndex && s.items.isNotEmpty() }
@@ -86,11 +91,9 @@ internal fun canSplitHeroGrid(
 ): Boolean = heroWithGrid && heroCount > 0 && gridCount > 0
 
 /**
- * 推荐页新布局（对齐 AH 首页的信息层级，保留灯影的深色玻璃质感）。
+ * 推荐页内容区布局，依次渲染 Banner 轮播、热播双列宫格与分类横滑列表。
  *
- * AH 原版：顶部搜索、分类 tab、16:9 Banner、热播双列宫格、分类横滑 rail、底部 Dock。
- * 灯影 v5 已按用户要求去掉首页频道 chips，因此这里只迁移内容区：
- * Banner → 热播宫格 → 分类 rail；顶栏与 Dock 仍由 [IndexScreen] 的悬浮层负责。
+ * 顶栏与底部 Dock 由 [IndexScreen] 的悬浮层承担。
  */
 @Composable
 internal fun HomeFeedView(
@@ -99,17 +102,14 @@ internal fun HomeFeedView(
     bottomPadding: Dp,
     state: LazyListState,
     onOpen: (VideoItem) -> Unit,
-    // 大屏每行热点数（手机 2、中屏 3、平板 4）；默认值等于改前行为。
     columns: Int = 2,
-    // 超宽屏居中留白：1280dp 以外不在一条长线上排卡。
     sidePadding: Dp = 0.dp,
     contentMax: Dp = Dp.Infinity,
     heroMax: Dp = Dp.Infinity,
     railCardWidth: Dp = 112.dp,
-    // 宽屏：Banner 与热播宫格左右并排；默认竖排等于改前行为。
     heroWithGrid: Boolean = false,
 ) {
-    val layout = buildHomeFeedLayout(sections)
+    val layout = remember(sections) { buildHomeFeedLayout(sections) }
     val splitHeroGrid = canSplitHeroGrid(heroWithGrid, layout.hero.size, layout.grid.size)
     LazyColumn(
         state = state,
@@ -148,8 +148,6 @@ internal fun HomeFeedView(
             }
         } else if (layout.hero.isNotEmpty()) {
             item(key = "hero") {
-                // 超宽屏把 Hero 夹到 900dp 并居中：1280dp 全宽会让 16:9 的 Banner
-                // 高到 720dp，一屏只剩一张图。手机宽度不足 900dp，不受影响。
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                     HeroCarousel(
                         items = layout.hero,
@@ -178,7 +176,6 @@ internal fun HomeFeedView(
                             onClick = { onOpen(v) },
                         )
                     }
-                    // 末行不留半空：按整行列数补齐不可点占位的同样卡片宽度。
                     repeat(columns.coerceAtLeast(1) - row.size) {
                         Spacer(Modifier.weight(1f))
                     }
@@ -190,7 +187,6 @@ internal fun HomeFeedView(
                 SectionHeader(title = rail.title)
             }
             item(key = "rail-${rail.title}") {
-                // 无限横滑：与旧版一致取模循环，用户不会滑到尽头
                 LazyRow(
                     contentPadding = PaddingValues(horizontal = 14.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -217,7 +213,12 @@ private fun HeroCarousel(
         if (items.size <= 1) return@LaunchedEffect
         while (true) {
             delay(5_000)
-            pager.animateScrollToPage((pager.currentPage + 1) % items.size)
+            if (!pager.isScrollInProgress) {
+                pager.animateScrollToPage(
+                    page = (pager.currentPage + 1) % items.size,
+                    animationSpec = tween(durationMillis = 560, easing = DyMotion.FluidEase),
+                )
+            }
         }
     }
     Column(modifier = modifier.fillMaxWidth()) {
@@ -225,10 +226,20 @@ private fun HeroCarousel(
             state = pager,
             contentPadding = PaddingValues(0.dp),
             pageSpacing = 0.dp,
+            beyondViewportPageCount = 1,
         ) { page ->
             HeroCard(
                 v = items[page],
-                modifier = Modifier.padding(horizontal = cardPadding),
+                modifier = Modifier
+                    .padding(horizontal = cardPadding)
+                    .graphicsLayer {
+                        val pageOffset = ((pager.currentPage - page) + pager.currentPageOffsetFraction).let { abs(it) }
+                        val clamped = pageOffset.coerceIn(0f, 1f)
+                        val s = lerp(1f, 0.945f, clamped)
+                        scaleX = s
+                        scaleY = s
+                        alpha = lerp(1f, 0.82f, clamped)
+                    },
                 onClick = { onOpen(items[page]) },
             )
         }
@@ -248,18 +259,17 @@ private fun HeroCarousel(
                         animationSpec = spring(dampingRatio = 0.8f, stiffness = 420f),
                         label = "heroDotW",
                     )
+                    val dotColor by animateColorAsState(
+                        targetValue = if (active) Palette.Brand else Palette.TextSecondary.copy(alpha = 0.28f),
+                        animationSpec = DyMotion.ColorTween,
+                        label = "heroDotC",
+                    )
                     Box(
                         modifier =
                             Modifier
                                 .size(width = dotW, height = 6.dp)
                                 .clip(CapsuleShape)
-                                .background(
-                                    if (active) {
-                                        Palette.Brand
-                                    } else {
-                                        Palette.TextSecondary.copy(alpha = 0.28f)
-                                    },
-                                ),
+                                .background(dotColor),
                     )
                 }
             }
@@ -292,7 +302,7 @@ private fun HeroCard(
                     color = Color.White.copy(alpha = if (isDark) 0.16f else 0.45f),
                     shape = heroShape,
                 )
-                .clickable(onClick = onClick),
+                .tactileClickable(pressedScale = 0.975f, pressedAlpha = 0.95f, onClick = onClick),
     ) {
         Poster(
             url = landPic(v),
@@ -366,12 +376,12 @@ private fun HotGridCard(
     onClick: () -> Unit,
 ) {
     GlassSurface(
-        modifier = modifier,
+        modifier = modifier.tactileClickable(pressedScale = 0.965f, onClick = onClick),
         shape = RoundedCornerShape(16.dp),
         elevation = 6.dp,
         liquid = false,
     ) {
-        Column(modifier = Modifier.clickable(onClick = onClick)) {
+        Column {
             Box(modifier = Modifier.fillMaxWidth()) {
                 Poster(
                     url = landPic(v),
@@ -454,7 +464,7 @@ private fun RailCard(
         modifier =
             Modifier
                 .width(cardWidth)
-                .clickable(onClick = onClick),
+                .tactileClickable(pressedScale = 0.96f, onClick = onClick),
     ) {
         Box(modifier = Modifier.fillMaxWidth()) {
             Poster(

@@ -1,6 +1,5 @@
 package com.dengying.player.ui.components
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxSize
@@ -10,7 +9,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -22,66 +21,53 @@ import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberCanvasBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 
-/**
- * 「琥珀灯影」页面大气光影画布。
- *
- * - 浅色「暖玉瓷白」：暖白画布 `#F5F4F0` + 顶部极淡天光与微暖琥珀漫射，
- *   界面肉眼干净如玉，同时让悬浮液态玻璃在空白区也有真实明暗可折射。
- * - 深色「影院黑曜」：影院黑曜 `#090A0E` + 顶部极克制的影院冷蓝与灯影暖金微晕，
- *   保留剧场纵深感，不染脏黑底。
- */
-internal fun DrawScope.drawPageAtmosphere(isDark: Boolean) {
-    val w = size.width
-    val h = size.height
-    val maxDim = maxOf(w, h, 1f)
+private data class AtmosphereBrushes(
+    val base: Color,
+    val topLeft: Brush,
+    val topRight: Brush,
+    val bottom: Brush,
+)
 
-    if (isDark) {
-        drawRect(Color(0xFF090A0E))
-        // 左上：极微影院深蓝天光
-        drawRect(
-            Brush.radialGradient(
+private fun buildAtmosphereBrushes(
+    w: Float,
+    h: Float,
+    isDark: Boolean,
+    accent: Color,
+): AtmosphereBrushes {
+    val maxDim = maxOf(w, h, 1f)
+    return if (isDark) {
+        AtmosphereBrushes(
+            base = Color(0xFF090A0E),
+            topLeft = Brush.radialGradient(
                 colors = listOf(Color(0xFF1A2236).copy(alpha = 0.44f), Color.Transparent),
                 center = Offset(w * 0.12f, h * 0.04f),
                 radius = maxDim * 0.85f,
             ),
-        )
-        // 右上：极克制灯影暖琥珀微光
-        drawRect(
-            Brush.radialGradient(
-                colors = listOf(Color(0xFF3A240E).copy(alpha = 0.34f), Color.Transparent),
+            topRight = Brush.radialGradient(
+                colors = listOf(accent.copy(alpha = 0.12f), Color.Transparent),
                 center = Offset(w * 0.92f, h * 0.08f),
                 radius = maxDim * 0.72f,
             ),
-        )
-        // 底部：给底部 Dock 背后一点沉稳冷光层次
-        drawRect(
-            Brush.radialGradient(
+            bottom = Brush.radialGradient(
                 colors = listOf(Color(0xFF151926).copy(alpha = 0.42f), Color.Transparent),
                 center = Offset(w * 0.50f, h * 1.02f),
                 radius = maxDim * 0.75f,
             ),
         )
     } else {
-        drawRect(Color(0xFFF5F4F0))
-        // 左上：清晨柔光
-        drawRect(
-            Brush.radialGradient(
+        AtmosphereBrushes(
+            base = Color(0xFFF5F4F0),
+            topLeft = Brush.radialGradient(
                 colors = listOf(Color(0xFFFFFFFF).copy(alpha = 0.85f), Color.Transparent),
                 center = Offset(w * 0.10f, h * 0.02f),
                 radius = maxDim * 0.80f,
             ),
-        )
-        // 右上：极淡暖玉琥珀漫射
-        drawRect(
-            Brush.radialGradient(
-                colors = listOf(Color(0xFFEED9BC).copy(alpha = 0.24f), Color.Transparent),
+            topRight = Brush.radialGradient(
+                colors = listOf(accent.copy(alpha = 0.08f), Color.Transparent),
                 center = Offset(w * 0.94f, h * 0.06f),
                 radius = maxDim * 0.78f,
             ),
-        )
-        // 底部：极淡冷珠光给 Dock 透镜折射层次
-        drawRect(
-            Brush.radialGradient(
+            bottom = Brush.radialGradient(
                 colors = listOf(Color(0xFFDDE3EE).copy(alpha = 0.26f), Color.Transparent),
                 center = Offset(w * 0.50f, h * 1.00f),
                 radius = maxDim * 0.75f,
@@ -90,12 +76,29 @@ internal fun DrawScope.drawPageAtmosphere(isDark: Boolean) {
     }
 }
 
+internal fun DrawScope.drawPageAtmosphere(isDark: Boolean, accent: Color = Color(0xFF5EB0FF)) {
+    val b = buildAtmosphereBrushes(size.width, size.height, isDark, accent)
+    drawRect(b.base)
+    drawRect(b.topLeft)
+    drawRect(b.topRight)
+    drawRect(b.bottom)
+}
+
+private fun Modifier.cachedPageAtmosphere(isDark: Boolean, accent: Color): Modifier =
+    drawWithCache {
+        val b = buildAtmosphereBrushes(size.width, size.height, isDark, accent)
+        onDrawBehind {
+            drawRect(b.base)
+            drawRect(b.topLeft)
+            drawRect(b.topRight)
+            drawRect(b.bottom)
+        }
+    }
+
 /**
- * 液态玻璃页面骨架：**被采样内容层（`layerBackdrop`）+ 兄弟浮层（`overlay`）**。
+ * 液态玻璃页面骨架容器，由 `layerBackdrop` 录制的内容层与兄弟浮层（`overlay`）组成。
  *
- * - `content` 经 `com.kyant.backdrop.backdrops.layerBackdrop` 录制进独立图层，
- *   所有悬浮顶栏、搜索胶囊、`LiquidBottomDock`、弹窗放在兄弟 `overlay` 中实时折射背后海报与文字。
- * - `LocalGlassInSampledContent` 在 `content` 内为 `true`，确保结构上杜绝自引用递归。
+ * 缓存背景渐变并单次录制内容绘制以避免重复分配与过绘，同时在内容子树内将 `LocalGlassInSampledContent` 设为 `true` 防止自引用采样。
  */
 @Composable
 fun GlassPage(
@@ -104,17 +107,15 @@ fun GlassPage(
     overlay: @Composable BoxScope.() -> Unit,
 ) {
     val isDark = Palette.IsDark
-    val pageBackdrop = rememberLayerBackdrop {
-        drawPageAtmosphere(isDark)
-        drawContent()
-    }
+    val accent = Palette.Brand
+    val pageBackdrop = rememberLayerBackdrop()
 
     Box(modifier = modifier.fillMaxSize()) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .layerBackdrop(pageBackdrop)
-                .drawBehind { drawPageAtmosphere(isDark) },
+                .cachedPageAtmosphere(isDark, accent),
         ) {
             CompositionLocalProvider(LocalGlassInSampledContent provides true) {
                 content()
@@ -139,8 +140,9 @@ fun GlassAtmospherePage(
     content: @Composable BoxScope.() -> Unit,
 ) {
     val isDark = Palette.IsDark
+    val accent = Palette.Brand
     val canvasBackdrop = rememberCanvasBackdrop {
-        drawPageAtmosphere(isDark)
+        drawPageAtmosphere(isDark, accent)
     }
     CompositionLocalProvider(
         LocalBackdrop provides canvasBackdrop,
@@ -149,7 +151,7 @@ fun GlassAtmospherePage(
         Box(
             modifier = modifier
                 .fillMaxSize()
-                .drawBehind { drawPageAtmosphere(isDark) },
+                .cachedPageAtmosphere(isDark, accent),
             content = content,
         )
     }
@@ -159,12 +161,13 @@ fun GlassAtmospherePage(
 @Composable
 fun Modifier.glassPageBackdrop(): Modifier {
     val isDark = Palette.IsDark
-    return this.drawBehind { drawPageAtmosphere(isDark) }
+    val accent = Palette.Brand
+    return this.cachedPageAtmosphere(isDark, accent)
 }
 
 /**
  * Apple HIG Scroll Edge Effect：在悬浮顶栏/底部 Dock 边缘放置柔和渐隐薄幕，
- * 让滚动内容优雅溶入悬浮液态玻璃下方，而非生硬截断，且不画不透明实底条。
+ * 经 `drawWithCache` 缓存渐变画刷，滚动期间零每帧对象分配。
  */
 @Composable
 fun BoxScope.ScrollEdgeScrim(
@@ -173,24 +176,20 @@ fun BoxScope.ScrollEdgeScrim(
     modifier: Modifier = Modifier,
 ) {
     val bg = Palette.AppBg
-    val colors = if (top) {
-        listOf(
-            bg.copy(alpha = 0.72f),
-            bg.copy(alpha = 0.28f),
-            Color.Transparent,
-        )
-    } else {
-        listOf(
-            Color.Transparent,
-            bg.copy(alpha = 0.30f),
-            bg.copy(alpha = 0.78f),
-        )
-    }
     Box(
         modifier = modifier
             .align(if (top) Alignment.TopCenter else Alignment.BottomCenter)
             .fillMaxWidth()
             .height(height)
-            .background(Brush.verticalGradient(colors)),
+            .drawWithCache {
+                val brush = Brush.verticalGradient(
+                    if (top) {
+                        listOf(bg.copy(alpha = 0.72f), bg.copy(alpha = 0.28f), Color.Transparent)
+                    } else {
+                        listOf(Color.Transparent, bg.copy(alpha = 0.30f), bg.copy(alpha = 0.78f))
+                    },
+                )
+                onDrawBehind { drawRect(brush) }
+            },
     )
 }

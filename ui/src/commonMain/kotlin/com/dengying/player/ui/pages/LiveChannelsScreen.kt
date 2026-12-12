@@ -34,6 +34,7 @@ import com.dengying.player.ui.components.GlassBackButton
 import com.dengying.player.ui.components.GlassPage
 import com.dengying.player.ui.components.GlassSurface
 import com.dengying.player.ui.components.ScrollEdgeScrim
+import com.dengying.player.ui.components.tactileClickable
 import com.dengying.player.ui.navigation.Routes
 import com.dengying.player.ui.theme.Palette
 
@@ -108,7 +109,7 @@ private fun LiveChannelCard(channel: DirectSource, onClick: () -> Unit) {
     GlassSurface(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick),
+            .tactileClickable(pressedScale = 0.97f, haptic = true, onClick = onClick),
         shape = RoundedCornerShape(18.dp),
         elevation = 4.dp,
         liquid = false,

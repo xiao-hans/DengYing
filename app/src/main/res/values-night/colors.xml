@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 深色模式冷启窗口底色，与 ui/theme/Color.kt DarkPalette.appBg (#090A0E) 完全一致，杜绝冷启与切页闪白 -->
+    <color name="app_bg">#090A0E</color>
+</resources>

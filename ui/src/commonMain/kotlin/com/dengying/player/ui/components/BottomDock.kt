@@ -4,6 +4,7 @@
 
 package com.dengying.player.ui.components
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.EaseOut
 import androidx.compose.animation.core.spring
@@ -31,6 +32,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -41,6 +43,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -64,7 +67,6 @@ import com.kyant.backdrop.highlight.Highlight
 import com.kyant.backdrop.highlight.HighlightStyle
 import com.kyant.backdrop.shadow.InnerShadow
 import com.kyant.backdrop.shadow.Shadow
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.sign
@@ -75,16 +77,128 @@ data class DockSpec(
     val icon: DyIcon,
 )
 
+internal enum class DockLensActionType { NONE, SNAP, ANIMATE }
+
+internal data class DockLensAction(
+    val type: DockLensActionType,
+    val target: Float = 0f,
+) {
+    companion object {
+        val None = DockLensAction(DockLensActionType.NONE)
+        fun snap(target: Float) = DockLensAction(DockLensActionType.SNAP, target)
+        fun animate(target: Float) = DockLensAction(DockLensActionType.ANIMATE, target)
+    }
+}
+
+private data class DockSyncSnapshot(
+    val selectedIndex: Int,
+    val pagerPosition: Float?,
+    val isPagerScrolling: Boolean,
+    val isPagerUserDragging: Boolean,
+    val isDockDragging: Boolean,
+)
+
 /**
- * 底部液态玻璃悬浮 Dock（源自 `Kyant0/AndroidLiquidGlass 2.0.2` `LiquidBottomTabs`）：
+ * 管理底部 Dock 液态透镜与外部 Pager 之间的同步状态。
  *
- * - 外壳采用真实 `drawBackdrop`（Vibrancy + 硬件模糊 + SDF 透镜折射 + 45° 菲涅耳高光），
- *   实时透射背后滚动的海报流；
- * - 活跃指示器采用双层 `CombinedBackdrop(pageBackdrop, tabsBackdrop)` 悬浮液态透镜：
- *   支持点击直达与手指横滑拖选，拖拽瞬间透镜微胀并开启色散折射（Chromatic Aberration）与
- *   速度形变（Velocity Squash/Stretch），把底部图标放大并染上「琥珀灯影」强调色；
- * - 平板端限宽 420dp 居中悬浮，避免被宽屏拉成扁横幅；
- * - 保留鸿蒙安全导航栏高度上限（≤56dp）。
+ * 触发 [onDockSelect] 后锁定 [pendingDockTarget] 避免与程序化切页抢控；仅在用户手指横滑（[isPagerUserDragging]）及后续惯性滑动期间开启 1:1 跟手追踪，并实时读取当前 `selectedIndex`。
+ */
+internal class DockLensSyncTracker(
+    initialIndex: Int,
+    tabsCount: Int,
+) {
+    private val maxIndex: Int = (tabsCount - 1).coerceAtLeast(0)
+    private var lastSelectedIndex: Int = initialIndex.coerceIn(0, maxIndex)
+    private var pendingDockTarget: Int? = null
+    private var trackingPagerGesture: Boolean = false
+    private var wasPagerScrolling: Boolean = false
+
+    fun onDockDragStart() {
+        trackingPagerGesture = false
+        pendingDockTarget = null
+    }
+
+    fun onDockSelect(index: Int) {
+        val clamped = index.coerceIn(0, maxIndex)
+        trackingPagerGesture = false
+        pendingDockTarget = if (clamped == lastSelectedIndex) null else clamped
+    }
+
+    fun step(
+        selectedIndex: Int,
+        pagerPosition: Float?,
+        isPagerScrolling: Boolean,
+        isPagerUserDragging: Boolean,
+        isDockDragging: Boolean,
+        currentLensTarget: Float,
+    ): DockLensAction {
+        val clampedSelected = selectedIndex.coerceIn(0, maxIndex)
+        val selectedChanged = clampedSelected != lastSelectedIndex
+        lastSelectedIndex = clampedSelected
+
+        val scrollJustEnded = wasPagerScrolling && !isPagerScrolling
+        wasPagerScrolling = isPagerScrolling
+
+        if (isDockDragging) {
+            trackingPagerGesture = false
+            pendingDockTarget = null
+            return DockLensAction.None
+        }
+
+        if (isPagerUserDragging && pagerPosition != null) {
+            trackingPagerGesture = true
+            pendingDockTarget = null
+            return DockLensAction.snap(pagerPosition.coerceIn(0f, maxIndex.toFloat()))
+        }
+
+        if (trackingPagerGesture && isPagerScrolling && pagerPosition != null) {
+            return DockLensAction.snap(pagerPosition.coerceIn(0f, maxIndex.toFloat()))
+        }
+
+        val pending = pendingDockTarget
+        if (pending != null) {
+            if (clampedSelected == pending) {
+                pendingDockTarget = null
+            }
+            return DockLensAction.None
+        }
+
+        if (scrollJustEnded) {
+            val wasTracking = trackingPagerGesture
+            trackingPagerGesture = false
+            val target = clampedSelected.toFloat()
+            val delta = abs(currentLensTarget - target)
+            return when {
+                delta <= 0.001f -> DockLensAction.None
+                wasTracking && delta <= 0.08f -> DockLensAction.snap(target)
+                else -> DockLensAction.animate(target)
+            }
+        }
+
+        if (selectedChanged && !trackingPagerGesture) {
+            val target = clampedSelected.toFloat()
+            if (abs(currentLensTarget - target) > 0.01f) {
+                return DockLensAction.animate(target)
+            }
+        }
+
+        if (!isPagerScrolling && trackingPagerGesture) {
+            trackingPagerGesture = false
+            val target = clampedSelected.toFloat()
+            val delta = abs(currentLensTarget - target)
+            if (delta > 0.001f) {
+                return if (delta <= 0.08f) DockLensAction.snap(target) else DockLensAction.animate(target)
+            }
+        }
+
+        return DockLensAction.None
+    }
+}
+
+/**
+ * 渲染底部液态玻璃悬浮导航栏。
+ *
+ * 外壳使用 `drawBackdrop` 透射背后内容，活跃指示器采用双层 `CombinedBackdrop` 悬浮透镜并支持点击与横滑拖选，兼顾平板 420dp 限宽与安全导航栏高度上限（≤56dp）。
  */
 @Composable
 fun BottomDock(
@@ -92,17 +206,24 @@ fun BottomDock(
     selectedKey: String,
     onSelect: (DockSpec) -> Unit,
     modifier: Modifier = Modifier,
+    /** 可选：Pager 实时浮点页码（`currentPage + currentPageOffsetFraction`），横滑时让透镜 1:1 跟手滑行。 */
+    pagerPosition: (() -> Float)? = null,
+    /** 可选：Pager 当前是否处于滚动或惯性滑停中（`pagerState.isScrollInProgress`）。 */
+    isPagerScrolling: (() -> Boolean)? = null,
+    /** 可选：Pager 当前是否正由用户手指拖拽（`pagerState.interactionSource.collectIsDraggedAsState()`）。 */
+    isPagerUserDragging: (() -> Boolean)? = null,
 ) {
     if (items.isEmpty()) return
 
     val density = LocalDensity.current
+    val haptics = LocalHapticFeedback.current
     val navBottom = WindowInsets.navigationBars.getBottom(density)
         .let { with(density) { it.toDp() } }
         .coerceAtMost(56.dp)
 
     val isDark = Palette.IsDark
     val accentColor = Palette.Brand
-    val containerColor = Glass.RegularSurface
+    val containerColor = Glass.RegularSurface.let { it.copy(alpha = it.alpha * 0.86f) }
     val lensRestColor = Glass.LensRestSurface
     val highlightColor = Glass.HighlightColor
     val shadowColor = Glass.AmbientShadow
@@ -113,6 +234,12 @@ fun BottomDock(
     val tabsBackdrop = rememberLayerBackdrop()
     val tabsCount = items.size
     val selectedIndex = items.indexOfFirst { it.key == selectedKey }.coerceIn(0, tabsCount - 1)
+    val latestItems by rememberUpdatedState(items)
+    val latestOnSelect by rememberUpdatedState(onSelect)
+    val latestSelectedIndex by rememberUpdatedState(selectedIndex)
+    val latestPagerPosition by rememberUpdatedState(pagerPosition)
+    val latestIsPagerScrolling by rememberUpdatedState(isPagerScrolling)
+    val latestIsPagerUserDragging by rememberUpdatedState(isPagerUserDragging)
 
     Box(
         modifier = modifier
@@ -144,29 +271,44 @@ fun BottomDock(
 
             val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
             val animationScope = rememberCoroutineScope()
-            var currentIndex by remember { mutableIntStateOf(selectedIndex) }
+            var lastHapticIndex by remember { mutableIntStateOf(selectedIndex) }
+            val syncTracker = remember(tabsCount) {
+                DockLensSyncTracker(initialIndex = selectedIndex, tabsCount = tabsCount)
+            }
 
-            val dampedDragAnimation = remember(animationScope, tabsCount, tabWidthPx, isLtr) {
+            val dampedDragAnimation = remember(animationScope, tabsCount, tabWidthPx, isLtr, syncTracker) {
                 DampedDragAnimation(
                     animationScope = animationScope,
-                    initialValue = selectedIndex.toFloat(),
+                    initialValue = latestSelectedIndex.toFloat(),
                     valueRange = 0f..(tabsCount - 1).toFloat(),
                     visibilityThreshold = 0.001f,
                     initialScale = 1f,
                     pressedScale = 1.18f,
-                    onDragStarted = {},
+                    onDragStarted = {
+                        syncTracker.onDockDragStart()
+                        lastHapticIndex = targetValue.fastRoundToInt().fastCoerceIn(0, tabsCount - 1)
+                        haptics.tick()
+                    },
                     onDragStopped = {
-                        val targetIndex = targetValue.fastRoundToInt().fastCoerceIn(0, tabsCount - 1)
-                        currentIndex = targetIndex
+                        val currentItems = latestItems
+                        val targetIndex = targetValue.fastRoundToInt().fastCoerceIn(0, currentItems.lastIndex)
+                        val changed = latestSelectedIndex != targetIndex
+                        syncTracker.onDockSelect(targetIndex)
                         animateToValue(targetIndex.toFloat())
-                        onSelect(items[targetIndex])
+                        if (changed) haptics.tick()
+                        latestOnSelect(currentItems[targetIndex])
                         animationScope.launch {
-                            offsetAnimation.animateTo(0f, spring(1f, 300f, 0.5f))
+                            offsetAnimation.animateTo(0f, spring(0.84f, 360f, 0.5f))
                         }
                     },
                     onDrag = { _, dragAmount ->
                         val next = (targetValue + dragAmount.x / tabWidthPx * if (isLtr) 1f else -1f)
                             .fastCoerceIn(0f, (tabsCount - 1).toFloat())
+                        val hovered = next.fastRoundToInt().fastCoerceIn(0, tabsCount - 1)
+                        if (hovered != lastHapticIndex) {
+                            lastHapticIndex = hovered
+                            haptics.tick()
+                        }
                         updateValue(next)
                         animationScope.launch {
                             offsetAnimation.snapTo(offsetAnimation.value + dragAmount.x)
@@ -175,21 +317,37 @@ fun BottomDock(
                 )
             }
 
-            // 外部切页（如 Pager 横滑）同步驱动液态透镜位置
-            LaunchedEffect(selectedIndex) {
-                if (currentIndex != selectedIndex) {
-                    currentIndex = selectedIndex
-                    dampedDragAnimation.animateToValue(selectedIndex.toFloat())
-                }
-            }
-
-            // 同步微调：若外部快速连续切页，确保透镜落回目标索引
-            LaunchedEffect(dampedDragAnimation) {
-                snapshotFlow { selectedIndex }.collectLatest { idx ->
-                    if (abs(dampedDragAnimation.targetValue - idx.toFloat()) > 0.01f &&
-                        dampedDragAnimation.pressProgress < 0.05f
-                    ) {
-                        dampedDragAnimation.animateToValue(idx.toFloat())
+            LaunchedEffect(dampedDragAnimation, syncTracker) {
+                snapshotFlow {
+                    val scrolling = latestIsPagerScrolling?.invoke() ?: false
+                    val userDragging = latestIsPagerUserDragging?.invoke() ?: false
+                    val pos = if (scrolling || userDragging) latestPagerPosition?.invoke() else null
+                    DockSyncSnapshot(
+                        selectedIndex = latestSelectedIndex,
+                        pagerPosition = pos,
+                        isPagerScrolling = scrolling,
+                        isPagerUserDragging = userDragging,
+                        isDockDragging = dampedDragAnimation.isUserDragging,
+                    )
+                }.collect { snap ->
+                    val action = syncTracker.step(
+                        selectedIndex = snap.selectedIndex,
+                        pagerPosition = snap.pagerPosition,
+                        isPagerScrolling = snap.isPagerScrolling,
+                        isPagerUserDragging = snap.isPagerUserDragging,
+                        isDockDragging = snap.isDockDragging,
+                        currentLensTarget = dampedDragAnimation.targetValue,
+                    )
+                    when (action.type) {
+                        DockLensActionType.NONE -> Unit
+                        DockLensActionType.SNAP -> {
+                            if (snap.isPagerUserDragging || snap.isPagerScrolling) {
+                                dampedDragAnimation.snapValueWithVelocity(action.target)
+                            } else {
+                                dampedDragAnimation.snapValue(action.target)
+                            }
+                        }
+                        DockLensActionType.ANIMATE -> dampedDragAnimation.animateToValue(action.target)
                     }
                 }
             }
@@ -207,7 +365,6 @@ fun BottomDock(
                 )
             }
 
-            // ---- 第 1 层：液态玻璃底座 + 常规图标/标签 ----
             Row(
                 modifier = Modifier
                     .graphicsLayer { translationX = panelOffset }
@@ -217,7 +374,7 @@ fun BottomDock(
                         effects = {
                             if (hasPageBackdrop) {
                                 vibrancy()
-                                blur(8f.dp.toPx())
+                                blur(3.5f.dp.toPx())
                                 lens(20f.dp.toPx(), 24f.dp.toPx(), depthEffect = true)
                             }
                         },
@@ -256,9 +413,14 @@ fun BottomDock(
             ) {
                 items.forEachIndexed { index, item ->
                     val isSelected = index == selectedIndex
+                    val tabTint by animateColorAsState(
+                        targetValue = if (isSelected) accentColor else inactiveTint,
+                        animationSpec = DyMotion.ColorTween,
+                        label = "dockTabTint",
+                    )
                     DockTabCell(
                         item = item,
-                        tint = if (isSelected) accentColor else inactiveTint,
+                        tint = tabTint,
                         bold = isSelected,
                         scale = { 1f },
                         modifier = Modifier
@@ -269,15 +431,15 @@ fun BottomDock(
                                 indication = null,
                                 role = Role.Tab,
                             ) {
-                                currentIndex = index
+                                if (latestSelectedIndex != index) haptics.tick()
+                                syncTracker.onDockSelect(index)
                                 dampedDragAnimation.animateToValue(index.toFloat())
-                                onSelect(item)
+                                latestOnSelect(item)
                             },
                     )
                 }
             }
 
-            // ---- 第 2 层：不可见的琥珀强调色采样源（供上方透镜实时折射放大） ----
             Row(
                 modifier = Modifier
                     .clearAndSetSemantics {}
@@ -291,7 +453,7 @@ fun BottomDock(
                             if (hasPageBackdrop) {
                                 val progress = dampedDragAnimation.pressProgress
                                 vibrancy()
-                                blur(8f.dp.toPx())
+                                blur(3.5f.dp.toPx())
                                 lens(
                                     20f.dp.toPx() * progress,
                                     22f.dp.toPx() * progress,
@@ -324,7 +486,6 @@ fun BottomDock(
                 }
             }
 
-            // ---- 第 3 层：可拖拽悬浮液态折射透镜（CombinedBackdrop + 色散 + 速度形变） ----
             Box(
                 modifier = Modifier
                     .padding(horizontal = 4.dp)
@@ -377,9 +538,9 @@ fun BottomDock(
                         layerBlock = {
                             scaleX = dampedDragAnimation.scaleX
                             scaleY = dampedDragAnimation.scaleY
-                            val velocity = dampedDragAnimation.velocity / 10f
-                            scaleX /= 1f - (velocity * 0.75f).fastCoerceIn(-0.2f, 0.2f)
-                            scaleY *= 1f - (velocity * 0.25f).fastCoerceIn(-0.2f, 0.2f)
+                            val stretch = (abs(dampedDragAnimation.velocity) / 11f).fastCoerceIn(0f, 0.22f)
+                            scaleX /= 1f - stretch
+                            scaleY *= 1f - stretch * 0.34f
                         },
                         onDrawSurface = {
                             val progress = dampedDragAnimation.pressProgress

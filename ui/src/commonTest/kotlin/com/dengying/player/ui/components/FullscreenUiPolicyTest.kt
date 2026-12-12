@@ -38,7 +38,6 @@ class FullscreenUiPolicyTest {
         assertEquals(false to false, toggleZoomSheet(true, false))
         assertEquals(false to true, toggleSpeedSheet(false, true))
         assertEquals(false to false, toggleSpeedSheet(true, true))
-        // 互斥：打开一个必须关掉另一个
         val (zoom, speed) = toggleZoomSheet(false, true)
         assertTrue(zoom)
         assertFalse(speed)
@@ -57,7 +56,6 @@ class FullscreenUiPolicyTest {
         val zoom = resolveSurfaceTap(zoomOpen = true, speedOpen = false)
         assertFalse(zoom.zoomOpen)
         assertFalse(zoom.speedOpen)
-        // docs/17 §9.1：关下拉的同时收起上下栏，不是"保持原样"
         assertEquals(ControlsAction.Hide, zoom.controls)
 
         val speed = resolveSurfaceTap(zoomOpen = false, speedOpen = true)
@@ -95,8 +93,6 @@ class FullscreenUiPolicyTest {
         val first = posterFallbackColors("庆余年")
         assertEquals(first, posterFallbackColors("庆余年"))
         assertTrue(first.first != 0xFF808080L)
-        // 【不透明】Compose 的 Color(Long) 取低 32 位；alpha 必须落在 24..31 位，
-        // 否则兜底渐变会变全透明，卡片显示成白板（2026-11-21 真机回归）。
         assertEquals(0xFFL, (first.first ushr 24) and 0xFFL)
         assertEquals(0xFFL, (first.second ushr 24) and 0xFFL)
         assertTrue(first.first != first.second)
@@ -112,7 +108,6 @@ class FullscreenUiPolicyTest {
 
     @Test
     fun `loading overlay hides once live stream is playing despite unknown duration`() {
-        // 直播起播后 duration 为 0，不转圈；缓冲中或尚未开播才转圈
         assertFalse(
             shouldShowLoadingOverlay(
                 buffering = false,
@@ -141,7 +136,6 @@ class FullscreenUiPolicyTest {
             )
         )
 
-        // 点播：未拿到时长或正在解析时显示，拿到时长且暂停时不显示
         assertTrue(
             shouldShowLoadingOverlay(
                 buffering = false,
@@ -160,5 +154,40 @@ class FullscreenUiPolicyTest {
                 status = "",
             )
         )
+    }
+
+    @Test
+    fun `double tap splits video surface into rewind, play-pause, and forward zones`() {
+        assertEquals(DoubleTapZone.Rewind, resolveDoubleTapZone(tapX = 100f, viewWidth = 1000f))
+        assertEquals(DoubleTapZone.Rewind, resolveDoubleTapZone(tapX = 299f, viewWidth = 1000f))
+        assertEquals(DoubleTapZone.TogglePlay, resolveDoubleTapZone(tapX = 300f, viewWidth = 1000f))
+        assertEquals(DoubleTapZone.TogglePlay, resolveDoubleTapZone(tapX = 500f, viewWidth = 1000f))
+        assertEquals(DoubleTapZone.TogglePlay, resolveDoubleTapZone(tapX = 700f, viewWidth = 1000f))
+        assertEquals(DoubleTapZone.Forward, resolveDoubleTapZone(tapX = 701f, viewWidth = 1000f))
+        assertEquals(DoubleTapZone.Forward, resolveDoubleTapZone(tapX = 980f, viewWidth = 1000f))
+        assertEquals(DoubleTapZone.TogglePlay, resolveDoubleTapZone(tapX = 100f, viewWidth = 0f))
+    }
+
+    @Test
+    fun `double tap seek clamps safely within duration bounds`() {
+        assertEquals(30_000L, computeDoubleTapSeekTarget(baseMs = 20_000L, deltaMs = 10_000L, totalMs = 120_000L))
+        assertEquals(120_000L, computeDoubleTapSeekTarget(baseMs = 115_000L, deltaMs = 10_000L, totalMs = 120_000L))
+        assertEquals(0L, computeDoubleTapSeekTarget(baseMs = 4_000L, deltaMs = -10_000L, totalMs = 120_000L))
+    }
+
+    @Test
+    fun `swipe dismiss respects distance threshold, flick velocity, and reverse cancel`() {
+        assertTrue(shouldDismissSwipe(dragOffsetPx = 110f, velocityPxPerSec = 0f, containerSizePx = 300f))
+        assertTrue(shouldDismissSwipe(dragOffsetPx = 36f, velocityPxPerSec = 820f, containerSizePx = 300f))
+        assertFalse(shouldDismissSwipe(dragOffsetPx = 70f, velocityPxPerSec = 100f, containerSizePx = 300f))
+        assertFalse(shouldDismissSwipe(dragOffsetPx = 160f, velocityPxPerSec = -480f, containerSizePx = 300f))
+    }
+
+    @Test
+    fun `nav sheet role keeps foreground sheet and background depth invariant across push and pop`() {
+        assertEquals(NavSheetRole.ForegroundSheet, resolveNavSheetRole(isCurrentEntry = true, isPop = false))
+        assertEquals(NavSheetRole.BackgroundDepth, resolveNavSheetRole(isCurrentEntry = false, isPop = false))
+        assertEquals(NavSheetRole.ForegroundSheet, resolveNavSheetRole(isCurrentEntry = false, isPop = true))
+        assertEquals(NavSheetRole.BackgroundDepth, resolveNavSheetRole(isCurrentEntry = true, isPop = true))
     }
 }

@@ -1,5 +1,7 @@
 package com.dengying.player.ui.theme
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.IndicationNodeFactory
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -22,6 +24,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import com.dengying.player.platform.KeyValueStore
+import com.dengying.player.ui.components.DyMotion
 
 /**
  * 全局关闭默认灰色按压波纹：液态控件由 `InteractiveHighlight` 触控高光与弹性缩放承担交互反馈。
@@ -119,61 +122,51 @@ private fun darkColors(p: PaletteScheme) = darkColorScheme(
 )
 
 private val AppTypography = Typography(
-    // 大标题 / 独立页头（我的 / 弹窗大标题）
     headlineSmall = TextStyle(
         fontSize = 24.sp,
         fontWeight = FontWeight.Bold,
         lineHeight = 31.sp,
         letterSpacing = (-0.3).sp,
     ),
-    // 品牌字 / Hero 标题
     titleLarge = TextStyle(
         fontSize = 20.sp,
         fontWeight = FontWeight.Bold,
         lineHeight = 27.sp,
         letterSpacing = (-0.2).sp,
     ),
-    // 页面标题 / 版块标题
     titleMedium = TextStyle(
         fontSize = 18.sp,
         fontWeight = FontWeight.SemiBold,
         lineHeight = 24.sp,
         letterSpacing = (-0.15).sp,
     ),
-    // 详情页片名 / 小节标题
     titleSmall = TextStyle(
         fontSize = 17.sp,
         fontWeight = FontWeight.SemiBold,
         lineHeight = 23.sp,
     ),
-    // 列表条目主标题 / 按钮文字
     bodyLarge = TextStyle(
         fontSize = 15.sp,
         fontWeight = FontWeight.Medium,
         lineHeight = 21.sp,
     ),
-    // 常规正文
     bodyMedium = TextStyle(
         fontSize = 14.sp,
         lineHeight = 20.sp,
     ),
-    // 次要正文 / 卡片片名
     bodySmall = TextStyle(
         fontSize = 13.sp,
         lineHeight = 18.sp,
     ),
-    // 醒目标签 / 按钮小字
     labelLarge = TextStyle(
         fontSize = 13.sp,
         fontWeight = FontWeight.Medium,
         lineHeight = 17.sp,
     ),
-    // 元信息（年份、来源、时长）
     labelMedium = TextStyle(
         fontSize = 12.sp,
         lineHeight = 16.sp,
     ),
-    // 最小角标（≥11sp，符合 HIG 可读底线）
     labelSmall = TextStyle(
         fontSize = 11.sp,
         lineHeight = 15.sp,
@@ -190,8 +183,40 @@ fun DengYingTheme(
     accent: ThemeAccent = ThemePrefs.accent,
     content: @Composable () -> Unit,
 ) {
-    val palette = if (darkTheme) darkPaletteFor(accent) else lightPaletteFor(accent)
-    val glass = if (darkTheme) darkGlassFor(accent) else lightGlassFor(accent)
+    val targetPalette = if (darkTheme) darkPaletteFor(accent) else lightPaletteFor(accent)
+    val targetGlass = if (darkTheme) darkGlassFor(accent) else lightGlassFor(accent)
+    val spec = tween<androidx.compose.ui.graphics.Color>(durationMillis = 240, easing = DyMotion.FluidEase)
+
+    val brand by animateColorAsState(targetPalette.brand, spec, label = "themeBrand")
+    val onBrand by animateColorAsState(targetPalette.onBrand, spec, label = "themeOnBrand")
+    val brandSecondary by animateColorAsState(targetPalette.brandSecondary, spec, label = "themeBrandSec")
+    val accentSoft by animateColorAsState(targetPalette.accentSoft, spec, label = "themeAccentSoft")
+    val cinemaAccent by animateColorAsState(targetPalette.cinemaAccent, spec, label = "themeCinema")
+    val appBg by animateColorAsState(targetPalette.appBg, spec, label = "themeAppBg")
+    val cardBg by animateColorAsState(targetPalette.cardBg, spec, label = "themeCardBg")
+    val searchBg by animateColorAsState(targetPalette.searchBg, spec, label = "themeSearchBg")
+    val textPrimary by animateColorAsState(targetPalette.textPrimary, spec, label = "themeTextPri")
+    val textSecondary by animateColorAsState(targetPalette.textSecondary, spec, label = "themeTextSec")
+    val divider by animateColorAsState(targetPalette.divider, spec, label = "themeDivider")
+
+    val palette = targetPalette.copy(
+        brand = brand,
+        onBrand = onBrand,
+        brandSecondary = brandSecondary,
+        accentSoft = accentSoft,
+        cinemaAccent = cinemaAccent,
+        appBg = appBg,
+        cardBg = cardBg,
+        searchBg = searchBg,
+        textPrimary = textPrimary,
+        textSecondary = textSecondary,
+        divider = divider,
+    )
+    val glass = targetGlass.copy(
+        actionFill = brand,
+        actionText = onBrand,
+    )
+
     CompositionLocalProvider(
         LocalPalette provides palette,
         LocalGlassScheme provides glass,
