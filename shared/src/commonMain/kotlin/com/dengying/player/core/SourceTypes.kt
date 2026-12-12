@@ -1,16 +1,6 @@
 package com.dengying.player.core
 
-
-/**
- * 协议类型与内部结果 DTO —— 源接入层内部使用
- *
- * 归属：本文件是纯类型 + 纯常量，不导入网络/UI 层。
- *
- * 【与鸿蒙版的差异】`FetchResult.ok` 在 ArkTS 里保留为 `@deprecated` 派生字段。
- * Kotlin 侧**直接删除**它——理由是该字段的全部价值是"兼容尚未迁移的调用点"，
- * 而 Kotlin 版是一次新写，没有历史调用点需要兼容。保留一个与 outcome 可能失配的
- * 派生字段，只会让新代码有踩坑的机会。判 `outcome` 是唯一入口。
- */
+/** 源接入层内部使用的协议枚举与结果传输模型定义，不依赖网络或界面层。 */
 enum class SourceProtocol {
     /** 苹果CMS/海洋CMS 标准 provide/vod */
     Cms,
@@ -59,11 +49,7 @@ data class SourceCaps(
     val detail: Boolean,
     /** 播放地址是 token，必须经适配器二次换取（`direct == false` 的语义来源） */
     val token: Boolean,
-    /**
-     * 支持服务端编排首页（jsondata 类接口：导航 tab + 版块流）。
-     * 目前仅 tv189 有此能力（2026-11-08 实测打通）；默认 false，
-     * 既有构造点全部免改。
-     */
+    /** 是否支持服务端编排首页（含导航标签与版块流），默认 `false`。 */
     val home: Boolean = false,
 )
 
@@ -82,12 +68,7 @@ val CAPS_WEB = SourceCaps(search = true, category = false, detail = true, token 
 /** XPTV 站点（分类 + 搜索 + 详情 + token 换链） */
 val CAPS_XPTV = SourceCaps(search = true, category = true, detail = true, token = true)
 
-/**
- * 单次源请求的内部结果。
- *
- * **`outcome` 是权威字段**（四态，FR-108）：它区分「请求成功但无数据」与「请求失败」——
- * 这两者的处置完全不同（前者不触发故障转移、不扣健康分）。
- */
+/** 单次源请求的内部返回结果，以 [outcome] 区分正常无数据与请求或解析失败。 */
 data class FetchResult(
     /** 四态判定结果——**权威** */
     val outcome: RequestOutcome,
@@ -118,8 +99,6 @@ data class PlayResolveResult(
     val previewOnly: Boolean = false,
 )
 
-// ---------------- HTML 抓取规则 ----------------
-
 /** HTML 抓取：搜索请求形态 */
 data class WebSearchRule(
     /** 'GET' | 'POST' */
@@ -137,12 +116,9 @@ data class WebSearchRule(
 )
 
 /**
- * 条目 id 提取方式。
+ * 网页条目标识符（ID）的提取模式。
  *
- * `TrailingNumber`：取链接里最后一段连续数字（`/view/13691.html` -> 13691）。
- * `SlugHash`：链接里没有数字尾时，对整条链接做稳定哈希（`/play/ch2mo68f3`）。
- *   id 只用于本地收藏 / 历史 / 进度的键，不与线上接口交互，故哈希可接受；
- *   **哈希算法一旦上线就不能改**，否则老用户的收藏会全部失联。
+ * `TrailingNumber` 提取链接末尾数字，`SlugHash` 对整条链接计算稳定哈希；本地收藏与历史依赖该值，哈希算法不可变更。
  */
 enum class WebIdMode {
     TrailingNumber,
@@ -187,21 +163,14 @@ data class WebPlayRule(
     val mediaUrlTemplate: String,
     /** 播放请求头（{page} 占位 = 播放器页地址） */
     val headers: Map<String, String>,
-    /**
-     * 两步换链：非空时，`mediaUrlTemplate` 构造出的地址返回的是 **JSON**
-     * （该字段的值才是最终媒体地址，奇优改版后 `/player/api.php` 的
-     * `{"code":200,"type":"m3m8","url":"…m3u8"}` 形态）；适配器会再抓一次该
-     * JSON 并提取本字段。为空（旧站直出字节流）时构造地址即媒体地址。
-     */
+    /** 两步换链时用于从 JSON 响应中提取最终媒体地址的键名；为 `null` 时表示 `mediaUrlTemplate` 直接指向媒体流。 */
     val jsonUrlKey: String? = null,
 )
 
 /**
- * HTML 抓取：签名换链型播放链（两个BT 的 `/video/play` 形态）。
+ * HTML 抓取源的签名换链播放规则。
  *
- * 与 [WebPlayRule] 的区别：没有 iframe、没有播放器页常量，而是
- * 「播放页 -> 取 userlink 与本集 dataid -> 按站点算法签名 -> 请求换链接口 -> 取媒体地址」。
- * 签名算法本身不放进规则（它是代码，不是数据），规则只描述**怎么取值**与**调哪个接口**。
+ * 与 [WebPlayRule] 不同，本规则从播放页提取 `userlink` 与剧集 `dataid`，经站点算法签名后请求换链接口获取媒体地址。
  */
 data class WebTokenPlayRule(
     /** 播放页里 userlink 的正则（1 组）。该值每次请求都变，必须现取，不能缓存 */
@@ -241,28 +210,17 @@ data class WebRule(
     /** 播放页媒体地址白名单关键字（嗅探兜底） */
     val sniff: List<String>,
     /**
-     * 可选：详情页的「季 / 列表容器」切分正则（至少 1 个捕获组）。
+     * 可选的详情页剧集列表容器切分正则（至少包含 1 个捕获组）。
      *
-     * 非空时，每个匹配项独立抽取剧集并成为一条线路（线路名按序号回填），
-     * 用于「多个容器被合并成一条线」的站点（农民影视的
-     * `//div[@class="numList"]/ul` 就是这种形态）。为空时走原有分支
-     * （面板型 / 无面板型）。
+     * 非空时对每个匹配容器单独抽取剧集并生成独立线路（按序号命名），为空时走常规面板或无面板抽取逻辑。
      */
     val seasonListPattern: String = "",
-    /**
-     * 剧集抽取后是否倒序。
-     *
-     * 对应 AH 规则里的「逆转选集 = true」：部分站点把第 1 集放在页面末尾，
-     * 不倒序会让用户从结尾开始看。
-     */
+    /** 剧集抽取后是否反转顺序，用于将页面末尾起排的第 1 集还原为正序。 */
     val reverseEpisodes: Boolean = false,
     /**
-     * 播放页是 macCMS 模板：从 `var player_aaaa={…}` 提取媒体地址（农民影视
-     * nmystv 形态）。解码走 macCMS 明文级 `encrypt` 语义（0/1/2，复用
-     * `Ap2233PlayPageParser`）；解出**非 http 开头**的地址（相对令牌，如
-     * nmdvd 线的 `nm-xxx`）视为该线不可播，回落嗅探兜底。
+     * 是否按 macCMS 模板从播放页 `var player_aaaa` 变量提取并解码媒体地址（`encrypt` 0/1/2）。
      *
-     * 与 [play] / [tokenPlay] 三选一，都没有时只走嗅探兜底。
+     * 解出非 `http` 开头地址时视为不可播并回落嗅探；与 [play]、[tokenPlay] 互斥使用。
      */
     val playerAaaa: Boolean = false,
 )

@@ -4,13 +4,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 
-/**
- * 海报 Referer 规则的回归测试。
- *
- * 【为什么值得单测】豆瓣图床缺 Referer 返回 **418**（2026-11-01 实测），
- * 而且失败态是「灰块」——没有报错、没有日志，肉眼只能看出图没出来。
- * 规则若被改成「全站统一加 Referer」或「一律不加」，都会重新踩回这个坑。
- */
+/** 验证海报图片加载时的请求头 Referer 匹配规则，确保特定图床按要求携带或省略 Referer。 */
 class PosterRefererTest {
 
     @Test
@@ -35,7 +29,6 @@ class PosterRefererTest {
     fun `非豆瓣图床不加 Referer`() {
         assertNull(posterReferer("https://hhmage.com/a.jpg"))
         assertNull(posterReferer("https://img.example.com/p.jpg"))
-        // 域名字面里含 doubanio.com 但不是子域：不能被 endsWith("\\.doubanio\\.com") 误伤
         assertNull(posterReferer("https://evil-doubanio.com/a.jpg"))
         assertNull(posterReferer("https://doubanio.com.cn/a.jpg"))
     }

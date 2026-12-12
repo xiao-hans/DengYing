@@ -7,17 +7,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * 播放页根背景「让位给下层视频」的判定契约。
+ * 播放页根背景透明让位给下层视频层的判定契约测试。
  *
- * ## 为什么必须锁住
- *
- * 鸿蒙的视频画在 Compose 之下的全屏 XComponent 上，根 Box 不透明就会整块
- * 盖住画面（PR #11 的 BLOCKER）。但 `PlayerScreen` 是 commonMain 共享 UI：
- * 若把这个透明分支也套到 Android 上，`PlayerView` 的 FIT 黑边之外会露出
- * Activity 的暖白 `windowBackground`（`Theme.DengYing` 的 `#F4F4F1`），
- * 起播/缓冲/宽屏片源下闪白。故判定必须同时受平台层序开关约束。
- *
- * 真机层序无法在本机验证，但「何时让位」是纯逻辑，用单测写死。
+ * 因 HarmonyOS 视频渲染位于 Compose 下方的 XComponent 而需要根容器让位，而 Android 透明化会透出 Activity 背景色，故锁定该行为必须同时受平台层序开关约束。
  */
 class VideoSurfaceRevealTest {
 
@@ -44,7 +36,6 @@ class VideoSurfaceRevealTest {
 
     @Test
     fun inTreeVideoPlatformsNeverReveal() {
-        // Android / JVM 都满足「已绑 + 已就绪 + 非缓冲 + 无错」，仍必须保持黑底。
         assertFalse(reveal(belowCompose = false))
         assertFalse(reveal(belowCompose = false, buffering = true))
         assertFalse(reveal(belowCompose = false, hasError = true))
@@ -52,7 +43,6 @@ class VideoSurfaceRevealTest {
 
     @Test
     fun androidUnitTestTargetUsesTheInTreeLayering() {
-        // :app 是 Android 壳；若有人把 commonMain 的 actual 改成 true，这里先失败。
         assertFalse("Android 宿主不应启用下层视频打洞", videoSurfaceIsBelowCompose)
     }
 }

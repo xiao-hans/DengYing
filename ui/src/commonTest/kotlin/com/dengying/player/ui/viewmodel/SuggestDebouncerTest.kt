@@ -9,16 +9,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
-/**
- * `SuggestDebouncer` 的防抖语义。
- *
- * 这组用例的存在理由：`loadSuggest` 原先靠 `viewModelScope`
- * （`Dispatchers.Main.immediate`）调度，在 `:ui:jvmTest` 里驱动不了，
- * 「取消上一次等待」那行只能靠读代码保证——而它恰恰是最容易在重构中
- * 悄悄丢掉的：丢了照样能跑，只是每个字符各发一次请求，请求数翻倍。
- *
- * `runTest` 提供虚拟时钟，`delay` 不真的等。
- */
+/** 验证 [SuggestDebouncer] 在虚拟时钟下的防抖与前次待发请求取消语义。 */
 class SuggestDebouncerTest {
 
     @Test
@@ -41,7 +32,6 @@ class SuggestDebouncerTest {
         val d = SuggestDebouncer(this, delayMs = 300)
         val seen = mutableListOf<String>()
 
-        // 模拟逐字输入「甄嬛传」：5 个字符，每个间隔 100ms（快于防抖窗口）
         for (kw in listOf("甄", "甄嬛", "甄嬛传")) {
             d.submit { seen += kw }
             advanceTimeBy(100)
@@ -70,8 +60,6 @@ class SuggestDebouncerTest {
         var ran = 0
 
         d.submit { ran++ }
-        // advanceTimeBy 推进到该时刻但**不跑**该时刻排上的任务，
-        // 所以还要 advanceUntilIdle 才会执行——不是它多睡了一毫秒
         advanceTimeBy(300)
         advanceUntilIdle()
         assertEquals(1, ran)
@@ -126,7 +114,7 @@ class SuggestDebouncerTest {
             }
         }
         first.await()
-        advanceTimeBy(400) // 让第一个的 delay(300) 过去，block 内的 1000 还没跑完
+        advanceTimeBy(400)
         d.submit { order += "second" }
         advanceUntilIdle()
 

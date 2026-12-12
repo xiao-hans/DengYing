@@ -14,22 +14,9 @@ import com.dengying.player.data.source.crypto.Rsa
 import kotlin.random.Random
 
 /**
- * 桔子（橘汁）协议层 —— protobuf + AES + RSA 的全部纯逻辑。
+ * 桔子（橘汁）纯协议层，不发起网络请求。
  *
- * 与 [JuzhiAdapter] 的分界：本对象**不发起任何网络请求**，只负责
- *
- *  - 设备参数 JSON 与 `publicParams` 请求头的构造
- *  - 一级公钥请求体（`RSARequestProto`）与二级公钥响应的解析
- *  - 业务请求体（`SecureRequestProto`）与 `ApiResult.data` 的解析
- *  - 搜索 / 详情 / 换链三个响应的字段提取
- *
- * 全部依赖（[Aes]、[Rsa]、[Digest]、[Protobuf]、[JsonX]）已在 KMP P2/P3 前批迁入
- * `commonMain`，因此这一层在 iOS 上可直接复用 —— 这正是本轮迁移价值最高的部分：
- * 原实现依赖 `javax.crypto.Cipher` 与 `java.security.KeyFactory`，在 Kotlin/Native 上
- * 完全不存在。
- *
- * 协议要点见 [JuzhiAdapter] 的类注释（键序、f9 机器标识、wire type 5 跳过等），
- * 此处不重复。
+ * 负责构造设备参数与 `publicParams` 请求头、编解码一级/二级公钥与业务加密信封（protobuf + AES + RSA），以及提取搜索、详情与换链响应字段。
  */
 object JuzhiParser {
 
@@ -58,12 +45,9 @@ object JuzhiParser {
     }
 
     /**
-     * 设备参数 JSON —— **键序必须与规则一致**，服务端按序签验。
+     * 按固定字段顺序手工拼接设备参数 JSON，以满足服务端按序验签要求。
      *
-     * 手写拼串而非 JSON 构造器：JSON 对象内部若是 HashMap，键序不保证，一旦顺序变了
-     * 服务端验签就失败，且错误信息只有一句「签名错误」。原实现即为此写法，此处原样保留。
-     *
-     * @param uuid 设备 uuid（`uuid` / `udid` / `androidID` 三个字段共用同一个值）
+     * @param uuid 同时用于 `uuid`、`udid` 与 `androidID` 三个字段的设备标识
      */
     fun deviceParamsJson(
         ts: Long,
@@ -111,14 +95,7 @@ object JuzhiParser {
     }
 
     /**
-     * 构造 v5 请求头。
-     *
-     * `aesSign` = Base64(AES-256-ECB/PKCS7(`"$ts$randomStr"`, key=[SourceSecrets.JUZHI_KEY_2]))
-     * `sig`     = Base64(RSA(`"$ts$randomStr$vApp"`, 二级公钥))
-     * `paramsData` = hex(AES-128-CBC(`deviceParamsJson`, key=iv=[SourceSecrets.JUZHI_PUBLIC_PARAMS_KEY]))
-     *
-     * 原实现用 `JSONObject().put("paramsData", ...).toString()` 拼头；这里改用 [JsonX.buildObject]，
-     * 语义等价（下游按 key 取，不依赖顺序）。
+     * 构造 v5 接口请求头，包含基于 [SourceSecrets.JUZHI_KEY_2] 的 `aesSign`、二级公钥 RSA 签名的 `sig` 及经 AES-128-CBC 加密的 `paramsData`。
      */
     fun v5Headers(
         secondLevelPublic: String,
@@ -159,18 +136,13 @@ object JuzhiParser {
     }
 
     /**
-     * 一级公钥请求体（`RSARequestProto`）。
-     *
-     * f1 = timestamp、f2 = Base64(RSA(`"$ts$randomStr"`, 一级公钥)) 的**文本** UTF-8 字节、
-     * f3/f5 = 随机 16、f4 = randomStr。
+     * 构造一级公钥请求体（`RSARequestProto`），其中 `f1` 为时间戳、`f2` 为 RSA 密文的 Base64 UTF-8 字节、`f3`/`f5` 为 16 位随机串、`f4` 为 `randomStr`。
      */
     fun zoneRequestBytes(ts: Long, randomStr: String): ByteArray {
         val w = Protobuf.Writer()
         w.varintField(1, ts)
         val pem = Rsa.wrapPem(SourceSecrets.JUZHI_PRIMARY_PUBLIC_KEY, "PUBLIC KEY")
         val sign = Rsa.encrypt(pem, Digest.utf8Bytes("$ts$randomStr"))
-        // Rsa.encrypt 返回原始签名字节；这里放的是其 Base64 **文本**的 UTF-8 字节，
-        // 不是原始字节 —— 服务端按字符串解
         w.bytesField(2, Digest.utf8Bytes(Digest.base64Encode(sign)))
         w.bytesField(3, Digest.utf8Bytes(rnd(16)))
         w.bytesField(4, Digest.utf8Bytes(randomStr))
@@ -179,10 +151,9 @@ object JuzhiParser {
     }
 
     /**
-     * 解析 zone 响应，取出二级公钥。
+     * 解析 `zone` 响应中的二级公钥 PEM 主体。
      *
-     * `ApiResult` 的 f1 = code（必须 200）、f3 = data；data 内 f2..f5 文本顺序拼接
-     * 即二级公钥 PEM body（**跳过 f1**）。失败返回空串（不抛）。
+     * 校验 `ApiResult.f1 == 200` 后，按顺序拼接 `data` 内 `f2..f5` 文本（跳过 `f1`）；失败时返回空串且不抛异常。
      */
     fun zoneKeyOf(bytes: ByteArray): String {
         if (bytes.isEmpty()) return ""
@@ -197,11 +168,9 @@ object JuzhiParser {
     }
 
     /**
-     * 业务请求体（`SecureRequestProto`）。
+     * 构造业务加密请求体（`SecureRequestProto`）。
      *
-     * `pairs` = 非空字段的 `k=v` 以 `&` 连接；明文 = `pairs + ts`；
-     * 密文 = Base64(AES-256-ECB(明文, key=[SourceSecrets.JUZHI_KEY_1]))；
-     * `mixed` = random8 + 密文，f1 = 前 20 字符、f2 = 剩余。
+     * 将非空字段以 `&` 拼接并追加 `ts` 后经 AES-256-ECB（[SourceSecrets.JUZHI_KEY_1]）加密，前置 `random8` 后按第 20 字符切分为 `f1` 与 `f2`。
      */
     fun requestBodyBytes(fields: Map<String, String>, ts: Long, random8: String): ByteArray {
         val pairs = fields.entries
@@ -264,10 +233,7 @@ object JuzhiParser {
     }
 
     /**
-     * 解析搜索响应（`DramaSearchPage`）。
-     *
-     * f1 = repeated Drama；Drama 的 f5 = 名称、f3 = id（varint）、f2 = 图片对象、
-     * f13 = 备注文本、f14 = varint（-1 表示无）。
+     * 解析搜索响应（`DramaSearchPage`）：`f1` 为 `Drama` 列表，提取 `f5` 名称、`f3` ID（varint）、`f2` 图片、`f13` 备注与 `f14` 状态码（`-1` 视为空）。
      */
     fun parseSearch(source: CmsSource, data: ByteArray): FetchResult {
         if (data.isEmpty()) return failed(source, "响应为空")
@@ -298,17 +264,9 @@ object JuzhiParser {
     }
 
     /**
-     * 解析详情响应（`Drama`）。
+     * 解析详情响应（`Drama`）：提取 `f9` 名称、`f2` 图片、`f25` 演员、`f26` 备注、`f18` 年份、`f7`/`f6` 简介及 `f29` 分集列表。
      *
-     * f9 = 名称、f2 = 图片、f25 = 演员、f26 = 备注、f18 = 年份（varint）、
-     * f7/f6 = 简介（前者优先）、f29 = repeated Video 分集。
-     *
-     * 线路分组键用 `Video.f9`（机器标识如 Ksvideo / bytedance）而非 f10 的中文名 ——
-     * **换链接口只认 f9**。展示名用 f10，缺失时回退 f9。
-     *
-     * 每集 token：直接是媒体地址就存原地址，否则存
-     * Base64(`{"vodPlayFrom":f9,"playUrl":f4}`)，播放时走 videoUsableUrl。
-     * token 只在本地解码（不参与服务端验签），故 JSON 键序无语义。
+     * 线路以换链所需的机器标识 `Video.f9` 分组、展示名取 `f10`（缺失时回退 `f9`）；分集地址若非直链则编码为 Base64(`{"vodPlayFrom":f9,"playUrl":f4}`) 供播放时换链。
      */
     fun parseDetail(source: CmsSource, data: ByteArray, vodId: Long): VideoItem? {
         if (data.isEmpty()) return null
@@ -371,12 +329,9 @@ object JuzhiParser {
     data class PlayParams(val playUrl: String, val vodPlayFrom: String)
 
     /**
-     * 解码换链 token 里的 `playUrl` / `vodPlayFrom`。
+     * 解码换链令牌中的 `playUrl` 与 `vodPlayFrom` 参数。
      *
-     * 兜底值与原实现一致：`optString("playUrl", token)`、`optString("vodPlayFrom", from)` ——
-     * 即键缺失时分别回落到入参 token 与调用方传入的线路标识。
-     *
-     * token 不是 Base64 JSON 时返回 `null`，调用方按原文处理。
+     * 键缺失时分别回落到入参 `token` 与 `from`；若 `token` 不是合法的 Base64 JSON 则返回 `null`。
      */
     fun playParamsOf(token: String, from: String): PlayParams? {
         val raw = runCatching { Digest.base64DecodeString(token) }.getOrNull() ?: return null
@@ -388,11 +343,9 @@ object JuzhiParser {
     }
 
     /**
-     * 解析换链响应（`ParsePlayUrlBean`）。
+     * 解析换链响应的 Protobuf 载荷（`f1` 为播放地址，`f6` 为自定义请求头列表，`f9` 为失败原因）。
      *
-     * f1 = 播放地址、f6 = repeated 自定义头（每项 f1 = key、f2 = value）、
-     * **f9 = 失败原因**。f9 非空表示换链失败，此时服务端把 f1 原样回显成入参 token ——
-     * 绝不能把它当播放地址交出去，否则播放器会去拉一个 `Ksvideo-…` 之类的无效串。
+     * `f9` 非空时视为换链失败并返回空结果，避免将服务端回显的令牌当作有效播放地址。
      */
     fun parsePlay(data: ByteArray): PlayResolveResult {
         if (data.isEmpty()) return PlayResolveResult()
@@ -411,8 +364,6 @@ object JuzhiParser {
             val v = Protobuf.textOf(entry, 2)
             if (k.isNotEmpty()) pairs += k to v
         }
-        // 原实现用 `JSONObject().toString()`，无自定义头时是 "{}" 而不是 "" —— 保持等价。
-        // 下游 `PlayerFactory.parseHeaders` 对两者都返回空表，但字节形态不该无谓漂移。
         val headers = JsonX.buildObject(*pairs.toTypedArray()).toString()
         return PlayResolveResult(url = url, headers = headers)
     }

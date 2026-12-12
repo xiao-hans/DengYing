@@ -7,10 +7,9 @@ const DOMAIN = 0x0000;
 const TAG = 'HttpBridge';
 
 /**
- * P6-5：:shared HttpTransport 的 ArkTS 执行器。
- * Kotlin 侧把请求 JSON（{id,method,url,body?,headers,connectMs,readMs,binary}）
- * 经 NAPI tsfn 投到本线程，这里用系统 http 模块真实发请求，完成后把响应
- * base64 回注（submitHttpResult）。失败一律 status=0、b64 空串。
+ * `:shared` `HttpTransport` 的 ArkTS 网络桥接执行器。
+ *
+ * 接收 Kotlin 侧经 NAPI 投递的请求 JSON（含 `id`、`method`、`url`、`body`、`headers`、`connectMs`、`readMs`、`binary`），通过系统 `http` 模块发起请求并将响应编码为 Base64 后调用 `submitHttpResult` 回注；请求失败统一回传 `status=0` 与空字符串。
  */
 function decodeBase64(b64: string): ArrayBuffer {
   const helper = new util.Base64Helper();
@@ -28,10 +27,9 @@ function encodeBase64(data: Object): string {
 }
 
 /**
- * 响应头 → 逐行 `name: value` 文本（多值头每行一个）。
+ * 将 HTTP 响应头对象编码为逐行 `name: value` 文本。
  *
- * 不用逗号切分：set-cookie 的 Expires 属性本身就带逗号；同名多值必须
- * 原样保留成多行，Kotlin 侧再按 jvm 的口径用 "; " 拼接。
+ * 同名多值头拆分为独立多行而非逗号拼接（避免破坏 `set-cookie` 的 `Expires` 字段），由 Kotlin 侧再按 `; ` 合并。
  */
 function encodeResponseHeaders(header: Object | undefined | null): string {
   if (header === undefined || header === null) {
@@ -84,7 +82,6 @@ async function runRequest(jsonText: string): Promise<void> {
     const client = http.createHttp();
     try {
       const response = await client.request(url, options);
-      // 契约 3：2xx 与错误体都原样带回（ArkTS http 对两种情况都填 result）。
       const payload = response.result ? encodeBase64(response.result) : '';
       const responseHeaders = encodeResponseHeaders(response.header);
       dengying.submitHttpResult(id, response.responseCode, binary ? 1 : 0, payload, responseHeaders);

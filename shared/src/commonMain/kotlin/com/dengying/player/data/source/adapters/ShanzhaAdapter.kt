@@ -6,24 +6,9 @@ import com.dengying.player.data.net.HttpClient
 import com.dengying.player.platform.UrlCodec
 
 /**
- * 山楂4k —— RSA 加密体源
+ * 山楂4k数据源适配器，负责搜索、详情与换链的 HTTP 控制流。
  *
- * 抓包版（AH 抓包清单 ·1.4）：
- *   POST {api}v1/app/search/searchMovie   明文 JSON：{"condition":{"value":"<kw>"},"pageNum":1,"pageSize":40}
- *   POST {api}v1/app/play/movieDetails    RSA 加密体（`{"key": Base64(RSA_PKCS1(body, 请求公钥))}`，>117B 分块）
- *   GET  {api}v1/app/play/analysisMovieUrl?playerUrl=&playerId=
- *
- * 注意：`api` **结尾带斜杠**，路径直接拼接；`condition.typeId` 必须缺省留空
- * （传空字符串会返回 code 1003）。
- *
- * 实测（2026-10-04）：`POST /api/v1/app/search/searchMovie` 全程 502
- * （9 个用户代理全 502，超时窗口 ~5s、响应体 0 字节）→ 上游不可达，
- * 故该源置 `enabled = false` 并从搜索聚合中排除。
- *
- * 响应端的解密未实现：上游从未返回过可分析的成功体，解密逻辑无从确认，
- * 因此这里只做请求发送与明文解析。
- *
- * 解析与请求体拼装见 [ShanzhaParser]；本文件只负责 HTTP 控制流。
+ * 该源仅实现请求发送与明文解析，未实现响应解密；`source.api` 末尾需带斜杠，搜索请求中的 `condition.typeId` 须缺省。
  */
 object ShanzhaAdapter {
 

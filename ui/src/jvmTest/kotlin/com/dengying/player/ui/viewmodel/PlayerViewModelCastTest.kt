@@ -25,14 +25,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
-/**
- * `PlayerViewModel` 的投屏接线回归（FR-418..423）。
- *
- * 用可记录、可主动发事件的假 [CastController] 驱动 ViewModel，覆盖：
- * 入口禁用/放行、设备发现与选择、连接后下发媒体、失败分流、
- * 断开后回落本机播放、清理时注销监听。真机/模拟器的 GMS Cast 会话
- * 本环境跑不了，这里只验 VM 侧的接线与状态机。
- */
+/** `PlayerViewModel` 投屏状态机单元测试，通过模拟 [CastController] 验证入口控制、设备选择、媒体下发、异常回落与监听注销。 */
 @OptIn(ExperimentalCoroutinesApi::class)
 class PlayerViewModelCastTest {
 
@@ -43,29 +36,13 @@ class PlayerViewModelCastTest {
 
     @BeforeTest
     fun setUp() {
-        // 只需要给 `PlayerViewModel.viewModelScope` 一个可用的 Main：
-        // `onCleared()` 会读 `viewModelScope`，而 JVM 单测没有平台 Main 实现。
-        // 这里**刻意不初始化 `PlaybackSession`**：它是单例，object init 会在
-        // `Dispatchers.Main` 上 launch 一个 while(true)+delay 的进度循环；
-        // 本测试类的投屏路径全是同步状态机（startOnInit=false），不需要它。
-        // 少初始化一个常驻循环，就不会在 `resetMain()` 后留下悬挂的取消恢复任务
-        // 去污染后续测试类（实测会让 `SuggestDebouncerTest` 偶发失败）。
         Dispatchers.setMain(UnconfinedTestDispatcher())
     }
 
     @AfterTest
     fun tearDown() {
-        // 【必须 resetMain，不能把 UnconfinedTestDispatcher 留给后面的类】
-        // 后续测试类里的 `runTest` 会**继承** `Dispatchers.Main` 的 TestDispatcher
-        // 及其虚拟时钟；一旦共享，`advanceUntilIdle()` 就会在这个时钟上不停推进
-        // （实测：本类留在 Main 上，后面 `SuggestDebouncerTest` 直接 100% CPU 挂死，
-        //  单跑两个类都绿，一起跑必挂）。
-        // 本类也是 `:ui` 里唯一需要 Main 的测试类（其余用例不碰 viewModelScope），
-        // 所以回收成 unset 不会影响别人。
         Dispatchers.resetMain()
     }
-
-    // ------------------------------------------------------------------ 入口
 
     @Test
     fun `通道不可用时入口禁用且点击不发起发现`() {
@@ -93,8 +70,6 @@ class PlayerViewModelCastTest {
         assertTrue(vm.state.showCastSheet)
         assertTrue(vm.state.castDevices.isEmpty())
     }
-
-    // ------------------------------------------------------------------ 发现与选择
 
     @Test
     fun `发现回调把设备写进状态，选中设备转给控制器`() {
@@ -128,8 +103,6 @@ class PlayerViewModelCastTest {
         assertFalse(vm.state.showCastSheet)
         assertEquals(0, cast.loads)
     }
-
-    // ------------------------------------------------------------------ 下发与成功
 
     @Test
     fun `会话建立后下发媒体，交接成功进入已投屏态`() {
@@ -166,8 +139,6 @@ class PlayerViewModelCastTest {
         assertFalse(vm.state.castConnected)
     }
 
-    // ------------------------------------------------------------------ 失败分流
-
     @Test
     fun `远端拉流失败给出可行动文案`() {
         val cast = FakeCastController(available = true)
@@ -195,8 +166,6 @@ class PlayerViewModelCastTest {
             vm.state.castMsg,
         )
     }
-
-    // ------------------------------------------------------------------ 断开回落
 
     @Test
     fun `链路断开后回落本机播放并提示`() {
@@ -226,7 +195,7 @@ class PlayerViewModelCastTest {
         cast.emit(CastEvent.Connected())
         cast.emit(CastEvent.HandoffStarted())
 
-        vm.onCastClick() // 已连接 → 停止投屏
+        vm.onCastClick()
         assertEquals(1, cast.endSessionCalls)
         cast.emit(CastEvent.Disconnected(DisconnectCause.UserInitiated))
         assertEquals("已回到本机播放", vm.state.castMsg)
@@ -243,8 +212,6 @@ class PlayerViewModelCastTest {
         cast.emit(CastEvent.Connected())
         cast.emit(CastEvent.HandoffStarted())
 
-        // 本机引擎在投屏期间是暂停的，进度只能按墙钟走：等一会儿再断开，
-        // 续播点必须已经前进，而不是停在投屏那一刻的 0。
         Thread.sleep(150)
         cast.emit(CastEvent.Disconnected(DisconnectCause.UserInitiated))
 
@@ -253,8 +220,6 @@ class PlayerViewModelCastTest {
         assertEquals(vm.state.curTime, resumed, "断开后状态与续播位置必须一致")
         assertFalse(vm.state.castConnected)
     }
-
-    // ------------------------------------------------------------------ 投屏态控制
 
     @Test
     fun `投屏态播放暂停转发给远端而不是本机引擎`() {
@@ -320,8 +285,6 @@ class PlayerViewModelCastTest {
         assertTrue(vm.state.castMsg.contains("不支持遥控"))
     }
 
-    // ------------------------------------------------------------------ 清理
-
     @Test
     fun `页面清理时结束会话但绝不 release 进程级控制器`() {
         val cast = FakeCastController(available = true)
@@ -333,8 +296,6 @@ class PlayerViewModelCastTest {
 
         vm.clearForTest()
         assertEquals(1, cast.endSessionCalls)
-        // 控制器是 DengYingApp 里的 by lazy 单例：release 会 shutdownNow 线程池，
-        // 再进播放页点投屏就对着已关闭的池子 submit（RejectedExecutionException）。
         assertEquals(0, cast.releases, "页面销毁不得拆掉进程级控制器")
         assertEquals(1, cast.detaches, "只解绑回调")
         assertTrue(cast.discoveryStops > 0, "离开页面必须停止发现")
@@ -346,7 +307,6 @@ class PlayerViewModelCastTest {
         val vm = newVm(cast)
         vm.refreshCastabilityForTest()
         vm.onCastClick()
-        // Connected 已到、HandoffStarted 未到：castConnected 仍为 false
         cast.emit(CastEvent.Connected())
         assertTrue(vm.state.castHandshaking)
         assertFalse(vm.state.castConnected)
@@ -414,7 +374,6 @@ class PlayerViewModelCastTest {
         vm.refreshCastabilityForTest()
         vm.onCastClick()
         cast.emit(CastEvent.Connected())
-        // 远端 Seek 被拒：实际从 0 起播
         cast.emit(CastEvent.HandoffStarted(remoteStartMs = 0L))
 
         Thread.sleep(120)
@@ -429,7 +388,6 @@ class PlayerViewModelCastTest {
         val vm = newVm(cast)
         vm.refreshCastabilityForTest()
         vm.onCastClick()
-        // Connected 已到：DLNA 可能已经 SetAVTransportURI，GMS 会话也已建立
         cast.emit(CastEvent.Connected())
         assertTrue(vm.state.castHandshaking)
 
@@ -438,8 +396,6 @@ class PlayerViewModelCastTest {
         assertFalse(vm.state.castHandshaking)
         assertFalse(vm.state.castConnected)
     }
-
-    // ------------------------------------------------------------------ 脚手架
 
     private fun newVm(cast: FakeCastController, engine: RecordingEngine = RecordingEngine()): PlayerViewModel {
         val vm = PlayerViewModel(
@@ -465,10 +421,8 @@ class PlayerViewModelCastTest {
             castController = cast,
             probeReachability = { HlsUtil.ReachResult(true, 200, true, 200, "cdn.example") },
             startOnInit = false,
-            // 虚拟时钟下投屏进度循环会空转，测试只需要状态机（见 PlayerViewModel 的说明）
             startCastTicker = false,
         )
-        // 让 resolvedUrl 为已解析的直出地址（startOnInit=false 时解析链不会跑）
         vm.primeEngineForTest(URL)
         return vm
     }

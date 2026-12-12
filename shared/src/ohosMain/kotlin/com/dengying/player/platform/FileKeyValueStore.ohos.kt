@@ -26,27 +26,9 @@ import platform.posix.SEEK_END
 import platform.posix.SEEK_SET
 
 /**
- * [KeyValueStore] 的 OHOS 实现 —— 单文件「键=转义值」行式存储
+ * [KeyValueStore] 的 OHOS 文件实现，采用单文件「键=转义值」行式格式存储。
  *
- * ## 为什么是自写文件而不是 @ohos.data.preferences 桥
- *
- * Android 侧用 SharedPreferences、iOS 侧用 UserDefaults，两者都是平台自带 KV。
- * 鸿蒙对应物是 ArkTS 的 @ohos.data.preferences——但它在 ArkTS 层，Kotlin 侧要用
- * 就得再走一条「挂起等 ArkTS 回调」的桥；而 Store/PageCache 对 KV 的需求只是
- * 扁平「键→字符串」，一个 POSIX 文件就装得下（本项目全部键值实测 < 200KB）。
- * 少一条桥就少一类竞态，故走文件。
- *
- * ## 语义对齐 [FileKeyValueStore]（jvmMain）
- *
- * - 读：首次访问整体读入内存 map，之后内存读。
- * - `sync = true`：同步落盘并返回是否成功（FR-507 契约）。
- * - `sync = false`：同样同步写——与 jvm 实现同理由：调用方写完立刻读，
- *   异步化会引入竞态，而写盘本身在这台设备上足够快（整文件重写 < 数 ms）。
- * - 原子替换：写 `<file>.tmp` 再 rename，半截文件不会被读到。
- *
- * 【转义】值里可能出现 JSON（含引号与大括号，但都安全），唯三必须转义的是
- * `\`、换行/回车（行式格式的分隔符）与 `=`（键值分隔符）：
- * `\\`→`\\\\`、`\n`→`\\n`、`\r`→`\r`、`=`→`\\=`。解析按首个未转义 `=` 切分。
+ * 首次访问全量加载至内存；无论 `sync` 取值均同步写临时文件并原子 `rename` 替换以避免竞态与半截文件，仅对 `\`、换行符与 `=` 做转义。
  */
 @OptIn(ExperimentalForeignApi::class)
 class FileKeyValueStore(private val dir: String, private val fileName: String = "hmvideo_store.kv") : KeyValueStore {
@@ -71,7 +53,6 @@ class FileKeyValueStore(private val dir: String, private val fileName: String = 
                     if (v != null) props[k] = v
                 }
             } catch (e: Exception) {
-                // 读失败按空表处理——对齐 SharedPrefs「损坏文件不阻断启动」
             }
             loaded = true
         }

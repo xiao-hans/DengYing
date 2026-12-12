@@ -1,20 +1,9 @@
 package com.dengying.player.playback.cast.dlna
 
-/**
- * SSDP 报文构造与响应解析 —— 纯字符串处理，不碰 socket。
- *
- * ## 为什么单独抽出来
- *
- * 发现阶段最容易出错的两件事都发生在字符串层面：M-SEARCH 报文的头顺序、
- * 响应里 `LOCATION` 大小写不统一。把这些放进 `:app` 会和 socket、线程、
- * 主线程回调缠在一起，只能靠真机试；抽到 `commonMain` 后可以直接进
- * commonTest（NFR-009 口径：判定类逻辑必须可离线验证）。
- *
- * socket 的收发在 `:app` 的 `DlnaDiscovery`，本对象只负责「造报文 / 认报文」。
- */
+/** SSDP 报文构造与响应解析，仅处理纯字符串，不涉及 socket 收发。 */
 object Ssdp {
 
-    /** SSDP 固定组播地址与端口（UPnP 1.1 §1.3.2）。 */
+    /** SSDP 固定组播地址与端口。 */
     const val GROUP = "239.255.255.250"
     const val PORT = 1900
 
@@ -34,10 +23,11 @@ object Ssdp {
     )
 
     /**
-     * 造一条 M-SEARCH 请求。
+     * 构造 SSDP M-SEARCH 发现请求报文。
      *
-     * `MX` 是接收端随机延迟上界（秒）：给 3 秒，客厅里的设备才不会在同一毫秒
-     * 把包全砸回来。`MAN` 必须带双引号，少了引号多数接收端直接不应答。
+     * 请求头 `MAN` 必须包含双引号，否则多数接收端不会应答。
+     *
+     * @param mx 接收端随机延迟响应的上界（秒）
      */
     fun searchRequest(st: String, mx: Int = 3): String = buildString {
         append("M-SEARCH * HTTP/1.1\r\n")
@@ -45,16 +35,14 @@ object Ssdp {
         append("MAN: \"ssdp:discover\"\r\n")
         append("MX: ").append(mx).append("\r\n")
         append("ST: ").append(st).append("\r\n")
-        // 部分接收端（尤其老款盒子）按 UA 判断客户端类型，空 UA 会被忽略。
         append("USER-AGENT: DengYing/1.4 Android UPnP/1.1\r\n")
         append("\r\n")
     }
 
     /**
-     * 解析一条发现响应。
+     * 解析单条 SSDP 发现响应报文。
      *
-     * 宽松策略：首行必须是 200，但头名大小写不敏感、行尾允许 `\n`（个别设备
-     * 不守 CRLF）。缺 `LOCATION` 的响应对本功能没有意义，直接返回 null 丢弃。
+     * 要求状态行必须为 200，头字段名大小写不敏感并兼容 `\n` 与 `\r\n` 换行；缺少 `LOCATION` 时返回 `null`。
      */
     fun parseResponse(raw: String): Response? {
         val lines = raw.split("\r\n", "\n").filter { it.isNotEmpty() }
@@ -86,12 +74,9 @@ object Ssdp {
     }
 
     /**
-     * 这条响应值不值得继续抓设备描述。
+     * 判断响应的 ST 类型是否值得继续抓取设备描述。
      *
-     * `ssdp:all` 的应答里 ST 五花八门：`upnp:rootdevice`、`uuid:xxx`、
-     * `urn:...:device:xxx:1`、`urn:...:service:xxx:1` 都可能出现。
-     * 只放行前两种设备级 ST —— 服务级 ST 会让我们对同一台设备重复抓描述，
-     * 却被后面的 AVTransport 校验判掉，纯属浪费一次 HTTP。
+     * 仅放行设备级 ST，过滤服务级 ST 以避免对同一设备重复发起 HTTP 描述请求。
      */
     fun isCandidateResponse(st: String): Boolean {
         val s = st.trim()
@@ -101,11 +86,9 @@ object Ssdp {
     }
 
     /**
-     * 按 `LOCATION` 去重。
+     * 按 `LOCATION` 对发现响应去重。
      *
-     * 同一台电视应答 ssdp:all 时会回 2~4 条（rootdevice / uuid / device），
-     * LOCATION 完全相同。去重键用 LOCATION 而不是 USN，因为后续真正要抓的是
-     * 那个 XML，同址多份描述没有意义。
+     * 使用描述文件地址而非 `USN` 作为去重键，避免对同一设备的多个子类型应答重复抓取 XML。
      */
     fun dedupe(responses: List<Response>): List<Response> {
         val seen = mutableSetOf<String>()

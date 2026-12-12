@@ -6,10 +6,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertNull
 
 /**
- * 登录链路回归：鸿蒙桥回传的响应头文本经 [HttpHeaderCodec] 解析后，
- * [BttwoAuth.parseSession] 必须能取到 `nbmovie_session`。
- *
- * 这是审计 B-11 的验收点——此前鸿蒙侧 headers 恒为空，登录必然失败。
+ * 验证跨端桥传回的响应头文本经 [HttpHeaderCodec] 解析后，[BttwoAuth.parseSession] 能正确提取 `nbmovie_session`。
  */
 class BttwoAuthHeaderTest {
 

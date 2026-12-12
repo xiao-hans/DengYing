@@ -8,24 +8,10 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Future
 
 /**
- * SSDP 设备发现（Android 侧，跑在后台线程）。
+ * 基于 SSDP M-SEARCH 的 Android 局域网设备发现器。
  *
- * ## 为什么不加 MulticastLock
- *
- * 本应用的发现方式是「发一条 M-SEARCH，等对方**单播**回给我们的临时端口」，
- * 不需要接收组播 NOTIFY —— 因此不申请 `CHANGE_WIFI_MULTICAST_STATE`。
- * 清单里的权限面刻意保持最小（见 AndroidManifest 顶部注释），
- * 少一条权限就少一条可被质疑的权限。
- *
- * ## 为什么要重发
- *
- * 客厅 Wi-Fi 丢包是常态：只发一次时，用户第一屏经常是空白。这里每 2.2 秒重发一轮，
- * 直到发现窗口结束（默认 6 秒），代价是几个几十字节的 UDP 包。
- *
- * ## 线程约定
- *
- * [onResponses] 在**后台线程**回调，且只回「新增」的响应（按 LOCATION 去重），
- * 由调用方负责切主线程。
+ * 仅接收单播应答而无需申请 `CHANGE_WIFI_MULTICAST_STATE` 权限；发现窗口内（默认 6 秒）每 2.2 秒重发一次探测包以应对网络丢包。
+ * [onResponses] 在后台线程回调按 `LOCATION` 去重后的新增响应，需由调用方切回主线程。
  */
 class DlnaDiscovery(
     private val executor: ExecutorService,
@@ -40,12 +26,9 @@ class DlnaDiscovery(
     private var task: Future<*>? = null
 
     /**
-     * 轮次标号：每 [start] 一次加一。
+     * 发现轮次标号，每次调用 [start] 递增。
      *
-     * 【为什么需要】`stop()` 关 socket 后，旧窗口的线程可能还挂在 `receive()` 上，
-     * 醒来后才走到 `finally`。若它照旧把 `running = false` / `socket = null` 写回去，
-     * 刚起步的新窗口会被误判成「已结束」，第二轮发现直接失效。
-     * 只有标号仍是自己的窗口才有资格写这些共享字段。
+     * 用于标识当前有效发现窗口，防止旧窗口的阻塞读在关闭唤醒后执行 `finally` 清理时误覆写新窗口的 `running` 或 `socket` 状态。
      */
     @Volatile
     private var generation = 0
@@ -54,12 +37,11 @@ class DlnaDiscovery(
     private val reported = mutableSetOf<String>()
 
     /**
-     * 开启一轮发现窗口。
+     * 开启一轮新的设备发现窗口。
      *
-     * 【为什么要先 stop 再 start】`start()` 原先以 `running` 做幂等守卫，
-     * 于是「重新搜索」若落在上一轮 6 秒窗口内就会被静默吞掉：设备列表已被上层清空、
-     * 新窗口又没起来、旧窗口随后自然结束 —— 面板从此长期空白。
-     * 现在无条件先收掉旧窗口，保证每一轮「重新搜索」都真的重发 M-SEARCH。
+     * 每次调用均先无条件执行 [stop] 终止上一轮窗口并递增 [generation]，确保重新搜索一定会重发 M-SEARCH 探测包。
+     *
+     * @param windowMs 发现窗口持续时长（毫秒），默认 [DEFAULT_WINDOW_MS]。
      */
     fun start(windowMs: Long = DEFAULT_WINDOW_MS) {
         stop()
@@ -71,7 +53,6 @@ class DlnaDiscovery(
 
     fun stop() {
         running = false
-        // 关 socket 是唯一能立刻打断 receive() 的办法：soTimeout 只保证 800ms 内醒来一次。
         runCatching { socket?.close() }
         socket = null
         task?.cancel(true)
@@ -80,7 +61,6 @@ class DlnaDiscovery(
 
     private fun runWindow(windowMs: Long, gen: Int) {
         val sock = runCatching { DatagramSocket() }.getOrNull() ?: return
-        // 旧轮次的窗口不得覆盖新轮次的 socket：只有自己还是当前轮次才写。
         if (gen != generation) {
             runCatching { sock.close() }
             return
@@ -104,7 +84,6 @@ class DlnaDiscovery(
                 } catch (e: java.net.SocketTimeoutException) {
                     continue
                 } catch (e: Exception) {
-                    // socket 被 stop() 关掉，或网络切换；两种都按「本轮结束」处理。
                     break
                 }
                 val raw = String(packet.data, 0, packet.length, Charsets.UTF_8)
@@ -116,7 +95,6 @@ class DlnaDiscovery(
             }
         } finally {
             runCatching { sock.close() }
-            // 只有当前轮次能复位共享状态；被 stop() 打断的旧窗口到此为止。
             if (gen == generation) {
                 socket = null
                 running = false

@@ -138,7 +138,6 @@ class HomeBridgeTieredSearchTest {
     @Test
     fun first_wave_start_order_follows_historical_hit_rate() = runTest {
         val repository = SourceRepository()
-        // 故意按清单声明顺序、且打乱 tier，验证排序只由权重表决定
         val sources = listOf(
             source("jyzy", tier = 1),
             source("huyazy", tier = 1),
@@ -162,8 +161,6 @@ class HomeBridgeTieredSearchTest {
             expandDelayMs = 10_000L,
         )
 
-        // 逐字锁定历史首中率顺序（docs/04-验证记录.md:12204-12221），
-        // 再校验常量本身没有漂移：两处同时断言，改实现或改常量都会红。
         val expected = listOf(
             "ah_duboku", "jyzy", "tv189", "baofeng", "hhzy", "huyazy", "lzi", "ah_wencai",
         )

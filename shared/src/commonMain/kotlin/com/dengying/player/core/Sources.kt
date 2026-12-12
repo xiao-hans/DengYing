@@ -1,17 +1,9 @@
 package com.dengying.player.core
 
 /**
- * 数据源配置
+ * 数据源配置模型，描述单条影视源的标识、地址、优先级及所属协议族。
  *
- * 三类源：
- *  1. CMS 采集源（苹果CMS/海洋CMS 标准协议）—— 提供分类、搜索、详情、播放列表
- *  2. 直链源 —— 直接给 m3u8 播放地址（当前为空，见下）
- *  3. 多协议源（AH 接口清单）—— 签名 JSON / HTML 抓取 / protobuf 加密体，
- *     由 `protocol` 字段分派到各适配器（`adapters` 包）
- *
- * 【重要】以下采集源均已在原工程实测通过（2026-10-03）：
- *   - ac=list 返回分类表
- *   - ac=detail&wd=庆余年 能搜到结果且含播放地址
+ * 按 `protocol` 分派至对应协议适配器，覆盖标准 CMS 采集源及多协议扩展源。
  */
 data class CmsSource(
     /** 唯一标识 */
@@ -20,13 +12,13 @@ data class CmsSource(
     val name: String,
     /** 采集接口基址 */
     val api: String,
-    /** 响应速度（越小越快，实测排序） */
+    /** 响应速度参考值，数值越小优先级越高。 */
     val speed: Int,
     /** 是否返回直链（false 表示返回分享页/token，需解析） */
     val direct: Boolean,
     /** 基线启用状态 */
     val enabled: Boolean,
-    /** 优先级：1=优选（分片可直连，实测通过） 2=一般 3=备用 */
+    /** 源优先级分级：1 为优选（分片可直连），2 为一般，3 为备用。 */
     val tier: Int = 2,
     /** 协议族，缺省 Cms */
     val protocol: SourceProtocol = SourceProtocol.Cms,
@@ -40,7 +32,7 @@ data class CmsSource(
     val rule: WebRule? = null,
     /** 播放链缺口说明：非空 = 该源当前不可播，UI 必须显式提示而不是静默失败 */
     val playGap: String? = null,
-    /** 实测备注：日期 + 结论，供后来者判断是否还值得重测 */
+    /** 源可用性与接入状态的补充说明。 */
     val note: String? = null,
 )
 
@@ -63,26 +55,12 @@ fun protocolOf(source: CmsSource): SourceProtocol = source.protocol
 
 object CmsSources {
 
-    // ==================== 网站型源的抓取规则 ====================
-    //
-    // 规则以正则承载（原工程无 XPath 引擎），正则只用基础语法、不使用 lookbehind。
-    // 命中证据见各条 note 与 docs/06 §3.2 验证记录。
-
-    /**
-     * 蓝光4k（AH 接口清单 §1.5）：provide/vod 详情 + 非标搜索端点。
-     *
-     * 2026-11-21 复盘：曾把本 key 换到非凡资源，但非凡的最新列表按上传时间倒序，
-     * 首页推荐位全是网络电影/短剧/老片重传，观感比蓝光4k 差一大截；故首页与分类
-     * 仍回到 api2233，非凡资源作为独立可播源（`hulu_ffzy`）供详情页换源使用。
-     */
+    /** 蓝光4k 源接口常量，采用标准 `provide/vod` 详情端点与非标搜索端点。 */
     private const val AP2233_BASE = "https://api2233.yiys06.com/api.php/provide/vod"
     private const val AP2233_SEARCH =
         "https://api2233.yiys06.com/api.php/search/index?wd={kw}&module=vod&page={page}"
 
-    /**
-     * 奇优（wdbay）—— 搜索与详情结构已实测命中；
-     * 站点同时支持 HTTPS，走 HTTPS 避免明文流量被拦。
-     */
+    /** 奇优（wdbay）网页抓取规则，统一使用 HTTPS 端点。 */
     private val QIYOU_RULE = WebRule(
         search = WebSearchRule(
             method = "POST",
@@ -107,10 +85,6 @@ object CmsSources {
             urlConstPattern = "const Url\\s*=\\s*\"([^\"]+)\"",
             signConstPattern = "const Sign\\s*=\\s*\"([^\"]+)\"",
             fromConstPattern = "const From\\s*=\\s*\"([^\"]+)\"",
-            // 换链端点在 iframe 源的 /player/api.php（2026-10-31 实测闭环：
-            // const Url/Sign/From → GET /player/api.php?url&sign&t=m3u8 → JSON → dytt-cinema m3u8）。
-            // 旧值 {origin}/content.php/api.php 是路径拼错，永 404。
-            // 响应是 JSON（url 字段才是媒体地址），jsonUrlKey 走两步换链。
             mediaUrlTemplate = "{origin}/player/api.php?url={url}&sign={sign}&t={from}",
             headers = mapOf("Referer" to "{page}"),
             jsonUrlKey = "url",
@@ -119,18 +93,9 @@ object CmsSources {
     )
 
     /**
-     * 两个BT —— 搜索与播放链已实测【均命中】（2026-10）
+     * 两个BT 网页抓取规则，无独立详情页，搜索结果直达 `/play/<slug>` 播放页。
      *
-     * 形态特殊：**没有详情页**，搜索结果直接指向 `/play/<slug>`，播放页本身就是条目页。
-     * 播放地址由浏览器端 Rust→wasm 模块算出，算法已逆向并复刻为纯 Kotlin
-     * （见 [com.dengying.player.data.source.adapters.BttwoSign]），不依赖 wasm 运行时。
-     *
-     * 三个与别处不同的地方：
-     *  1. `idMode = SlugHash`：链接是 `/play/ch2mo68f3`，没有数字尾巴，
-     *     沿用 `trailingNumber` 会把每一条搜索结果都丢成 0；
-     *  2. `tokenPlay` 而不是 `play`：没有 iframe、没有播放器页常量；
-     *  3. `dataIdPattern` 里的 `{path}` 必须锚定当前页——多集条目的播放页里有
-     *     十几个 `dataid`，取错一个就播到别的集。
+     * 使用 `SlugHash` 生成条目 ID 与 `tokenPlay` 签名换链（算法见 [com.dengying.player.data.source.adapters.BttwoSign]），`dataIdPattern` 须通过 `{path}` 锚定当前剧集。
      */
     private val BTTWO_RULE = WebRule(
         search = WebSearchRule(
@@ -159,16 +124,9 @@ object CmsSources {
     )
 
     /**
-     * 农民影视（2026-10 清单第四轮迁移新域 nmystv.com 救活）—— 苹果CMS10 模板。
+     * 农民影视网页抓取规则，基于苹果CMS10 模板，从 `var player_aaaa` 提取播放地址。
      *
-     * 老域 vip.wwgz.cn:5200 模板损坏判死（见源条目 note）；新域全链实测（金样本
-     * nongmin2_*）：搜索页 /vod/search/wd/{kw}.html → 详情页 /vod/detail/id/{vid}.html
-     * （每条线路一个 `module-play-list-content` 容器，线名在标签条的
-     * `data-dropdown-value`，先于所有容器出现、按序对应）→ 播放页
-     * /vod/play/id/{vid}/sid/{s}/nid/{n}.html 的 `var player_aaaa` 带明文 m3u8。
-     *
-     * 线路分化：1080zyk 线可用（master playlist 由播放器自动下钻）、dbm3u8 线 404、
-     * nmdvd 线是相对令牌（player_aaaa.url 非 http 开头，[WebAdapter] 视为不可播回落嗅探）。
+     * 详情页按容器切分多条线路并与标签条 `data-dropdown-value` 按序配对；非 `http` 开头的相对令牌视为不可播并回落嗅探。
      */
     private val NONGMIN_RULE = WebRule(
         search = WebSearchRule(
@@ -181,25 +139,21 @@ object CmsSources {
             base = "https://nmystv.com",
         ),
         item = WebItemRule(nameGroup = 4, hrefGroup = 1, picGroup = 3, statusGroup = 2),
-        // 线名标签条（data-dropdown-value）按文档序先于剧集容器出现，与容器一一对应
         line = WebLineRule(
             pattern = "data-dropdown-value=\"([^\"]*)\"",
             nameGroup = 1,
             anchorGroup = 0,
         ),
         episode = WebEpisodeRule(
-            // 真实页面 <a 与 class 之间是两个空格（模板压缩产物），用 \s+ 容忍
             pattern = "<a\\s+class=\"module-play-list-link\" href=\"([^\"]+)\"[^>]*>\\s*<span>([^<]*)</span>",
             hrefGroup = 1, nameGroup = 2, lineGroup = 0, epGroup = 0,
         ),
-        // 每条线路一个 module-play-list-content 容器；容器内只有 <a>（无嵌套 div），
-        // 懒匹配到首个 </div> 恰好是整段。
         seasonListPattern = "<div class=\"module-play-list-content[^\"]*\">([\\s\\S]*?)</div>",
         playerAaaa = true,
         sniff = listOf("mp4", "m3u8"),
     )
 
-    /** 素白白 —— 规则按清单 XPath 转写；站点返回 JS 反爬挑战页，未实测 */
+    /** 素白白网页抓取规则；目标站点可能返回 JS 反爬挑战页。 */
     private val SUBAIBAI_RULE = WebRule(
         search = WebSearchRule(
             method = "GET",
@@ -218,22 +172,11 @@ object CmsSources {
     )
 
     /**
-     * 采集源列表
+     * 内置采集与多协议影视源配置列表。
      *
-     * tier 分级（2026-10-03 实测，PC 绕代理直连复核）：
-     *   tier 1 — m3u8 + 分片均可拉取，返回「媒体列表」，可直接播放 ★首选
-     *   tier 2 — 接口可用且分片直连可达（暴风/豆瓣/量子 206-200 实测通过）
-     *   tier 3 — 分片直连不可达（墙）或协议非标（闪电码点流），全部停用；
-     *            配置保留，将来上自建中转后可一键恢复
-     *
-     * 【分片吞吐实测（2026-10-03 深夜）】卡顿归因：
-     *   金鹰/虎牙 c.baisiweiting.com 直连超时或 45KB/s（走代理 156-268KB/s）
-     *   豆瓣 vodcnd17.ajupf.com 直连 103KB/s；暴风 fengbao12 直连超时（走代理 357KB/s）
-     *   1080p HLS 需持续 200-400KB/s —— 免费源 CDN 对直连用户劣化是播放卡顿主因，
-     *   不是 App 代码问题。缓解：多源聚合选最快源播放 + 自动换线 + （可选）设备全局代理。
+     * 按 `tier` 分级管理：1 级优先直连可播，2 级常规可用，3 级保留配置但默认停用。
      */
     val ALL: List<CmsSource> = listOf(
-        // ---------- tier 1：实测可播 ----------
         CmsSource(
             key = "jyzy", name = "金鹰资源",
             api = "https://jyzyapi.com/provide/vod/",
@@ -250,7 +193,6 @@ object CmsSources {
             speed = 3, direct = true, enabled = true, tier = 1,
         ),
 
-        // ---------- tier 2：分片直连可达 ----------
         CmsSource(
             key = "baofeng", name = "暴风资源",
             api = "https://bfzyapi.com/api.php/provide/vod/",
@@ -259,22 +201,11 @@ object CmsSources {
         CmsSource(
             key = "dbzy", name = "豆瓣资源",
             api = "https://dbzy.tv/api.php/provide/vod/",
-            // 2026-10-24 停用：源站网关死亡（PC 侧代理/直连 https 均 502，
-            // http 301 回跳 https），真机 DY/Net 多次记录其 UnknownHost/超时。
-            // 每次冷启动它都白吃一轮 8s 超时；FR-601 用户可在源管理里重新启用。
-            // 2026-10-27 复核：网关已恢复，ac=list 200 / total=148403 / pagecount=7421。
-            // 探活只覆盖列表端点，分片播放未复核，故仍保持停用（FR-601 可一键启用）。
             speed = 4, direct = true, enabled = false, tier = 2,
         ),
         CmsSource(
             key = "tv189", name = "天翼超高清",
             api = "https://h5.tv189.com",
-            // 逆向自大师兄影视 H5 通道（dashixiong-reverse/docs/07），实测 2026-10-24：
-            // 分类浏览 / 详情 / 换链全通，免费整片（m3u8 无 end= 截断）。
-            // 列表固定筛 productId=1000000218（全片免费）：电影 589 / 电视剧 72 /
-            // 少儿 586 / 动漫 123；不过滤则大部分是 VIP 试看（300s）。
-            // 2026-11-08 复核：keywordSearchCtyun 搜索 + jsondata 首页版块打通
-            // （均免登录；移动端 UA 必须——桌面 UA 被 WAF 拦 403）。
             speed = 7, direct = false, enabled = true, tier = 2,
             protocol = SourceProtocol.Tv189,
             caps = SourceCaps(search = true, category = true, detail = true, token = true, home = true),
@@ -285,7 +216,6 @@ object CmsSources {
             api = "https://cj.lziapi.com/api.php/provide/vod/",
             speed = 5, direct = false, enabled = true, tier = 2,
         ),
-        // 首页发现流：只提供豆瓣元信息与海报，不参与搜索/详情；点开由 UI 走同名资源搜索
         CmsSource(
             key = "douban_home", name = "豆瓣热榜",
             api = "https://frodo.douban.com",
@@ -295,8 +225,6 @@ object CmsSources {
             playGap = "仅提供元信息与海报，不含播放地址；点开走同名资源搜索",
             note = "2026-11-29 复核：frodo subject_collection / recommend 均 200，详情接口本机 200；仅首页发现流，首页不拉详情，不参与搜索聚合",
         ),
-        // m3u8 为非标码点流（待解码分支），分片直连 000
-        // 2026-10-27 复核：ac=list 200 / total=124790，列表端点活着；分片问题未解决，维持停用。
         CmsSource(
             key = "sdzy", name = "闪电资源",
             api = "https://sdzyapi.com/api.php/provide/vod/",
@@ -308,12 +236,6 @@ object CmsSources {
             speed = 8, direct = true, enabled = false, tier = 2,
         ),
 
-        // ---------- tier 3：分片实测不可达（需代理），全部停用 ----------
-        // 2026-10-27 复核：下列源的 ac=list 端点全部恢复 200 且返回真实数据：
-        //   guangsu 116497 / mdzy 90835 / tyys 73205 / iqizy 69867 / bdzy 49452 /
-        //   360zy 73785 / ruyi 88589 / ikun 67472 / ffzy 98802 / jisu 114831 / sdzy 124790。
-        // 但「分片不可达、需代理」是播放侧结论，列表探活不能推翻它，故一律维持 enabled=false。
-        // 复活验证方法见 docs/04 §15.7.4（必须实测分片 GET 200 再开）。
         CmsSource(
             key = "guangsu", name = "光速资源",
             api = "https://api.guangsuapi.com/api.php/provide/vod/",
@@ -365,9 +287,6 @@ object CmsSources {
             speed = 18, direct = false, enabled = false, tier = 3,
         ),
 
-        // ==================== AH 接口清单接入（2026-10-04） ====================
-        // 与上面 18 个 CMS 源不同协议，靠 protocol 分派到各适配器。
-        // 启用策略：搜索/详情链路跑通的才 enabled=true；服务不通或响应形态不闭环的一律 false 并保留配置与实测结论。
         CmsSource(
             key = "ah_wencai", name = "文才",
             api = "https://y2s52n7.com",
@@ -407,7 +326,6 @@ object CmsSources {
             api = AP2233_BASE,
             speed = 23, direct = true, enabled = true, tier = 3,
             protocol = SourceProtocol.Api2233,
-            // 首页由 AhHomeAdapter 按分类现场合成（无服务端编排接口），见 docs/02 FR-630
             caps = CAPS_CMS.copy(home = true),
             searchUrl = AP2233_SEARCH,
             playGap = "播放链未闭环：该源只下发加密 token（BBA 形态 ETH-+hex / NBY 形态 NBY-XMYAES+hex|hex），且站点自己的 /static/player/NBY.js 与 BBA.js 是 0 字节空文件，二层密文在客户端不可解",
@@ -513,8 +431,6 @@ object CmsSources {
             key = "hulu_ffzy", name = "非凡资源",
             api = "https://api.ffzyapi.com/api.php/provide/vod/",
             speed = 23, direct = false, enabled = true, tier = 3,
-            // 2026-11-21 起兼作「蓝光4k」的换源来源：蓝光只下发加密 token 不可直播，
-            // 同名片在这里 95% 命中且是 /share/<32hex> 分享页，由 HlsUtil 换 m3u8。
             note = "2026-11-21 实测（https api.ffzyapi.com）：ac=list total=99215/pagecount=4961、31 分类，" +
                 "ac=detail 字段齐全，vod_play_url 每集为 https 分享页，故 direct=false；" +
                 "40 部蓝光4k 同名样本 38 部搜索命中（95%）；搜索走默认 ac=detail&wd=",
@@ -525,9 +441,6 @@ object CmsSources {
             speed = 44, direct = true, enabled = true, tier = 3,
             note = "2026-11-20 Hululu007 tvbox-api-backup-- 聚合筛选：list/videolist/detail(ids)/detail(wd) 四端点 JSON 200，class=42，videolist=20，ids 与庆余年搜索均返回 vod_id/vod_play_url（m3u8 直链）",
         ),
-        // 【2026-11-21 停用】该站内容不符合接入规范，XptvParser 的编译期标题黑名单
-        // （XptvParser.kt:153）覆盖不到整站内容。先关掉；恢复的前提是能按站点整体
-        // 口径判定内容合规，而不是再加几个过滤词。
         CmsSource(
             key = "hulu_xptv_cg", name = "橙果短剧",
             api = "https://chengguodj.com",
@@ -537,11 +450,6 @@ object CmsSources {
             note = "2026-11-21 停用：站点内容不符合接入规范，XptvParser 标题黑名单覆盖不到整站内容",
         ),
 
-        // ==================== Hululu007 清单批量接入（2026-11-21） ====================
-        // 141 条里先剔除 41 条成人源（file=18sex.json / 名称带 🔞·色·麻豆·成人），
-        // 再只保留 https + 标准 provide/vod 的 27 条实测可用端点；与已有源同主机去重后
-        // 剩 10 条，其中搜索/详情都闭环的 4 条启用。其余 48 条非标准 CMS 或不可达，
-        // 不做协议硬接（证据见 docs/04 §19）。speed 按实测响应排序。
         CmsSource(
             key = "hulu_hongniu", name = "红牛资源",
             api = "https://www.hongniuzy2.com/api.php/provide/vod/",
@@ -569,11 +477,9 @@ object CmsSources {
     )
 
     /**
-     * 直链源（编译期常量，不做在线源市场）。
+     * 编译期内置直链直播频道列表。
      *
-     * 2026-11-21：从 Hululu007 live-sources 的 live.m3u 选取五条公开频道，
-     * 本机 curl -L 五条均 200（CCTV1 有 HLS 重导向）；只收 m3u8，不写凭据参数。
-     * 这些是直播频道，不进入 CmsSources.ALL 的搜索/分类聚合，仅由「我的 → 直播频道」直接打开。
+     * 仅用于直播频道入口直接播放，不参与搜索与分类聚合。
      */
     val DIRECT: List<DirectSource> = listOf(
         DirectSource(
@@ -603,14 +509,7 @@ object CmsSources {
         ),
     )
 
-    /**
-     * 首页分类 Tab
-     *
-     * 【注意】名称必须与采集源的分类名一致，否则匹配失败。
-     * 实测各源通用分类名（2026-10-03）：
-     *   电视剧 / 电影 / 综艺 / 动漫 / 短剧 / 记录片
-     * 曾踩坑：写成「剧集」「纪录片」都匹配不上。
-     */
+    /** 首页分类标签列表，名称必须与采集源返回分类严格一致（例如使用「电视剧」「记录片」）。 */
     val HOME_CATEGORIES: List<String> = listOf(
         "电影", "电视剧", "综艺", "动漫", "短剧", "记录片",
     )
@@ -625,7 +524,7 @@ object CmsSources {
         "记录片" to listOf("记录片", "纪录片", "纪实"),
     )
 
-    /** 按 key 查源；未知返回 null（**不回落第一项**——FR-305） */
+    /** 按唯一标识 `key` 查找源配置，未知标识返回 `null`（不回落默认项）。 */
     fun byKey(key: String?): CmsSource? = ALL.firstOrNull { it.key == key }
 
     /** 全部源的 api 主机集合（供 URL 校验） */

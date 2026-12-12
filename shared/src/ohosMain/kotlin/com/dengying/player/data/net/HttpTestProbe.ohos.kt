@@ -17,11 +17,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
 /**
- * P6-5 端到端验证面：仅供 ArkTS 调试页驱动，不属于业务代码。
+ * 仅供 ArkTS 调试页驱动的测试结果固定缓冲区，不属于业务链路。
  *
- * 为什么用固定缓冲 + 轮询而不是回调指针：结果字符串由 Kotlin 拥有、
- * [startHttpTest] 返回后保持稳定直到下一次调用，ArkTS 侧不需要处理
- * C 回调的生命周期与异常语义；测试串行执行，单槽位足够。
+ * 由 Kotlin 侧持有内存并在 [startHttpTest] 返回后保持稳定至下次调用，使 ArkTS 无需管理 C 回调生命周期；仅支持串行测试。
  */
 
 private const val RESULT_CAPACITY = 256 * 1024
@@ -31,7 +29,6 @@ private val testResultBuffer: CPointer<ByteVar> =
 
 @OptIn(ExperimentalForeignApi::class, ExperimentalNativeApi::class)
 @CName("dengy_start_http_test")
-// 返回 Int 而非 Boolean：K/N 的 Boolean 映射为 unsigned char，桥侧统一按 int32 读取。
 fun startHttpTest(url: String?): Int {
     if (url.isNullOrEmpty()) return 0
     if (!HttpTransport.beginTest()) return 0

@@ -218,7 +218,6 @@ fun HomeFeedSkeleton(
             }
         } else {
             item(key = "sk-hero") {
-                // Hero 与真实版式一致：超宽屏夹到 900dp 并居中。
                 Box(Modifier.fillMaxWidth(), contentAlignment = androidx.compose.ui.Alignment.Center) {
                     SkeletonBlock(
                         block,

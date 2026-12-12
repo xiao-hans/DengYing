@@ -6,10 +6,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /**
- * DIDL-Lite 与 SOAP 报文契约 —— 下发阶段电视「收不收」这套请求，全在这几段字符串。
- *
- * 重点固定三件事：两层转义（片名带 `&`）、`SOAPACTION` 头格式、
- * 状态码 200 之外的「伪成功」（返回 200 但带 `<s:Fault>`）。
+ * DLNA DIDL-Lite 与 SOAP 报文契约测试，覆盖 XML 双层转义、`SOAPACTION` 请求头格式及 HTTP 200 响应中 `<s:Fault>` 错误体的识别。
  */
 class DlnaSoapTest {
 
@@ -29,7 +26,6 @@ class DlnaSoapTest {
     fun `SetAVTransportURI 里的元数据要再转义一层`() {
         val didl = DlnaSoap.didlLite("A&B", url, "video/mp4")
         val soap = DlnaSoap.setAvTransportUri(url, didl)
-        // DIDL 的 < 在 SOAP 文本节点里必须变成 &lt;
         assertTrue(soap.contains("&lt;DIDL-Lite"))
         assertTrue(soap.contains("&lt;dc:title&gt;A&amp;amp;B&lt;/dc:title&gt;"))
         assertTrue(soap.contains("<InstanceID>0</InstanceID>"))

@@ -10,10 +10,9 @@ import com.dengying.player.core.FavoriteItem
 import kotlinx.coroutines.launch
 
 /**
- * 收藏页（FR-502、FR-507、FR-508、FR-509、OPS-005 入口）
+ * 收藏页面的 ViewModel，负责收藏列表的读取与状态管理。
  *
- * 空态的两分法：**「还没有收藏」与「数据由更高版本写入」不是一回事**。
- * 后者说明数据在、只是本版本读不懂；显示成"还没有"会让用户以为收藏丢了。
+ * 空状态严格区分「暂无收藏」与「存储数据版本高于当前应用版本」，防止高版本数据被误判为数据丢失。
  */
 class FavoritesViewModel(
     private val store: Store,
@@ -39,7 +38,6 @@ class FavoritesViewModel(
 
     fun remove(item: FavoriteItem) {
         viewModelScope.launch {
-            // FR-507：未落盘则不刷新列表并给可见提示，条目留在原位
             if (store.removeFavorite(item.vod_id, item.source)) {
                 reload()
             } else {

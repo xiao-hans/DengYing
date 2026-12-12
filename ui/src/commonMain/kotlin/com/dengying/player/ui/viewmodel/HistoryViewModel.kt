@@ -10,10 +10,9 @@ import com.dengying.player.core.HistoryItem
 import kotlinx.coroutines.launch
 
 /**
- * 播放历史页（FR-503/504/505/506/507/508）
+ * 播放历史页面的 ViewModel，负责历史记录展示与续播入口调度。
  *
- * 点击条目 → **直达该集续播**（FR-506）。历史不存媒体地址（会过期），
- * 故由详情页拉一次最新线路后自动进入该集；拉不到就停在详情并提示换线路。
+ * 因历史记录不缓存会过期的媒体直链，点击条目时将通过详情页拉取最新线路后自动跳转续播。
  */
 class HistoryViewModel(
     private val store: Store,
@@ -49,7 +48,7 @@ class HistoryViewModel(
         }
     }
 
-    /** FR-505：先确认再写。清空逻辑移进确认回调——「确认前不写入」由结构保证。 */
+    /** 请求清空播放历史，弹出确认对话框并在用户确认前不执行持久化写入。 */
     fun requestClear() {
         state = state.copy(showClearConfirm = true)
     }
@@ -58,7 +57,7 @@ class HistoryViewModel(
         state = state.copy(showClearConfirm = false)
     }
 
-    /** FR-507：未落盘则保留原列表并给可见提示，不假装已清空 */
+    /** 执行清空播放历史操作；若持久化写入失败，则保留原列表并向界面给出错误提示。 */
     fun doClear() {
         state = state.copy(showClearConfirm = false)
         viewModelScope.launch {

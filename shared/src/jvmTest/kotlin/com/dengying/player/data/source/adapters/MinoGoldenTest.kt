@@ -9,25 +9,14 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
- * 金样本基准：米米4k（MINO）解析层
+ * 米米4k（[MinoParser]）解析层的金样本基准测试。
  *
- * 这批断言在 P3 **批 A 时用 org.json 实现跑绿过**（当时的 `MinoGoldenTest` 在
- * `:app` 里，JUnit 4），批 B 把 [MinoParser] 升舱到 `commonMain` 并改用
- * kotlinx-serialization 后，断言一条未改，仍然必须全绿——这就是「迁移无行为差异」
- * 的证据。
- *
- * 断言写法刻意选「看得见的字面值」而不是整快照比对：快照在实现变更时整片翻红，
- * 看不出到底哪一字段漂了；逐字段字面值能直接指出漂移点。
- *
- * 注：JUnit 4 → kotlin.test 的迁移规则是「message 从首位挪到末位」，
- * `assertEquals(message, expected, actual)` → `assertEquals(expected, actual, message)`。
+ * 采用逐字段字面值断言以精准定位字段解析漂移。
  */
 class MinoGoldenTest {
 
     /** 直接用生产配置里的源对象：样本就是从这个 api 录的，避免测试自建配置漂移 */
     private val source = CmsSources.byKey("ah_mimi4k")!!
-
-    // - 搜索 ----------------
 
     @Test
     fun search_golden_six_items_field_by_field() {
@@ -51,7 +40,6 @@ class MinoGoldenTest {
             "封面应取自 vod_pic；实际=" + first.vod_pic,
         )
 
-        // 逐条 id 顺序：没有因为跳过某些行而错位
         assertEquals(
             listOf(7194L, 24966L, 7192L, 28714L, 28139L, 8771L),
             r.items.map { it.vod_id },
@@ -62,8 +50,6 @@ class MinoGoldenTest {
     fun search_golden_keeps_free_text_remarks() {
         val items = MinoParser.search(Golden.text("mino_search"), source).items
 
-        // 7192 的 vod_remarks 是剧情简介而非「完结」，说明该字段是自由文本，
-        // 解析层不得按枚举校验，否则会把它当脏数据丢掉。
         val busy = items.first { it.vod_id == 7192L }
         assertEquals("吴京点燃木星拯救地球", busy.vod_remarks)
     }
@@ -106,7 +92,6 @@ class MinoGoldenTest {
 
     @Test
     fun search_falls_back_to_short_field_names() {
-        // 该源早期返回苹果 CMS 风格字段、后期改简写，两种都还在线上出现过。
         val body = """{"code":0,"data":{"list":[{"id":42,"title":"短名","pic":"http://p/x.png"}],"total":1}}"""
         val item = MinoParser.search(body, source).items.single()
 
@@ -118,7 +103,6 @@ class MinoGoldenTest {
 
     @Test
     fun search_skips_rows_without_usable_id() {
-        // id 取不到时整行丢弃：后续详情接口靠 id 寻址，留着只会点不进去。
         val body = """{"code":0,"data":{"list":[{"id":0,"title":"无 id"},{"id":7,"title":"有 id"}],"total":2}}"""
         val r = MinoParser.search(body, source)
 
@@ -126,8 +110,6 @@ class MinoGoldenTest {
         assertEquals(7L, r.items[0].vod_id)
         assertEquals(RequestOutcome.SuccessWithData, r.outcome)
     }
-
-    // ---------------- 详情 ----------------
 
     @Test
     fun detail_nonzero_code_returns_null() {
@@ -174,14 +156,10 @@ class MinoGoldenTest {
         assertEquals("更新至12集", MinoParser.detail(body, 1L, source)!!.vod_remarks)
     }
 
-    // ---------------- 换链请求体 ----------------
-
     @Test
     fun parse_body_vod_id_must_be_bare_number() {
         val body = MinoParser.buildParseBody("tok", "m3u8", 7194L)
 
-        // 这条是接口清单里实测出来的硬约束：传字符串会被服务端拒。
-        // 序列化实现换代最容易在这里漂移（把 Long 写成 "7194"），故单独钉一条。
         assertTrue(body.contains("\"vod_id\":7194"), "vod_id 应为裸数字；实际=" + body)
         assertTrue(!body.contains("\"7194\""), "vod_id 不得是字符串；实际=" + body)
     }
@@ -191,17 +169,12 @@ class MinoGoldenTest {
         val body = MinoParser.buildParseBody("tok", "line1", 7L)
         val o = JsonX.parseObject(body)!!
 
-        // 不断言字节级字符串相等：org.json 的 JSONObject 底层是 HashMap，字段顺序
-        // 不稳定；kotlinx 是 LinkedHashMap 保插入序。服务端按 key 取值，顺序无影响。
-        // 该差异已记入 docs/04 §13.1.5 行为差异裁决表。
         assertEquals(3, o.size)
         assertEquals("tok", JsonX.str(o, "url"))
         assertEquals("line1", JsonX.str(o, "from"))
         assertEquals(7L, JsonX.long(o, "vod_id"))
         assertTrue(JsonX.obj(o) != null && !JsonX.isNull(o["vod_id"]), "vod_id 必须存在")
     }
-
-    // ---------------- 换链响应 ----------------
 
     @Test
     fun play_three_level_url_fallback() {
@@ -234,17 +207,12 @@ class MinoGoldenTest {
 
     @Test
     fun play_headers_always_empty() {
-        // 该源换出的地址不需要自定义请求头；字段存在但为空是与其它源统一的形状。
         val r = MinoParser.parsePlay("""{"code":0,"data":{"url":"http://a/1.m3u8"}}""")
         assertEquals("", r.headers)
     }
 
-    // ---------------- 2026-10-31：游客配额（X-Device-ID）与真 parse 样本 ----------------
-
     @Test
     fun quota_exceeded_is_40311_only() {
-        // 40311「今日免费次数已用完」→ 换设备号重试；40110「请登录后观看」其实是
-        // 缺 X-Device-ID 的返回（曾因此误判登录墙），不是配额，不能触发换号
         assertTrue(MinoParser.quotaExceeded("""{"code":40311,"message":"今日免费次数已用完"}"""))
         assertTrue(!MinoParser.quotaExceeded("""{"code":40110,"message":"请登录后观看"}"""))
         assertTrue(!MinoParser.quotaExceeded("""{"code":0}"""))
@@ -254,19 +222,14 @@ class MinoGoldenTest {
 
     @Test
     fun play_golden_real_parse_response() {
-        // 2026-10-31 实抓（tools/dy_capture_1031.py，X-Device-ID 免登录）：
-        // /api/parse 出 cibn 系 CDN 的 m3u8，附 guest_remaining 配额余量字段
         val body = Golden.text("mino_parse2")
         val r = MinoParser.parsePlay(body)
 
         assertTrue(r.url.startsWith("https://cibn-edge-5g.1ljx.com/"), "实际换出 ${r.url.take(60)}")
         assertTrue(r.url.contains(".m3u8"))
         assertEquals("", r.headers)
-        // 响应里确有配额余量字段（文档化信封形状，字段增减时这里先红）
         assertTrue(body.contains("guest_remaining"))
     }
-
-    // ---------------- 去标签工具 ----------------
 
     @Test
     fun strip_html_tags_and_entities() {

@@ -21,24 +21,9 @@ import platform.darwin.NSObject
 import kotlin.coroutines.resume
 
 /**
- * 海报字节下载的 iOS 实现（KMP P5-1）。
+ * 海报字节下载的 iOS 实现，基于 `NSURLSession` 在后台工作线程请求图片数据。
  *
- * ## 与 `:shared` 的 `HttpTransport` 的区别（契约不同，不能复用）
- *
- * `HttpTransport` **不跟随重定向**（两个BT 的换链必须看到原始 302）；
- * 海报加载**必须跟随** —— 图床普遍用 302 把请求转到实际 CDN 节点，
- * 不跟随就取不到图。故这里独立实现，用 [FollowRedirects] 显式接管。
- *
- * ## 契约（与 commonMain 的 Kdoc 逐条一致）
- *
- * 1. 不抛异常：非 2xx、空体、超时、任何异常一律返回 `null`。
- * 2. 跟随重定向：`NSURLSession` 默认就跟随，这里用 delegate 显式表达意图，
- *    避免将来被误改成"不跟随"。
- * 3. 无条件收尾：`finishTasksAndInvalidate()` 释放 session 与其连接。
- * 4. 内部切后台线程：`NSURLSession` 自带工作线程。
- *
- * **运行时未验证（需 macOS）**：只通过 Windows 上的 klib 编译验证，
- * 真实请求行为需在 macOS/真机上验证（见 docs/04 §16.7）。
+ * 通过 [FollowRedirects] 显式跟随 CDN 重定向，并在请求结束后释放会话；非 2xx、空响应体、超时或异常时返回 `null`。
  */
 @OptIn(ExperimentalForeignApi::class)
 actual object PosterFetch {
@@ -82,13 +67,7 @@ actual object PosterFetch {
         }
     }
 
-    /**
-     * 显式表达「跟随重定向」。
-     *
-     * `NSURLSession` 的默认行为本来就跟随，实现这个 delegate 只是为了把意图
-     * 写进代码 —— 否则将来有人照 `HttpTransport` 的样子改成不跟随，
-     * 图床的 302 就会静默返回空体。
-     */
+    /** 显式允许 `NSURLSession` 跟随 HTTP 重定向的代理，用于支持图床 CDN 的 302 跳转。 */
     @OptIn(ExperimentalForeignApi::class)
     private class FollowRedirects : NSObject(), NSURLSessionTaskDelegateProtocol {
         override fun URLSession(
@@ -98,7 +77,6 @@ actual object PosterFetch {
             newRequest: NSURLRequest,
             completionHandler: (NSURLRequest?) -> Unit,
         ) {
-            // 回传 newRequest = 跟随该重定向（回 null 才是不跟随）。
             completionHandler(newRequest)
         }
     }

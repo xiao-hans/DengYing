@@ -9,27 +9,13 @@ import com.dengying.player.data.json.JsonX
 import kotlinx.serialization.json.JsonObject
 
 /**
- * 苹果CMS 协议（含 api2233 变体）的**纯解析层**。
+ * 苹果CMS 协议（含 `api2233` 变体）的纯文本解析器。
  *
- * 分界线与 `MinoParser` 一致：本文件只做「响应文本 → 结果对象」，不发请求、不看状态码。
- * 这样解析规则可以用金样本离线钉住，而网络部分留在 `:app` 的 `CmsAdapter`。
- *
- * KMP P3：原实现用 `org.json`，行为细节（`optString` 对 null 字面量返回 `"null"`、
- * 数字自动转文本、`optInt` 对 `"12"` 也能取到 12）由 [JsonX] 逐条复刻。
- * 迁移前该文件有 85 处 org.json 调用（`optString` 17、`optJSONObject` 8、`optInt` 6 …），
- * 是 9 个适配器里最大的一处。
- *
- * 【协议字段名保持 `vod_*` 原样】不做驼峰转换——转换一次就多一处「哪一层负责映射」的歧义。
+ * 仅负责将响应文本映射为领域结果对象，不发起网络请求；保留 `vod_*` 原始字段语义并基于 [JsonX] 实现跨平台解析。
  */
 object CmsParser {
 
-    /**
-     * 失败结果（保留 `err` 供页面提示）。
-     *
-     * FR-108：**区分两种失败**——`RequestFailed`（未拿到可用响应）与
-     * `ParseFailed`（拿到 2xx 但结构不合规）。两者都触发故障转移，
-     * 但对用户的含义不同（网络问题 vs 站点改版）。
-     */
+    /** 构造保留错误提示 `err` 的失败结果，并区分 `RequestFailed` 与 `ParseFailed` 两类故障。 */
     fun failed(
         source: CmsSource,
         page: Int,
@@ -47,12 +33,9 @@ object CmsParser {
         failed(source, page, "响应非 JSON", RequestOutcome.ParseFailed)
 
     /**
-     * 标准响应 → 内部结果（`list` 逐项打 `_source`）。
+     * 将标准响应文本解析为 [FetchResult]，为每条结果附加 `_source` 标识。
      *
-     * FR-108：**空列表是 `SuccessNoData`，不是失败**。
-     *
-     * 入参为响应文本而非已解析对象：`:app` 那边原本先 `safeJson` 再传对象，
-     * 现在把「解析失败」也收进来，少一处 `?: return` 的机会。
+     * JSON 解析失败时返回失败结果，条目列表为空时返回 `SuccessNoData`。
      */
     fun fill(body: String, source: CmsSource, page: Int): FetchResult {
         val raw = JsonX.parseObject(body) ?: return parseFailed(source, page)
@@ -110,10 +93,9 @@ object CmsParser {
     }
 
     /**
-     * 分类表响应（ac=list）
+     * 解析 `ac=list` 分类表响应。
      *
-     * `type_pid` 必须是「字段存在且不是 null」才给非 null 值：顶级分类不下发该字段，
-     * 若直接 `optInt(..., 0)` 会把顶级和「父 id 真是 0」混成一样。
+     * 仅当 `type_pid` 字段存在且非 `null` 时保留非空值，以区分顶级分类与父 ID 为 `0` 的分类。
      */
     fun classes(body: String): List<CmsClass> {
         val raw = JsonX.parseObject(body) ?: return emptyList()
@@ -133,8 +115,6 @@ object CmsParser {
         }
         return out
     }
-
-    // ---------------- api2233 变体 ----------------
 
     /**
      * api2233 搜索响应：非标端点 + `info.vod.list` 嵌套。

@@ -15,17 +15,9 @@ import platform.CoreCrypto.CC_SHA256
 import platform.CoreCrypto.CC_SHA256_DIGEST_LENGTH
 
 /**
- * [Hash] 的 iOS 实现（KMP P5-1）
+ * [Hash] 的 iOS 实现，基于 `CommonCrypto` 的 C API（`CC_MD5`、`CC_SHA1`、`CC_SHA256`）计算摘要。
  *
- * 走 `CommonCrypto` 的 C API（`CC_MD5` / `CC_SHA1` / `CC_SHA256`）——
- * 与 JVM 侧 `java.security.MessageDigest` 一一对应，且是系统自带，不引第三方库
- * （与 SEC-001「运行时依赖清单为空」的取舍一致）。
- *
- * 【为什么不用 `CryptoKit`】那是 Swift 专用框架，Kotlin/Native 的 cinterop 拿不到；
- * `CommonCrypto` 是纯 C 头文件，可直接绑定。
- *
- * 【空输入的边界】`usePinned { addressOf(0) }` 对空数组非法，故空输入单独走
- * `null` 指针 + 长度 0 的分支——`CC_*` 系列允许 `data = NULL` 当且仅当 `len = 0`。
+ * 空输入会显式传入 `NULL` 指针与长度 `0`，避免对空数组调用 `usePinned`。
  */
 @OptIn(ExperimentalForeignApi::class)
 actual object Hash {

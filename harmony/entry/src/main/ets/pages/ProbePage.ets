@@ -1,6 +1,4 @@
 import { hilog } from '@kit.PerformanceAnalysisKit';
-// SizeResult 是全局 ambient 接口（component/common.d.ts:29873 declare interface SizeResult），
-// 不在 @kit.ArkUI 的导出面里 —— 从 import 列表去掉，直接用全局声明。
 import { UIContext, NodeController, FrameNode, RenderNode, DrawContext } from '@kit.ArkUI';
 import { drawing } from '@kit.ArkGraphics2D';
 
@@ -8,17 +6,9 @@ const DOMAIN = 0x0000;
 const TAG = 'DY/Probe';
 
 /**
- * 纯 ArkTS 探针页（2026-11-05）。
+ * 独立于 Compose 与 Kotlin/Native 链路的纯 ArkUI `RenderNode` 绘制探针节点。
  *
- * 目的：把「鸿蒙 Compose 首帧不上屏」的问题与 Compose/Kotlin/har 完全隔离。
- * 本页只用 ArkUI 自己的 NodeContainer + NodeController + RenderNode，
- * 不 import compose、不 import libentry.so、不调用任何 Kotlin 代码。
- *
- * 判定方式（看 hilog 里 DY/Probe 的计数）：
- *   - RenderNode.draw 有计数、且截图能变蓝 → ArkUI 的 RenderNode 绘制链路正常，
- *     问题在我们 .so / har 的契约侧。
- *   - RenderNode.draw 恒为 0 → 模拟器（API 23 x86_64）本身不支持 RenderNode 绘制，
- *     与 `getWindowDecorVisible: Capability not supported` 同源，属设备能力缺失。
+ * 仅依赖 ArkUI 原生 `NodeContainer`、`NodeController` 与 `RenderNode` 执行基础绘制并通过 `hilog`（`DY/Probe`）记录绘制次数，用于验证宿主 ArkUI 渲染链路本身是否工作。
  */
 class ProbeRenderNode extends RenderNode {
   private drawCount: number = 0;

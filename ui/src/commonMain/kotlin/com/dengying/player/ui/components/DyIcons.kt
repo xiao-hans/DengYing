@@ -26,38 +26,11 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
 /**
- * 灯影的自绘矢量图标集（补齐 FR-709 ③「图标用矢量而非字体字形」）。
+ * 应用内置的纯 Compose `Path` 自绘矢量图标集。
  *
- * ## 为什么手绘，而不是引图标库 / 用 iconfont 资源
- *
- * 三条现成路线都被否掉：
- *
- * 1. **`material-icons-extended`**：45.6 MB 的 aar（约 5000 个图标），本应用只需要
- *    二十来个图形。它会拖长每次构建的 `mergeExtDexDebug`（实测 16.6s），包体多 20 MB。
- * 2. **`core-ktx` 自带的那 30 多个 `Icons.Filled.*`**：播放/暂停能覆盖，但**没有
- *    上一集 / 下一集 / 全屏 / 亮度 / 搜索历史**，一套里缺一半 → 最后还是得手绘。
- * 3. **iconfont 的 TTF 字体包**：本质仍是"字体字形"，要往 `res/font` 塞字体文件再靠
- *    码位映射取图。字体缺字/字重不一致时渲染成方框——本仓
- *    `res/drawable/ic_launcher_foreground.xml` 头注释里记的就是这个老坑。
- *    （iconfont 平台也支持导出 SVG，但 SVG 还要经 VectorDrawable 解析一层，
- *    且 `pathData` 里嵌的 `<clipPath>`/变换未必兼容，收益不如直画 Path。）
- *
- * 所以：**Compose `Path` 手绘，零依赖、纯矢量、任意尺寸清晰**，造型口径自己掌握。
- *
- * ## 统一口径
- *
- * - 画布固定 **24×24** 网格（与 Material 图标网格一致，便于互相替换/对齐）。
- * - 线宽 2、端点与连接均为圆角；实心图形（播放三角、暂停条）走 [DrawScope.fill]。
- * - 图标本身**不含颜色**，颜色由调用方传入。
- *
- * ## 命名
- *
- * 与 Material 同义的用同名（`Play` / `Pause` / `ArrowBack` / `Search` / `Close`），
- * 应用特有的（[Lantern] 灯形、[ClearAll] 这类语义动作）用自造名——名字说清**动作**。
+ * 统一采用 24×24 网格、圆角端点与线宽 2（实心图形使用 `DrawScope.fill`），图标本身不含颜色，由调用方通过着色参数控制。
  */
 object DyIcons {
-
-    // ------------------------------------------------------------ 播放控制
 
     /** 播放：实心三角 */
     val Play: DyIcon = icon { p ->
@@ -106,39 +79,26 @@ object DyIcons {
         p.fill(Path().apply { moveTo(11f, 6f); lineTo(3f, 12f); lineTo(11f, 18f); close() })
     }
 
-    // ------------------------------------------------------------ 窗口 / 手势调节
-
-    /**
-     * 进入全屏：四个角括号（向外张开）。
-     *
-     * 【为什么只画角括号】初版在里面又加了一组斜向短线希望“更像放大”，
-     * 但括号已经在角上，短线只能向内指——反而读成“退出全屏”。
-     * 两个方向性图标必须**只差一个方向**，多出来的装饰就是这个差的敌人。
-     */
+    /** 进入全屏图标：向外张开的四个角括号。 */
     val Fullscreen: DyIcon = icon { p ->
         p.stroke(
             Path().apply {
-                moveTo(4f, 9f); lineTo(4f, 4f); lineTo(9f, 4f)      // 左上
-                moveTo(15f, 4f); lineTo(20f, 4f); lineTo(20f, 9f)   // 右上
-                moveTo(20f, 15f); lineTo(20f, 20f); lineTo(15f, 20f) // 右下
-                moveTo(9f, 20f); lineTo(4f, 20f); lineTo(4f, 15f)   // 左下
+                moveTo(4f, 9f); lineTo(4f, 4f); lineTo(9f, 4f)
+                moveTo(15f, 4f); lineTo(20f, 4f); lineTo(20f, 9f)
+                moveTo(20f, 15f); lineTo(20f, 20f); lineTo(15f, 20f)
+                moveTo(9f, 20f); lineTo(4f, 20f); lineTo(4f, 15f)
             }
         )
     }
 
-    /**
-     * 退出全屏：四个角括号**向内收**。
-     *
-     * 与 [Fullscreen] 同一组角、同一线宽，只管两对坐标的“里/外”——
-     * 並排看就是一组镜像，不会让用户猜哪个是进、哪个是退。
-     */
+    /** 退出全屏图标：与 [Fullscreen] 同网格与线宽但向内收拢的四个角括号。 */
     val FullscreenExit: DyIcon = icon { p ->
         p.stroke(
             Path().apply {
-                moveTo(9f, 4f); lineTo(9f, 9f); lineTo(4f, 9f)      // 左上
-                moveTo(15f, 4f); lineTo(15f, 9f); lineTo(20f, 9f)   // 右上
-                moveTo(15f, 20f); lineTo(15f, 15f); lineTo(20f, 15f) // 右下
-                moveTo(9f, 20f); lineTo(9f, 15f); lineTo(4f, 15f)   // 左下
+                moveTo(9f, 4f); lineTo(9f, 9f); lineTo(4f, 9f)
+                moveTo(15f, 4f); lineTo(15f, 9f); lineTo(20f, 9f)
+                moveTo(15f, 20f); lineTo(15f, 15f); lineTo(20f, 15f)
+                moveTo(9f, 20f); lineTo(9f, 15f); lineTo(4f, 15f)
             }
         )
     }
@@ -184,8 +144,6 @@ object DyIcons {
             1.8f,
         )
     }
-
-    // ------------------------------------------------------------ 导航与通用
 
     /** 返回：左向箭头（替换原来的全角 `‹` 字形，后者粗细随字重漂移） */
     val ArrowBack: DyIcon = icon { p ->
@@ -290,13 +248,13 @@ object DyIcons {
     val ClearAll: DyIcon = icon { p ->
         p.stroke(
             Path().apply {
-                moveTo(9.4f, 4.4f); lineTo(14.6f, 4.4f)      // 提手
-                moveTo(3.6f, 7.4f); lineTo(20.4f, 7.4f)      // 盖
-                moveTo(6.2f, 7.4f)                            // 桶身
+                moveTo(9.4f, 4.4f); lineTo(14.6f, 4.4f)
+                moveTo(3.6f, 7.4f); lineTo(20.4f, 7.4f)
+                moveTo(6.2f, 7.4f)
                 lineTo(7.3f, 19.4f)
                 lineTo(16.7f, 19.4f)
                 lineTo(17.8f, 7.4f)
-                moveTo(10.3f, 10.8f); lineTo(10.6f, 15.8f)   // 内线
+                moveTo(10.3f, 10.8f); lineTo(10.6f, 15.8f)
                 moveTo(13.7f, 10.8f); lineTo(13.4f, 15.8f)
             },
             2f,
@@ -347,28 +305,20 @@ object DyIcons {
         )
     }
 
-    // ------------------------------------------------------------ 品牌：灯影
-
-    /**
-     * 灯影的品牌灯形（首页标题旁的小标记）。
-     *
-     * 与自适应图标前景 `res/drawable/ic_launcher_foreground.xml` **同一造型**：
-     * 上窄下宽的梯形灯罩 + 顶部横杆 + 两级光晕。这里用圆角描边版本，
-     * 使其在 20dp 尺寸下仍然清晰（启动图标那份是实心填充，二者视觉同源）。
-     */
+    /** 品牌灯形图标，采用与启动图标前景同源的梯形灯罩、顶部横杆与光晕圆角描边造型。 */
     val Lantern: DyIcon = icon { p ->
-        p.bar(8.4f, 15.6f, 2.8f, 4.4f)                       // 灯顶横杆
+        p.bar(8.4f, 15.6f, 2.8f, 4.4f)
         p.stroke(
             Path().apply {
-                moveTo(9.4f, 4.8f); lineTo(14.6f, 4.8f)      // 灯罩：上窄下宽
+                moveTo(9.4f, 4.8f); lineTo(14.6f, 4.8f)
                 lineTo(17.6f, 15.4f)
                 lineTo(6.4f, 15.4f)
                 close()
             },
             1.9f,
         )
-        p.bar(8.6f, 15.4f, 17.2f, 18.6f)                     // 光晕一级
-        p.bar(10.2f, 13.8f, 20.2f, 21.6f)                    // 光晕二级
+        p.bar(8.6f, 15.4f, 17.2f, 18.6f)
+        p.bar(10.2f, 13.8f, 20.2f, 21.6f)
     }
 
     /** 分类：四宫格（四个圆角块，Material dashboard 造型） */
@@ -412,13 +362,7 @@ object DyIcons {
         p.ring(14f, 17f, 2.6f, 1.7f)
     }
 
-    /**
-     * 设置：齿轮。
-     *
-     * 用 Material Icons `settings` 的官方 24×24 pathData 逐段转成 Path（外圈 12 齿 + 内圈孔，
-     * EvenOdd 挖空）。此前是手写折线近似，齿形不对称，缩小到 20dp 后看着像「不规则花形」，
-     * 故整段替换为官方轮廓。填充色由 [Pen] 统一 tint，不写死颜色。
-     */
+    /** 设置图标：基于 24×24 网格的 12 齿环形齿轮（EvenOdd 挖空），填充色由 [Pen] 统一着色。 */
     val Settings: DyIcon = icon { p ->
         p.fill(
             Path().apply {
@@ -473,21 +417,12 @@ object DyIcons {
         )
     }
 
-    /**
-     * QQ 官方企鹅标识（多色矢量重绘）。
-     *
-     * 不是 `Text("Q")`、不是 emoji、不引字体/位图：按 QQ 企鹅的
-     * 「黑身 + 白肚 + 红围巾 + 黄脚」品牌配色画 Path，调用方传
-     * `tint = Color.Unspecified` 走 [multiIcon] 分支；单色 tint 时退化为黑色剪影，
-     * 保证任意主题下都能绘制。此处色值是 QQ 品牌标识的固定组成部分，
-     * 不是页面表面/文字配色，不随深浅主题切换。24×24 网格与其余图标一致。
-     */
+    /** QQ 企鹅多色矢量标识，固定使用品牌配色绘制，传入单色 tint 时退化为单色剪影。 */
     val QQ: DyIcon = multiIcon {
         val black = Color(0xFF1B1B1B)
         val white = Color(0xFFFFFFFF)
         val red = Color(0xFFE6162D)
         val yellow = Color(0xFFFFB800)
-        // 双脚
         drawPath(
             Path().apply {
                 addPath(ovalPath(5.2f, 19.6f, 10.1f, 22f))
@@ -500,7 +435,6 @@ object DyIcons {
             },
             yellow,
         )
-        // 身体 + 头 + 双翼：贝塞尔勾出企鹅轮廓
         val body = Path().apply {
             moveTo(12f, 1.8f)
             cubicTo(8.4f, 1.8f, 6.2f, 4.6f, 6.2f, 8.5f)
@@ -515,14 +449,12 @@ object DyIcons {
             close()
         }
         drawPath(body, black)
-        // 白肚皮（下宽上窄的椭圆）
         drawPath(
             Path().apply {
                 addPath(ovalPath(8.3f, 9.6f, 15.7f, 19.2f))
             },
             white,
         )
-        // 眼睛（白底 + 黑瞳，错位形成 QQ 的呆萌视角）
         drawPath(
             Path().apply {
                 addPath(ovalPath(9.2f, 6.4f, 11.4f, 9.2f))
@@ -547,7 +479,6 @@ object DyIcons {
             },
             black,
         )
-        // 黄嘴
         drawPath(
             Path().apply {
                 moveTo(10.6f, 9.4f)
@@ -557,7 +488,6 @@ object DyIcons {
             },
             yellow,
         )
-        // 红围巾（横带 + 右侧飘带）
         drawPath(
             Path().apply {
                 moveTo(6.9f, 11.3f)
@@ -590,14 +520,10 @@ object DyIcons {
     )
 }
 
-// ---------------------------------------------------------------- 内部：构建与绘制
-
 /**
- * 一个图标的绘制描述：在 **24×24 网格坐标**里画。
+ * 基于 24×24 网格坐标系的矢量图标绘制描述。
  *
- * 【为什么存 lambda 而不是 Path 常量】Path 一旦被某个 `DrawScope` 按特定 density
- * 栅格化就与那次绘制绑定，跨尺寸复用会有语义歧义。用"每次绘制现算"最省心；
- * 代价是每次重建几条 Path——图标数量极少，可忽略。
+ * 以绘制回调而非静态 `Path` 常量存储图形，避免跨尺寸与密度复用时的栅格化绑定问题。
  */
 class DyIcon internal constructor(
     internal val render: DrawScope.(Color) -> Unit,
@@ -635,12 +561,7 @@ private fun multiIcon(block: DrawScope.() -> Unit): DyIcon = DyIcon(
     renderBrand = block,
 )
 
-/**
- * 24 网格画笔。
- *
- * 调用它的 `DrawScope` **已经**被 [DyIcon] 缩放到 24 单位见方，所以这里所有坐标
- * 都按 24 网格写，`size` 变化时线宽与几何一起等比缩放。
- */
+/** 24×24 网格坐标系画笔，在已缩放的 `DrawScope` 上统一执行等比填充与描边。 */
 private class Pen(private val scope: DrawScope, private val color: Color) {
 
     fun fill(path: Path) {
@@ -688,7 +609,6 @@ private class Pen(private val scope: DrawScope, private val color: Color) {
     }
 }
 
-
 /** 椭圆轮廓（近似贝塞尔）：避免依赖各平台 Path.addOval 扩展，commonMain 通用 */
 private fun ovalPath(left: Float, top: Float, right: Float, bottom: Float): Path {
     val cx = (left + right) / 2f
@@ -715,7 +635,6 @@ private fun starPath(): Path {
     return Path().apply {
         for (i in 0 until 10) {
             val r = if (i % 2 == 0) outer else inner
-            // kotlin.math 而非 java.lang.Math：后者在 Kotlin/Native 上不存在。
             val a = (-90 + i * 36) * kotlin.math.PI / 180.0
             val x = 12f + (r * kotlin.math.cos(a)).toFloat()
             val y = cy + (r * kotlin.math.sin(a)).toFloat()
@@ -726,15 +645,14 @@ private fun starPath(): Path {
 }
 
 /**
- * 画一个图标。
+ * 绘制指定矢量图标。
  *
- * 尺寸口径：默认 [size] = 24dp（Material 图标网格），**视觉尺寸与热区解耦**——
- * 热区由调用方的 `Modifier.size()` / `clickable` 决定，见 `PlayerScreen` 的 `CtrlIcon`。
+ * 默认视觉边长 [size] 为 24dp，视觉尺寸与交互热区解耦，热区由外部修饰符决定。
  *
- * @param icon 图标句柄（见 [DyIcons]）
- * @param tint 填充/描边色
+ * @param icon 图标句柄，见 [DyIcons]
+ * @param tint 填充或描边着色
  * @param size 图标视觉边长
- * @param contentDescription 无障碍描述；null = 装饰图，不朗读
+ * @param contentDescription 无障碍朗读描述，为 null 时作为装饰图忽略
  */
 @Composable
 fun DyIcon(
@@ -754,7 +672,6 @@ fun DyIcon(
         contentAlignment = Alignment.Center,
     ) {
         Canvas(Modifier.size(size)) {
-            // 把 24 网格等比映射到实际像素；stroke 宽度随变换一起缩放
             val k = this.size.width / 24f
             if (k <= 0f) return@Canvas
             scale(scaleX = k, scaleY = k, pivot = Offset.Zero) {

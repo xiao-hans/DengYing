@@ -8,21 +8,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 
-/**
- * 详情缓存条目是否已带可播放线路（非空 `vod_play_url`）。
- *
- * 命中完整缓存时，详情页即可立即进入就绪态并并发拉取跨源播放源，
- * 不必等待后台 SWR `fetchDetail` 返回后才启动。
- */
+/** 判断详情缓存条目是否已包含非空的可播放线路（`vod_play_url`）。 */
 internal fun hasPlayableCachedDetail(cached: VideoItem?): Boolean =
     cached != null && !cached.vod_play_url.isNullOrBlank()
 
-/**
- * 详情页首集预解析槽位：负责在途句柄管理、代际作废保护与进程级直链缓存复用。
- *
- * 独立成轻量类以便在 JVM 单测中直接验证「命中缓存免解析」「点击复用在途预解析」
- * 与「换源/换线代际作废不污染缓存」，不依赖 Android/Compose 运行时。
- */
+/** 详情页首集预解析槽位，负责在途请求句柄管理、代际作废保护与进程级直链缓存复用。 */
 internal class PreResolveSlot(
     private val urlCache: UrlCacheStore,
 ) {

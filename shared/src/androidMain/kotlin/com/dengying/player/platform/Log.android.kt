@@ -3,12 +3,9 @@ package com.dengying.player.platform
 import android.util.Log as AndroidLog
 
 /**
- * [Log] 的 Android 实现
+ * [Log] 的 Android 平台实现。
  *
- * 【23 字符截断】`android.util.Log` 对 tag 长度有硬限制：旧版本直接抛
- * `IllegalArgumentException("Log tag \"...\" exceeds limit of 23 characters")`，
- * 新版本静默截断。这里显式截断，行为与新旧版本都一致，也不会因为
- * 某个调用方改长了 tag 而在旧设备上崩。
+ * 显式将日志 `tag` 截断至 23 个字符以内，兼容旧版本 `android.util.Log` 的长度限制以防止抛出 `IllegalArgumentException`。
  */
 actual object Log {
 

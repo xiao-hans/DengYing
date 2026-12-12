@@ -5,11 +5,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * 亮屏续播判定（计划 14 目标 3）。
+ * 前台唤醒时的自动续播判定契约测试。
  *
- * 回归的是这条 bug：`MainActivity.onStart` 无条件 `peek()?.play()`，
- * 于是熄屏/切后台回来的第一帧就开始播——哪怕用户是自己按暂停才离开的，
- * 哪怕播放器已经被销毁。判定收敛成纯函数，只为让这两条边界可测。
+ * 验证用户主动暂停或播放器已销毁等边界条件下不应在回到前台时自动恢复播放。
  */
 class ForegroundResumePolicyTest {
 
@@ -28,8 +26,6 @@ class ForegroundResumePolicyTest {
         assertFalse(shouldResumeAfterStop(wasPlayingBeforeStop = true, surfaceCount = 0))
         assertFalse(shouldResumeAfterStop(wasPlayingBeforeStop = false, surfaceCount = 0))
     }
-
-    // ── DVP §12：发现页预览引擎是独立实例，退后台必须一起停、回前台按各自状态恢复 ──
 
     @Test
     fun 只有预览引擎在播且有画面时恢复预览() {

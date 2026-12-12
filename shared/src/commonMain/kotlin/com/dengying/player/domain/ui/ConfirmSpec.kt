@@ -1,18 +1,9 @@
 package com.dengying.player.domain.ui
 
 /**
- * 破坏性操作二次确认（FR-505）—— 纯文案策略
+ * 破坏性操作（如清空历史记录）的二次确认文案与默认焦点策略。
  *
- * 需求：清空历史需要二次确认；**确认前不写入**；**取消无副作用**。
- *
- * 本对象只给文案与「确认按钮是否为默认焦点」的策略，可在本地断言；
- * 真正的对话框调用在 Compose 层（`ConfirmDialog`），只在页面里跑。
- *
- * 默认焦点放在**取消**上：清空是不可逆的破坏性操作，
- * 误触一次就丢光记录；默认焦点落在确认键会让「连点两下」直接清空。
- *
- * 适用范围：历史与搜索历史等**用户可再积累**的数据。
- * 收藏不适用本对象——它由用户在条目上逐条取消，不提供批量清空入口。
+ * 默认焦点置于取消键以防止连续点击误操作；确认前不产生写入，取消无副作用，不适用于逐条取消的收藏项。
  */
 object ConfirmSpec {
 
@@ -44,12 +35,7 @@ object ConfirmSpec {
         focusCancel = true,
     )
 
-    /**
-     * 判定对话框内容是否可用于破坏性确认。
-     *
-     * 供单测断言用：确认键文案不得是「确定」这类无信息文案，
-     * 且破坏性操作的默认焦点必须在取消键上。
-     */
+    /** 校验确认弹窗配置是否满足破坏性操作规范（确认键须有明确动作文案，且默认焦点位于取消键）。 */
     fun isDestructiveSpecValid(spec: Spec): Boolean {
         if (spec.confirmText.isEmpty() || spec.cancelText.isEmpty()) return false
         if (spec.confirmText == spec.cancelText) return false

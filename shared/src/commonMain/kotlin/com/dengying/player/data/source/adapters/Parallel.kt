@@ -3,13 +3,7 @@ package com.dengying.player.data.source.adapters
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 
-/**
- * 小型并发工具：把「并行发两个请求」写成一行。
- *
- * 为什么单独成文件而不是每个适配器各写一次 `async/await`：
- * 搜索的「双端点并行」策略在 CMS 与几个变体里共用，两处各写一遍会让
- * 「并行还是串行」这件事出现两套实现，而它正是性能契约（FR-202）的一部分。
- */
+/** 轻量级并发辅助工具，用于将两个请求并行发起并按入参顺序返回结果。 */
 object Parallel {
 
     /** 两路并行，按入参顺序返回结果 */

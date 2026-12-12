@@ -7,20 +7,12 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
- * 播放进度推进循环：**同一时刻只允许一个 Job**。
+ * 播放进度推进循环，同一时刻仅允许存在一个运行中的 `Job`。
+ * 重复启动会先取消既有循环，避免状态写入与协程累积。
  *
- * 【为什么要有这个类】`PlayerListener.onPlaying` 不是"每次播放只调一次"——
- * ExoPlayer 在暂停→播放、seek 后恢复、缓冲结束后都会重新触发；`PlaybackSession`
- * 里也曾因此累积过多个 `while (true)`（见其注释）。旧实现每收到一次 `onPlaying`
- * 就 `launch` 一个新循环，协程与状态写入随播放次数线性增长，旧 ViewModel 被单例
- * 引擎监听器持有后循环还永不停止（审计 B-6）。
- *
- * 把"只启动一次 + 可取消"的语义下沉到这里，让 `:ui:jvmTest` 能用虚拟时钟直接
- * 断言（View 层的 `viewModelScope` 依赖 `Dispatchers.Main`，不适合单独驱动）。
- *
- * @param scope 循环所属作用域（生产传 `viewModelScope`）
- * @param intervalMs 推进间隔
- * @param onTick 每次推进执行；可调用 [stop] 让循环在本次回调后退出
+ * @param scope 循环所属协程作用域
+ * @param intervalMs 推进间隔（毫秒）
+ * @param onTick 每次推进回调；可在回调内调用 [stop] 终止循环
  */
 internal class PlaybackProgressLoop(
     private val scope: CoroutineScope,
@@ -46,7 +38,6 @@ internal class PlaybackProgressLoop(
                     onTick()
                 }
             } finally {
-                // 只清理自己这一代：stop() 之后又 start() 的新 Job 不能被旧循环清掉。
                 if (job === coroutineContext[Job]) job = null
             }
         }

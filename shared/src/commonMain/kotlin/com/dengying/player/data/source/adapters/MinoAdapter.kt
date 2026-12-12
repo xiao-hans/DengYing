@@ -13,19 +13,9 @@ import com.dengying.player.platform.UrlCodec
 import kotlin.random.Random
 
 /**
- * 适配器：米米4k（MINO / 星影）—— 普通 JSON + `/parse` 换链
+ * 米米4k（MINO）数据源适配器，负责搜索、详情拉取及 `/parse` 换链请求。
  *
- * 接口形态（AH 接口清单 §1.1）：
- *   GET  {base}/api/search?wd=&page=1&limit=20   搜索
- *   GET  {base}/api/videos/{vod_id}              详情
- *   POST {base}/api/parse                        {url, from, vod_id} → 最终 m3u8/mp4/iframe
- *
- * 详情里的播放地址是**线路 token**，本地无法解密，必须经 `/parse` 换取（`direct=false`）。
- * **注意 `vod_id` 必须是整数，传字符串会被拒**。
- *
- * 实测（2026-10-31，对照 AH 清单第四轮）：全链免登录可播——此前 40110「请登录后观看」
- * 的根因是请求缺 `X-Device-ID` 头；游客每日约 2 次解析配额也绑在这个头上
- * （code:40311 用尽，换新设备号即重置，见 [rotateDeviceId]）。
+ * 详情返回的播放地址为加密线路令牌，需携带 `X-Device-ID` 请求头经 `/parse` 换取最终流地址；请求参数中的 `vod_id` 必须为整数，配额耗尽时通过 [rotateDeviceId] 更换设备号重试。
  */
 object MinoAdapter {
 
@@ -36,11 +26,9 @@ object MinoAdapter {
         UrlCodec.encode(s)
 
     /**
-     * 游客设备号（32 位 hex，任意 md5 形态即可）。
+     * 游客设备标识（32 位十六进制字符串），用于填充 `X-Device-ID` 请求头以获取 `/parse` 免费解析配额。
      *
-     * 服务端把每日免费解析配额绑在 `X-Device-ID` 上：缺失时 `/parse` 一律
-     * code:40110「请登录后观看」，用尽时 code:40311。按进程生成一次，
-     * 配额用尽由 [resolvePlay] 换号重试（换号即重置配额）。
+     * 按进程初始化，配额耗尽（错误码 `40311`）时由 [resolvePlay] 更换新标识并重试。
      */
     private var deviceId: String = newDeviceId()
 
@@ -66,8 +54,6 @@ object MinoAdapter {
         val r = HttpClient.get(url, headers(), CONNECT_MS, READ_MS)
         if (r.status != 200) return failed(source, 1, "HTTP ${r.status}")
 
-        // 解析层看不到 HTTP 状态码，页号只能由解析结果决定；
-        // 该源的搜索接口没有分页参数，故恒为 1，与拆开前一致。
         return MinoParser.search(r.body, source)
     }
 
@@ -95,7 +81,6 @@ object MinoAdapter {
             "X-Device-ID" to deviceId,
         )
         var r = HttpClient.post("${source.api}/parse", payload, parseHeaders(), CONNECT_MS, READ_MS)
-        // 40311「今日免费次数已用完」：配额绑在设备号上，换号即重置，重试一次
         if (MinoParser.quotaExceeded(r.body)) {
             deviceId = newDeviceId()
             r = HttpClient.post("${source.api}/parse", payload, parseHeaders(), CONNECT_MS, READ_MS)

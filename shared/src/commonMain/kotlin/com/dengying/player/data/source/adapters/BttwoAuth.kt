@@ -9,28 +9,9 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 /**
- * 两个BT（bttwo.life）登录态（AH 视频逆向接口，`AH视频_后端接口清单.md` §9.2）。
+ * 管理两个BT（bttwo.life）的登录态与会话 Cookie。
  *
- * ## 协议（站点 JS `bttwo_app_bundle.js`，已实测）
- *
- * 1. `GET /api/login/nonce` → `{code:200, data:{nonce}}`
- * 2. `POST /api/login`，body `{username, password, client_ts, client_nonce, client_sign}`，
- *    `client_sign = javaHashCode("nbmv_login_v1|{ts}|{user小写}|{pass}|{nonce}")` 8 位 hex
- * 3. 成功响应 `code == 200`，服务端 `Set-Cookie: nbmovie_session=...`
- * 4. 登录后播放页下发的 `userlink` 变成登录值 → 4K 档解锁、可用线路更多；
- *    播放请求 `k` 与 cookie **都要带**（清单 §9.2 实测：只带其一 → 401）
- *
- * ## 存储口径
- *
- * 会话 cookie 与用户名直接存 [KeyValueStore]（不走 [com.dengying.player.data.store.Store]
- * 的信封/剪枝——登录态不是列表资产，一个键一个值，信封那套是给列表用的）。
- * [init] 由宿主（DengYingApp）在装配时调用；未 init 时全部功能安全退化为未登录。
- *
- * ## 平台注意
- *
- * `set-cookie` 读取依赖 [HttpClient.HttpResult.headers]：JVM/Android、iOS 已透传；
- * 鸿蒙走 JS 桥（只回传 body）暂无响应头 → 鸿蒙侧登录拿不到会话，[login] 返回
- * 明确错误文案而不是静默失败。
+ * 登录经 `/api/login/nonce` 与 `/api/login`（`client_sign`）获取 `nbmovie_session` Cookie 并存入 [KeyValueStore]；播放需同时携带 `k` 与 Cookie，未调用 [init] 时安全退化为未登录。依赖 [HttpClient.HttpResult.headers] 读取 `Set-Cookie`，不支持响应头的平台在 [login] 中返回明确错误。
  */
 object BttwoAuth {
 
@@ -101,16 +82,14 @@ object BttwoAuth {
         val json = JsonX.parseObject(r.body)
         val code = JsonX.int(json, "code", 0)
         if (code != 200) {
-            // 站点错误文案在 message 字段（JS 弹窗直接展示它）
             val msg = JsonX.str(json, "message").ifEmpty { JsonX.str(json, "msg") }
             return LoginOutcome.Error(msg.ifEmpty { "账号或密码错误" })
         }
         val session = parseSession(r.headers["set-cookie"])
-            ?: // 响应体兜底：部分部署把 token 放在 data.session/data.token
+            ?:
             JsonX.str(JsonX.optObject(json, "data"), "session")
                 .ifEmpty { JsonX.str(JsonX.optObject(json, "data"), "token") }
         if (session.isEmpty()) {
-            // code=200 但没有会话：按协议不该发生（鸿蒙无响应头时会落这里）
             return LoginOutcome.Error("登录服务未返回会话（当前平台不支持），请稍后再试")
         }
         kv?.putString(KEY_SESSION, session, sync = true)
@@ -129,7 +108,6 @@ object BttwoAuth {
                     CONNECT_MS, READ_MS,
                 )
             } catch (_: Exception) {
-                // 本地清登录态是主目标；服务端通知失败不影响
             }
         }
         kv?.remove(KEY_SESSION, sync = true)

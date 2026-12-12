@@ -4,12 +4,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
-/**
- * 桥响应头线格式 → 头表（[HttpHeaderCodec]）。
- *
- * 重点覆盖登录链路真正依赖的三件事：多值 `set-cookie` 不丢、
- * 头名大小写归一、畸形输入不抛异常。
- */
+/** [HttpHeaderCodec] 单元测试，验证响应头线格式解析中的多值 `set-cookie` 保留、头名大小写归一化及畸形输入容错。 */
 class HttpHeaderCodecTest {
 
     @Test
@@ -22,7 +17,6 @@ class HttpHeaderCodecTest {
         assertEquals(1, headers.size)
         val cookie = headers["set-cookie"]
         assertTrue(cookie != null)
-        // 两条都保留；第二条里的逗号（Expires）不能被当成分隔符切掉
         assertTrue(cookie.contains("nbmovie_session=abc123"))
         assertTrue(cookie.contains("other=xyz; Expires=Wed, 21 Oct 2026 07:28:00 GMT"))
         assertEquals("nbmovie_session=abc123; Path=/; HttpOnly; other=xyz; Expires=Wed, 21 Oct 2026 07:28:00 GMT", cookie)

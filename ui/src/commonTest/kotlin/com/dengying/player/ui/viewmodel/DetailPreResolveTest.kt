@@ -40,7 +40,6 @@ class DetailPreResolveTest {
         val slot = PreResolveSlot(cache)
         var calls = 0
 
-        // 默认线路：命中缓存，0 网络调用
         slot.start(
             scope = this,
             source = "jyzy",
@@ -54,7 +53,6 @@ class DetailPreResolveTest {
         assertEquals(0, calls)
         assertEquals("https://cdn.example/cached.m3u8" to "h", slot.readyFor(0))
 
-        // 手动切线后：绕过第 0 集缓存，重新解析且不污染缓存
         slot.invalidate()
         slot.start(
             scope = this,
@@ -121,7 +119,6 @@ class DetailPreResolveTest {
         }
         runCurrent()
 
-        // 切源/换线触发作废但不取消（模拟在途慢返回）
         slot.invalidate(cancelInFlight = false)
         gate.complete("https://cdn.example/stale.m3u8" to "")
         runCurrent()

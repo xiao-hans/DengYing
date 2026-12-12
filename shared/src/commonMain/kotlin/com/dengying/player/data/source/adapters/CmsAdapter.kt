@@ -9,19 +9,9 @@ import com.dengying.player.core.VideoItem
 import com.dengying.player.platform.UrlCodec
 
 /**
- * 适配器：苹果CMS 标准协议 + api2233 变体
+ * 苹果CMS 标准协议与 `api2233` 变体的网络适配器。
  *
- * 形态：
- *   GET {api}?ac=list                       分类表
- *   GET {api}?ac=videolist&pg=1&t=分类id     分类列表
- *   GET {api}?ac=detail&wd=关键词            搜索（部分源忽略 wd → 回落 videolist&wd）
- *   GET {api}?ac=detail&ids=id               详情
- *
- * api2233 变体（蓝光4k）：详情仍走 provide/vod，但分类表端点返回 `closed`、
- * 搜索走 `{searchUrl}`（`info.vod.list` 非标嵌套）。
- *
- * 解析规则已抽到 `:shared` 的 `CmsParser`（KMP P3 批 C）：本文件只管发请求、
- * 拼 URL、判状态码。这样解析逻辑能编进 iOS 端，也能用金样本离线钉住。
+ * 负责 `ac=list`、`ac=videolist`、`ac=detail` 及变体搜索端点的请求发送、URL 拼装与状态码判定，响应解析委托给 [CmsParser]。
  */
 object CmsAdapter {
 
@@ -44,19 +34,15 @@ object CmsAdapter {
     }
 
     /**
-     * 搜索：普通搜索双端点**并行**发出、命中即用，短超时让死源快速出局。
+     * 并行请求 `ac=detail&wd` 与 `ac=videolist&wd` 执行关键词搜索。
      *
-     * 先看 `ac=detail&wd`（带完整详情），空则看 `ac=videolist&wd`。
-     * `searchQuick` 是跨源候选专用：只发 detail 端点，避免每个候选源都占两条
-     * 出网槽位、把详情页「其他资源站」的首批结果拖到 10+ 秒。
+     * 优先采用带完整详情的 `detail` 结果，若为空则回退到 `videolist` 结果；单源超时时间较短以避免不可用源阻塞。
      */
     suspend fun search(source: CmsSource, keyword: String): FetchResult {
         val kw = enc(keyword)
         val detailUrl = "${source.api}?ac=detail&wd=$kw"
         val listUrl = "${source.api}?ac=videolist&wd=$kw"
 
-        // 并行：两个协程同时发，谁先回来都行；这里等两个都回来再择优，
-        // 因为「detail 有数据但为空」与「detail 失败」的处置不同（见下）
         val pair = Parallel.get(
             detailUrl to { HttpClient.getText(detailUrl, SEARCH_CONNECT_MS, SEARCH_READ_MS) },
             listUrl to { HttpClient.getText(listUrl, SEARCH_CONNECT_MS, SEARCH_READ_MS) },
@@ -89,8 +75,6 @@ object CmsAdapter {
         source: CmsSource,
         detailFallback: FetchResult? = null,
     ): FetchResult {
-        // 响应不是 JSON 时 CmsParser 返回 ParseFailed（hasData=false），
-        // 与「解析成功但列表为空」一样都跳到第二个端点，等价于原来的 `safeJson ?: 跳过`。
         val r1 = detailFallback ?: CmsParser.fill(detailText, source, 1)
         if (r1.hasData) return r1
         val r2 = CmsParser.fill(listText, source, 1)
@@ -106,11 +90,9 @@ object CmsAdapter {
     }
 
     /**
-     * 批量详情：`?ac=detail&ids=1,2,3`（苹果 CMS 标准端点，api2233 实测支持）。
+     * 通过 `?ac=detail&ids=...` 批量拉取影片完整详情。
      *
-     * 首页热播宫格要封面和年份/地区。`ac=videolist` 虽带封面，但字段不全；
-     * 一次批量 detail 能补齐 12 张卡的完整字段，只多一个请求。
-     * 失败或空列表都返回空，由调用方回落到列表条目。
+     * 入参为空或请求失败时返回空列表，由调用方回落到列表条目。
      */
     suspend fun details(source: CmsSource, vodIds: List<Long>): List<VideoItem> {
         if (vodIds.isEmpty()) return emptyList()
@@ -121,18 +103,15 @@ object CmsAdapter {
     }
 
     /**
-     * 分类表（ac=list）
+     * 拉取站点分类表（`ac=list`），使用 3 秒连接与读取短超时。
      *
-     * 用 3s/3s 短超时：分类表是首屏的**前置依赖**，这里卡住会拖住整屏。
-     * 拉不到就返回空，由上层决定跳过该源（不缺这一条映射也能出结果）。
+     * 非 200 响应或请求失败时返回空列表。
      */
     suspend fun classes(source: CmsSource): List<CmsClass> {
         val r = HttpClient.get("${source.api}?ac=list", null, 3000, 3000)
         if (r.status != 200) return emptyList()
         return CmsParser.classes(r.body)
     }
-
-    // ---------------- api2233 变体 ----------------
 
     /**
      * api2233 搜索：非标端点 + `info.vod.list` 嵌套。

@@ -9,31 +9,13 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
-/**
- * 蓝光4k（Api2233）解析层守卫 —— 金样本驱动
- *
- * 样本见 `shared/src/jvmTest/resources/golden/`（`_meta.json` 登记字节数）：
- * `ap2233_catlist` / `ap2233_videolist` / `ap2233_detail906` 是 `ac=list` /
- * `ac=videolist&pg=1` / `ac=detail&ids=906` 的真实响应；
- * `ap2233_nby` / `ap2233_bba` 是二层解密端点 `api/nby.php` / `api/bba.php`
- * 对真实加密串的响应（纯 base64 密文）。
- *
- * 本测试钉住三件事：
- *
- * 1. **三端点可用**——推翻了源码里 `ah_ap2233` 原 note 的「ac=list / ac=detail 全部
- *    返回 closed」结论，故 `caps` 已从 `CAPS_SEARCH_ONLY` 改为 `CAPS_CMS`。
- * 2. **播放串全是加密串、无一条明文地址**——这是 `playGap` 存在的依据。
- * 3. **二层响应解不出明文**——把「播放链不闭环」这个事实固定在测试里，
- *    将来若上游恢复直链或算法被解出，这里会立刻红，而不是靠人记得。
- */
+/** 蓝光4k（`ah_ap2233`）适配器金样本解析测试，验证列表、分类与详情三端点的响应解析，以及播放串加密态和二层接口未输出明文直链的当前契约。 */
 class Ap2233GoldenTest {
 
     private val src = CmsSources.byKey("ah_ap2233")!!
 
     /** Kotlin 字符串里 `$` 是模板起始符，紧跟中文还是合法标识符——故用常量拼接 */
     private val D = "$"
-
-    // ---------------- 分类表（ac=list） ----------------
 
     @Test
     fun catlist_classes_count_and_type_ids() {
@@ -44,8 +26,6 @@ class Ap2233GoldenTest {
 
     @Test
     fun catlist_type_pid_is_present_with_real_parents() {
-        // 该字段**存在且为 0**（不是缺失）。三态判定的 null 分支不在这份样本上生效，
-        // 故这里钉的是「0 被读成 0」而非「缺失读成 null」。
         val classes = CmsParser.classes(Golden.text("ap2233_catlist"))
         assertEquals(
             listOf(0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 5, 5),
@@ -56,7 +36,6 @@ class Ap2233GoldenTest {
 
     @Test
     fun catlist_header_fields() {
-        // ac=list 与 ac=videolist 共享分页头，但**只有 ac=list 带 class 数组**
         val r = CmsParser.fill(Golden.text("ap2233_catlist"), src, 1)
         assertEquals(RequestOutcome.SuccessWithData, r.outcome)
         assertEquals(1, r.page)
@@ -64,8 +43,6 @@ class Ap2233GoldenTest {
         assertEquals(7874, r.total)
         assertEquals(20, r.items.size)
     }
-
-    // ---------------- 列表（ac=videolist） ----------------
 
     @Test
     fun videolist_header_fields() {
@@ -79,7 +56,6 @@ class Ap2233GoldenTest {
 
     @Test
     fun videolist_ids_in_response_order() {
-        // 顺序原样保留：源站按更新时间排，客户端不得重排
         val r = CmsParser.fill(Golden.text("ap2233_videolist"), src, 1)
         assertEquals(
             listOf<Long>(
@@ -100,8 +76,6 @@ class Ap2233GoldenTest {
         assertTrue(it.vod_name.isNotEmpty(), "样本首项 vod_name 非空")
         assertEquals("2026", it.vod_year, "首项带 vod_year=2026（该源有年份字段）")
     }
-
-    // ---------------- 播放串形态（核心事实） ----------------
 
     @Test
     fun videolist_all_tokens_are_ciphertext() {
@@ -151,8 +125,6 @@ class Ap2233GoldenTest {
 
     @Test
     fun detail_episode_names_keep_upstream_order() {
-        // 集名不是 1..1247 的顺序：首段之后是 40、41、42… 末段回到 37、38、39。
-        // 这是上游原样，**不得排序修正**——排序会让「第几集」与地址错位。
         val item = CmsParser.detail(Golden.text("ap2233_detail906"), src, 906L)!!
         val names = item.vod_play_url!!.split("#").map { it.substringBefore(D) }
         assertEquals(listOf("1", "40", "41", "42", "43", "44"), names.take(6))
@@ -185,8 +157,6 @@ class Ap2233GoldenTest {
 
     @Test
     fun bba_const_prefix_is_shared_but_not_an_address_identity() {
-        // 130 个 BBA token 的前 32 个 hex 字符全同。**不能**据此判定「同一地址」：
-        // 同一部片第 01 集与第 02 集前缀相同、其后分叉。
         val r = CmsParser.fill(Golden.text("ap2233_videolist"), src, 1)
         val tokens = r.items
             .flatMap { (it.vod_play_url ?: "").split("$$$") }
@@ -196,11 +166,8 @@ class Ap2233GoldenTest {
         assertEquals(130, tokens.size)
         val prefixes = tokens.map { it.removePrefix(Ap2233PlayParser.PREFIX_BBA).take(32) }.toSet()
         assertEquals(setOf(Ap2233PlayParser.BBA_CONST_PREFIX_HEX), prefixes)
-        // 但整串去重后远多于 1 —— 前缀相同 ≠ 地址相同
         assertTrue(tokens.toSet().size > 100, "130 个 token 里不同串有 ${tokens.toSet().size} 个")
     }
-
-    // ---------------- 二层端点响应：解不出明文 ----------------
 
     @Test
     fun nby_response_decodes_to_binary_without_media_hints() {
@@ -222,8 +189,6 @@ class Ap2233GoldenTest {
         assertTrue(!text.contains("#EXT"), "无 m3u8 头")
         assertTrue(!text.contains("http", ignoreCase = true), "无 http 线索")
     }
-
-    // ---------------- 识别层单元语义 ----------------
 
     @Test
     fun kind_of_recognizes_prefixes_case_insensitively_for_scheme() {
@@ -317,7 +282,6 @@ class Ap2233GoldenTest {
         )
         assertEquals(Ap2233PlayParser.Scan(4, 1, 1, 1, 1), multi, "两线路各两集，四类各一")
 
-        // 没有 $ 的段落：整段当播放串（老数据可能是裸地址）
         assertEquals(
             Ap2233PlayParser.Scan(1, 0, 0, 1, 0),
             Ap2233PlayParser.scan("http://a/1.m3u8"),
@@ -328,7 +292,6 @@ class Ap2233GoldenTest {
 
     @Test
     fun scan_splits_on_last_dollar() {
-        // 集名理论上可能含 $；取最后一个 $ 才不会被集名带偏
         val s = Ap2233PlayParser.scan("第${D}01集${D}http://a/1.m3u8")
         assertEquals(Ap2233PlayParser.Scan(1, 0, 0, 1, 0), s)
     }

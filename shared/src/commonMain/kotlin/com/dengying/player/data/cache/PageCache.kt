@@ -10,34 +10,9 @@ import com.dengying.player.platform.PlatformLock
 import kotlinx.serialization.json.JsonObject
 
 /**
- * 首页分页结果缓存（FR-701、FR-702）
+ * 首页分页结果缓存，通过 [KeyValueStore] 持久化分页数据并在 [PlatformLock] 保护下维护状态。
  *
- * ## 职责边界
- *
- * - **策略**（键构造、TTL、LRU 淘汰顺序）在 [PageCacheRules]，纯函数、可单测
- * - **本类只做 IO**：读写键值存储、按策略给的清单增删
- *
- * 这样"该不该命中"的判定不依赖设备，用例能穷举边界；而本类不做任何判断，
- * 拿到策略结论照做即可。
- *
- * ## 为什么存键值存储而不是文件
- *
- * 数据量小（30 条 × 每页 ≤60 个条目，序列化后约几十 KB），且与个人资产
- * 同属"轻量键值"性质。用文件要自己处理原子写与并发，收益不抵复杂度。
- *
- * ## 为什么不与 `favorites` 等用户资产同键
- *
- * 分页缓存是**派生数据**（丢了大不了重拉），与用户资产（丢了不可恢复）性质不同。
- * 用独立的 `page_cache` 键，这样将来"清空用户资产"不会误删缓存，
- * 反之"清缓存"也不会碰用户数据。
- *
- * ## KMP P3 批 E：从 `SharedPreferences` 换成 [KeyValueStore]
- *
- * 平台细节由接口挡在 commonMain 之外（Android = `SharedPreferences`，
- * JVM 测试 = `Properties` 文件）。`synchronized(this)` 换成 [PlatformLock]
- * （JVM/Android 上就是 `synchronized`，语义不变），`System.currentTimeMillis()`
- * 换成 [Clock.nowMs]。其余逻辑逐行保持原样，包括「`mem` 的读写仍在锁外」
- * 这一既有形态——本轮目标是**行为不变**，并发粒度调整不属于本轮。
+ * 缓存键构造、TTL 与 LRU 淘汰策略由 [PageCacheRules] 决定，数据使用独立存储键与用户个人资产隔离。
  */
 class PageCache(private val store: KeyValueStore) {
 
@@ -66,7 +41,6 @@ class PageCache(private val store: KeyValueStore) {
     private fun ensureLoaded() {
         if (loaded) return
         lock.withLock {
-            // 双检：`withLock` 不是 inline，故用 return@withLock 而非 return
             if (loaded) return@withLock
             try {
                 val raw = store.getString(KEY, "")
@@ -89,7 +63,6 @@ class PageCache(private val store: KeyValueStore) {
                     }
                 }
             } catch (e: Exception) {
-                // 损坏时**不阻断**：清空内存镜像，下次写入会覆盖
                 Log.w(TAG, "read cache failed: ${e.message}")
                 mem.clear()
             }
@@ -115,32 +88,15 @@ class PageCache(private val store: KeyValueStore) {
                 nowMs,
             )
         ) {
-            // 过期即删，不留"读了但没用"的负担
             mem.remove(key)
             persistAsync()
             return null
         }
-        // 命中即刷新访问时间（LRU 需要）。
-        // 【只改内存，不落盘】`accessedAt` 只服务于 LRU 淘汰排序，是易失信息：
-        // 进程重启后按上次落盘的时间重算淘汰顺序，结果一样正确。而原实现在这里调
-        // `persistAsync()`——每次命中都把**全部条目**重新序列化（30 页 × 60 条）
-        // 并整份写回 `SharedPreferences`。这条路径跑在主线程（`IndexViewModel.loadData`
-        // 直接调），于是"缓存命中"本该是零等待，实际成了一次全量 JSON 构造 + 写盘，
-        // 冷启动进入首页时尤其明显。
-        //
-        // 现在 `accessedAt` 的变化只记在内存里，随下一次真正的 `put()` / `touch()`
-        // 一并落盘——那些调用本来就要重写整份数据，不增加任何额外成本。
         mem[key] = rec.copy(accessedAt = nowMs)
         return rec.items
     }
 
-    /**
-     * 只刷新时间戳（内容未变时用）。
-     *
-     * 【为什么需要】后台刷新拿回来的内容与缓存一致时，如果不更新时间戳，
-     * 下次进入仍判为"陈旧"，会**重复拉一次网络**——用户感知为"每次进来都转一下"。
-     * 刷新时间戳后，30 分钟内不再重复拉取。
-     */
+    /** 仅刷新指定分类分页的时间戳，用于后台刷新内容未变化时延长缓存有效期，避免重复请求。 */
     fun touch(category: String, page: Int, nowMs: Long = Clock.nowMs()) {
         ensureLoaded()
         val key = PageCacheRules.keyOf(category, page)
@@ -177,7 +133,6 @@ class PageCache(private val store: KeyValueStore) {
                 override val accessedAt = v.accessedAt
             }
         }
-        // 先清过期，再按容量淘汰
         for (k in PageCacheRules.expiredKeys(snapshot, nowMs)) mem.remove(k)
         for (k in PageCacheRules.evictOrder(snapshot, key, nowMs)) mem.remove(k)
 
@@ -212,13 +167,7 @@ class PageCache(private val store: KeyValueStore) {
         return mem.size
     }
 
-    /**
-     * 落盘。
-     *
-     * 【为什么用 `sync = false` 而不是 `sync = true`】缓存是派生数据，
-     * 丢失可重建，不需要 FR-507 的"是否已落盘"语义。异步写不阻塞调用线程——
-     * 这里的调用点在主线程（页面切分类后写缓存），同步写会引入可见卡顿。
-     */
+    /** 以异步方式将分页缓存持久化到键值存储，避免阻塞主线程调用。 */
     private fun persistAsync() {
         val obj: JsonObject = lock.withLock {
             val pages = ArrayList<Pair<String, Any?>>(mem.size)

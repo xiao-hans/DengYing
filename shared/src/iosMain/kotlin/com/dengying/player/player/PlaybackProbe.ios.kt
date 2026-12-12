@@ -13,39 +13,10 @@ import platform.posix.fopen
 import platform.posix.fputs
 
 /**
- * [PlaybackProbe] 的 iOS 实现（KMP P5-6 落真身）。
+ * [PlaybackProbe] 的 iOS 实现，将播放状态诊断日志追加写入 `playback.log`。
  *
- * ## 为什么 iOS 也要有这个探针
- *
- * Android 侧的探针是为 vivo Android 16 全量过滤本应用日志而做的落盘旁路
- * （写 `playback.log`）。iOS 上 Xcode 控制台不过滤，但真机 Release 下同样
- * 拿不到控制台；跨平台排障时「两端字段同名、同一份口径」也比「一端有一端没有」
- * 有用。故这里落真实现，形状与
- * `shared/src/jvmSharedMain/kotlin/com/dengying/player/player/PlaybackProbe.jvm.kt`
- * 逐条对齐。
- *
- * ## 与 JVM 实现的差异，及为什么用 POSIX 而不是 NSFileHandle
- *
- * JVM 版用单线程 daemon executor 把 `appendText` 挪出主线程（992 次同步 append
- * 本身会加重卡顿）。iOS 这里每次 `note()` 用 `fopen(path, "a")` + `fputs` 追加，
- * 仍在调用线程完成——探针只在播放状态切换时写，每次起播几十行，不值得为它
- * 引入线程与队列。
- *
- * 之所以走 POSIX 的 `fopen`/`fputs` 而不用 `NSFileHandle`：
- *  1. `fopen(..., "a")` 的追加语义由 libc 保证，不需要「文件不存在就建、存在就
- *     seek 到末尾」这段自己写的状态机；
- *  2. iOS 上共享 `NSFileHandle` 长连接会遇到「多句柄写同一文件」与「后台挂起后
- *     句柄失效抛 `NSFileHandleOperationException`」两个已知坑，探针不该有生命周期；
- *  3. 失败一律静默（`?: return`），探针永不影响播放。
- *
- * 目录创建仍用 `NSFileManager`：它比 `mkdir` 更适合处理沙盒内的中间目录与已存在
- * 目录的幂等性。
- *
- * ## 纪律（与 commonMain 契约一致）
- *
- * 1. `init` 之前所有方法都是空操作 —— 单元测试与未装配场景不产生文件副作用。
- * 2. 只写状态名与布尔/长度，**绝不写完整 URL**（-004）。
- * 3. `dumpSharePage` 落 `sharepage.html`，与 JVM 版同名同目录，便于两端对拍。
+ * 使用 POSIX `fopen(..., "a")` 与 `fputs` 在调用线程同步追加并静默忽略 I/O 失败，通过 `NSFileManager` 幂等创建目录。
+ * `init` 前所有调用为空操作，日志仅记录状态名与长度而不包含完整 URL，`dumpSharePage` 将页面落盘为同目录下的 `sharepage.html`。
  */
 @OptIn(ExperimentalForeignApi::class)
 actual object PlaybackProbe {
@@ -73,10 +44,9 @@ actual object PlaybackProbe {
     }
 
     /**
-     * 落一份分享页 HTML，供解析器离线复现。
+     * 将分享页原始 HTML 字节落盘至 `sharepage.html`。
      *
-     * 直接写 `NSData` 的原始字节，不经字符串：解出来再编码回去只会多一次可能
-     * 失败的解码，而这里要的正是「原样字节」。
+     * 直接写入 `NSData` 原始字节，避免额外的字符串编解码损耗。
      */
     actual fun dumpSharePage(url: String) {
         val logFile = logPath() ?: return

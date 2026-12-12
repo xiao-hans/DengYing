@@ -10,22 +10,11 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 /**
- * 发现层解析守卫（`:shared:jvmTest`）
+ * 发现层解析器测试，校验爱奇艺搜索建议与豆瓣列表样本的解析逻辑。
  *
- * 金样本两份，均为 2026-10-27 真实响应逐字节落盘：
- *  - `golden/iqiyi_suggest.txt`  6420 B  `key=流浪地球`，10 条（2 实体 + 8 联想词）
- *  - `golden/douban_anime.txt`   7718 B  `tags=动漫&start=0`，20 条
- *
- * 断言分三组：
- *  1. **金样本正向** —— 钉住真实响应能被正确解读（条数、实体判定、字段映射）
- *  2. **端点差异** —— 两个端点的形态差异（豆瓣无 year、爱奇艺 code 是字符串）
- *  3. **容错与 URL 构造** —— 破损体、风控响应、分页参数
- *
- * 依据：`docs/04-验证记录.md` §15.6.1 的设计定稿。
+ * 涵盖金样本正向字段映射、端点响应差异（如年份字段与状态码类型）以及破损体、风控与分页参数的容错处理。
  */
 class DiscoverParserTest {
-
-    // ---------------------------------------------------------------- 爱奇艺
 
     @Test
     fun iqiyi_golden_item_count() {
@@ -88,7 +77,6 @@ class DiscoverParserTest {
 
     @Test
     fun iqiyi_code_is_string_not_number() {
-        // code 是字符串 "A00000"，不是数字 200。把数字当成功码会全盘失败。
         val ok = DiscoverParser.parseIqiyiSuggest("""{"code":"A00000","data":[]}""")
         assertEquals("", ok.err)
         val bad = DiscoverParser.parseIqiyiSuggest("""{"code":"A00001","data":[]}""")
@@ -121,8 +109,6 @@ class DiscoverParserTest {
         assertEquals("有名字", f.items[0].title)
     }
 
-    // ------------------------------------------------------------------ 豆瓣
-
     @Test
     fun douban_golden_item_count() {
         val f = DiscoverParser.parseDoubanAnime(Golden.text("douban_anime"))
@@ -153,15 +139,12 @@ class DiscoverParserTest {
 
     @Test
     fun douban_year_is_always_empty() {
-        // 豆瓣该端点不返回 year 字段（行键固定 10 个），故 year 必须恒空。
-        // 这条断言防止有人「顺手」从 url 或 title 里猜年份。
         val f = DiscoverParser.parseDoubanAnime(Golden.text("douban_anime"))
         assertTrue(f.items.all { it.year.isEmpty() }, "豆瓣没有年份字段，year 必须恒空")
     }
 
     @Test
     fun douban_unrated_items_have_empty_subtitle() {
-        // 金样本 20 条里有 3 条 rate 是空串（凡人修仙传 年番4 / 时光代理人 第三季 / 谷雨街后巷）
         val f = DiscoverParser.parseDoubanAnime(Golden.text("douban_anime"))
         val unrated = f.items.filter { it.subtitle.isEmpty() }
         assertEquals(3, unrated.size, "3 条无评分")
@@ -178,7 +161,6 @@ class DiscoverParserTest {
 
     @Test
     fun douban_risk_control_message_is_passed_through() {
-        // 同 IP 第二次请求的真实风控响应
         val body = """{"msg":"检测到有异常请求从您的IP发出，请登录再试!","r":1}"""
         val f = DiscoverParser.parseDoubanAnime(body)
         assertEquals("检测到有异常请求从您的IP发出，请登录再试!", f.err,
@@ -213,8 +195,6 @@ class DiscoverParserTest {
         assertEquals(3, f.page, "页号由调用方传入并原样带出，解析层不猜")
     }
 
-    // -------------------------------------------------------------- URL 构造
-
     @Test
     fun iqiyi_url_shape() {
         val u = DiscoverQuery.iqiyiSuggestUrl("流浪地球")
@@ -226,7 +206,6 @@ class DiscoverParserTest {
 
     @Test
     fun iqiyi_url_encodes_space_as_percent20() {
-        // UrlCodec.encode 比 encodeForm 多做 + → %20 替换（P3 批 F §13.13）
         val u = DiscoverQuery.iqiyiSuggestUrl("a b")
         assertTrue(u.contains("key=a%20b"), "空格必须是 %20 而不是 +")
     }
@@ -265,12 +244,9 @@ class DiscoverParserTest {
         assertTrue(u.contains("tags=%E7%94%B5%E5%BD%B1"))
     }
 
-    // ------------------------------------------------- 分类榜单（老端点 subjects）
-
     @Test
     fun douban_ranking_url_shape() {
         val u = DiscoverQuery.doubanRankingUrl("movie", "热门", 0)
-        // 老端点：j/search_subjects，不是 j/new_search_subjects
         assertTrue(u.startsWith("https://movie.douban.com/j/search_subjects?type=movie"),
             "必须走老端点 search_subjects（新端点已被 IP 风控）")
         assertTrue(u.contains("&sort=recommend"))
@@ -293,13 +269,11 @@ class DiscoverParserTest {
 
     @Test
     fun ranking_tag_covers_all_home_categories() {
-        // 首页六个分类各要有对应榜单，否则那一栏只能空着
         val expected = mapOf(
             "电影" to ("movie" to "热门"),
             "电视剧" to ("tv" to "热门"),
             "综艺" to ("tv" to "综艺"),
             "动漫" to ("tv" to "日本动画"),
-            // 「短剧」用 mv 而非 tv：tv/短剧 实测返回 0 条，mv/短剧 有 20 条
             "短剧" to ("mv" to "短剧"),
             "记录片" to ("movie" to "纪录片"),
         )
@@ -312,13 +286,11 @@ class DiscoverParserTest {
 
     @Test
     fun ranking_tag_anime_avoids_blocked_endpoint() {
-        // 动漫不能回到 new_search_subjects（2026-11-01 起被豆瓣按 IP 软风控）
         assertEquals("tv" to "日本动画", DoubanRankingTag.of("动漫"))
     }
 
     @Test
     fun ranking_tag_unknown_category_returns_null() {
-        // 猜一个错的榜单比不显示更糟，故未知分类必须显式返回 null
         assertEquals(null, DoubanRankingTag.of("未知"))
         assertEquals(null, DoubanRankingTag.of(""))
     }

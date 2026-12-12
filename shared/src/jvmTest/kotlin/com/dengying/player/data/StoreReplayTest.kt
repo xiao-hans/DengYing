@@ -17,24 +17,9 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
- * 「旧字节回放」端到端测试（Store + PageCache）—— KMP P3 批 E 的验收项
+ * [Store] 与 [PageCache] 的旧格式数据兼容端到端测试。
  *
- * `OldBytesReplayTest` 覆盖的是**编解码层**（信封与覆盖层），本文件覆盖**真正的读写路径**：
- * 把 org.json 写出的旧字节塞进键值存储，再走 `Store.getFavorites()` / `getHistory()` /
- * `getSearchHistory()` / `getSourceOverride()` / `readClassCache()` 与 `PageCache.get()`。
- *
- * ## 为什么用 `FileKeyValueStore` 而不是 mock
- *
- * `KeyValueStore` 是接口，本可以写个内存假实现。这里偏不用：批 E 的验收要证明的是
- * **整条链路**（接口 → actual 实现 → JSON 解析 → 数据模型）在真实字节上成立。
- * 用假实现会把 actual 的语义差异（`sync` 是否真的同步、`getString` 的默认值处理）
- * 挡在测试之外。`FileKeyValueStore` 是 jvmMain 的真 actual，正好补上这一环。
- *
- * ## 为什么 `nowMs` 必须显式传
- *
- * 旧样本的时间戳是 2023 年（`1700000003333`）。`PageCache` 的默认 `nowMs` 取
- * `Clock.nowMs()`（真实当前时间），算下来早已超过 24 小时保留期，缓存会被判为
- * 不可命中——那样测到的就不是「能否读旧字节」，而是「样本过期了」。
+ * 使用真实的 [FileKeyValueStore] 验证从底层读写、JSON 解析到模型反序列化的完整链路，并显式传入 `nowMs` 以防止历史样本因超时而判定过期。
  */
 class StoreReplayTest {
 
@@ -46,8 +31,6 @@ class StoreReplayTest {
         f.delete()
         return FileKeyValueStore(f) to f
     }
-
-    // ---------------- Store：收藏 ----------------
 
     @Test
     fun store_reads_old_favorites_envelope() = runBlocking {
@@ -80,8 +63,6 @@ class StoreReplayTest {
         }
     }
 
-    // ---------------- Store：历史 ----------------
-
     @Test
     fun store_reads_old_history_envelope() = runBlocking {
         val (kv, f) = tempStore()
@@ -107,8 +88,6 @@ class StoreReplayTest {
         }
     }
 
-    // ---------------- Store：搜索历史 ----------------
-
     @Test
     fun store_reads_old_search_history_with_quotes() = runBlocking {
         val (kv, f) = tempStore()
@@ -121,14 +100,11 @@ class StoreReplayTest {
             assertEquals(3, list.size)
             assertEquals("流浪地球", list[0])
             assertEquals("庆余年", list[1])
-            // 双层编码里的 `\"` 转义：解出来必须是真实引号
             assertEquals("三体 \"黑暗森林\"", list[2])
         } finally {
             f.delete()
         }
     }
-
-    // ---------------- Store：源覆盖层 ----------------
 
     @Test
     fun store_loads_old_override_envelope_on_init() = runBlocking {
@@ -138,7 +114,6 @@ class StoreReplayTest {
             val store = Store(kv)
             store.init()
 
-            // loadOverrideCache 在 openStore() 里跑，init() 之后必须已就绪
             val p = store.getSourceOverride()
             assertEquals(2, p.list.size)
             assertEquals("ah_wencai", p.list[0].key)
@@ -151,14 +126,10 @@ class StoreReplayTest {
         }
     }
 
-    // ---------------- Store：分类缓存（裸 JSON，不经信封） ----------------
-
     @Test
     fun store_reads_old_class_cache_raw_json() = runBlocking {
         val (kv, f) = tempStore()
         try {
-            // 分类缓存是**唯一**不走信封的用户数据键：Store.writeClassCache 直接写裸 JSON。
-            // 样本 old_class_envelope 是探针造的信封形态，实际不存在，故这里用裸 payload。
             kv.putString("class_type_cache", Golden.text("old_class_payload"), sync = true)
             val store = Store(kv)
             store.init()
@@ -178,8 +149,6 @@ class StoreReplayTest {
         }
     }
 
-    // ---------------- Store：损坏与更高版本（负向语义） ----------------
-
     @Test
     fun store_preserves_corrupt_bytes_and_returns_empty() = runBlocking {
         val (kv, f) = tempStore()
@@ -191,7 +160,6 @@ class StoreReplayTest {
 
             assertTrue(store.getFavorites().isEmpty(), "损坏键按空集合处理，不崩")
 
-            // 原始字节被拷到诊断键：用户修不好数据前，排障线索不能先丢
             assertEquals(raw, kv.getString(StoreEnvelope.KEY_CORRUPT, ""), "损坏原始字节必须留档")
         } finally {
             f.delete()
@@ -209,7 +177,6 @@ class StoreReplayTest {
             assertTrue(store.getFavorites().isEmpty(), "更高版本数据不读（读出来可能是降级不认识的形状）")
             assertTrue(store.hasNewerVersionData(), "必须记住该键来自更高版本，供 UI 提示升级")
 
-            // 写也必须拒：降级写会覆盖掉高版本数据，用户升级回去就没了
             val ok = store.addFavorite(
                 com.dengying.player.core.FavoriteItem(
                     vod_id = 9L,
@@ -223,8 +190,6 @@ class StoreReplayTest {
             f.delete()
         }
     }
-
-    // ---------------- Store：写出去的新字节能被自己读回 ----------------
 
     @Test
     fun store_write_then_read_roundtrips() = runBlocking {
@@ -248,7 +213,6 @@ class StoreReplayTest {
             assertEquals(4242L, list[0].vod_id)
             assertEquals("回环测试", list[0].vod_name)
 
-            // 落盘形态必须是 v1 信封（下次启动走的是同一条解析路径）
             val raw = kv.getString("favorites", "")
             assertEquals(StoreEnvelope.Kind.Ok, StoreEnvelope.decodePayload(raw).kind)
             assertEquals(1, StoreEnvelope.decodePayload(raw).version)
@@ -256,8 +220,6 @@ class StoreReplayTest {
             f.delete()
         }
     }
-
-    // ---------------- PageCache ----------------
 
     @Test
     fun page_cache_reads_old_page_payload() {
@@ -288,8 +250,6 @@ class StoreReplayTest {
 
     @Test
     fun page_cache_key_format_matches_rules() {
-        // 旧样本的键是「电影#1」，这是 PageCacheRules.keyOf 的产物。
-        // 若键格式变了（比如改成分隔符 |），旧缓存会整体读不出来 —— 这条用例把它钉住。
         assertEquals("电影#1", PageCacheRules.keyOf("电影", 1))
         assertEquals("电影", PageCacheRules.categoryOf("电影#1"))
         assertEquals(1, PageCacheRules.pageOf("电影#1"))
@@ -302,10 +262,8 @@ class StoreReplayTest {
             kv.putString("page_cache", Golden.text("old_page_payload"), sync = true)
             val cache = PageCache(kv)
 
-            // savedAt=1700000003333，now=+2s：远未到 30 分钟陈旧阈值
             assertFalse(cache.isStale("电影", 1, nowMs), "刚存 2 秒的缓存不该判陈旧")
 
-            // 推进到 31 分钟后：仍可命中（stale-while-revalidate），但该后台刷新
             val later = nowMs + 31 * 60 * 1000L
             assertTrue(cache.isStale("电影", 1, later), "超过 30 分钟必须判陈旧")
             assertNotNull(cache.get("电影", 1, later), "陈旧不等于失效：仍要能立刻出内容")
@@ -341,7 +299,6 @@ class StoreReplayTest {
             )
             cache.put("电视剧", 2, listOf(item), nowMs)
 
-            // 用新实例读：证明数据真的落到键值存储，而不是只在内存镜像里
             val fresh = PageCache(kv)
             val back = fresh.get("电视剧", 2, nowMs)
             assertNotNull(back, "写出去的缓存必须能被新实例读回")

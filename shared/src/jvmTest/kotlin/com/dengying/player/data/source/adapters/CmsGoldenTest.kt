@@ -9,22 +9,15 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
- * 金样本基准：苹果CMS 协议解析层（`CmsParser`）
+ * 苹果CMS 协议解析层（`CmsParser`）的金样本解析基准测试。
  *
- * 期望值取自**迁移前后的真实输出**（批 C 用 `CmsParserOrgJson` 逐字段比对通过后打印），
- * 不是手抄原代码。两重守卫的分工：
- *
- * - 本文件负责「以后有人改坏」（字面值钉死）；
- * - 批 C 的一致性测试（`app/src/test/.../CmsParityTest.kt`）负责「迁移当时没改坏」，
- *   它比对新实现与 org.json 原实现在同一批输入上的逐字段输出，通过后删除。
+ * 通过固定字面值断言校验解析输出的字段一致性。
  */
 class CmsGoldenTest {
 
     /** 金样本就是从这个源录的，直接用生产配置避免测试自建漂移 */
     private val cms = CmsSources.byKey("jyzy")!!
     private val api2233 = CmsSources.byKey("ah_ap2233")!!
-
-    // ---------------- 列表 ----------------
 
     @Test
     fun list_golden_header_fields() {
@@ -43,7 +36,6 @@ class CmsGoldenTest {
     fun list_golden_ids_in_order() {
         val ids = CmsParser.fill(Golden.text("cms_list"), cms, 1).items.map { it.vod_id }
 
-        // 顺序敏感：这条同时验证「遍历不跳行、不打乱」
         assertEquals(
             listOf(
                 161487L, 162127L, 117252L, 162126L, 162125L, 162124L, 162123L,
@@ -64,8 +56,6 @@ class CmsGoldenTest {
         assertEquals("第2集", first.vod_remarks)
         assertEquals("jinyingyun,jinyingm3u8", first.vod_play_from)
         assertEquals("jyzy", first._source)
-        // CmsParser 的约定与 api2233 变体相反：**所有字符串字段缺失都给空串**，
-        // 因为 parseItem 显式传了 fallback=""；而 api2233 只填 5 个字段、其余留 null。
         assertEquals("", first.vod_pic, "样本未下发 vod_pic → 空串")
         assertEquals("", first.vod_year)
         assertEquals("", first.vod_content)
@@ -76,7 +66,6 @@ class CmsGoldenTest {
     fun list_golden_remarks_are_free_text() {
         val items = CmsParser.fill(Golden.text("cms_list"), cms, 1).items
 
-        // 集数/正片/全集完结/更新至N集混在一起：解析层不得按枚举过滤
         assertEquals("第2集", items[0].vod_remarks)
         assertEquals("正片", items[1].vod_remarks)
         assertEquals("全集完结", items[13].vod_remarks)
@@ -87,11 +76,8 @@ class CmsGoldenTest {
     fun list_golden_type_names_cover_many_buckets() {
         val names = CmsParser.fill(Golden.text("cms_list"), cms, 1).items.map { it.type_name }.toSet()
 
-        // 样本里至少含这几类，说明 type_name 是逐条透传而非按分类参数回填
         assertTrue(names.containsAll(listOf("日剧", "足球", "篮球", "日韩综艺", "现代都市")), "实际=$names")
     }
-
-    // ---------------- 空与失败（契约守恒） ----------------
 
     @Test
     fun list_empty_is_success_no_data() {
@@ -125,8 +111,6 @@ class CmsGoldenTest {
 
     @Test
     fun list_accepts_string_typed_numbers() {
-        // 苹果CMS 各站对 page/pagecount/total 是数字还是数字字符串并不统一，
-        // org.json 的 optInt 两者都能取，故 JsonX 也必须能。
         val r = CmsParser.fill("""{"page":"3","pagecount":"9","total":"100","list":[{"vod_id":"7"}]}""", cms, 1)
 
         assertEquals(3, r.page)
@@ -143,15 +127,11 @@ class CmsGoldenTest {
         assertEquals(5L, r.items[0].vod_id)
     }
 
-    // ---------------- 详情 ----------------
-
     @Test
     fun detail_golden_empty_list_returns_null() {
-        // 这个样本是 ids=1 的真实返回：list 为空说明该 id 不存在
         val body = Golden.text("cms_detail")
 
         assertNull(CmsParser.detail(body, cms, 1L))
-        // 同一份文本走 fill 则是成功无数据——两者语义不同，都对
         assertEquals(RequestOutcome.SuccessNoData, CmsParser.fill(body, cms, 1).outcome)
     }
 
@@ -171,8 +151,6 @@ class CmsGoldenTest {
             assertNull(CmsParser.detail(it, cms, 1L), "应返回 null：$it")
         }
     }
-
-    // ---------------- 分类表 ----------------
 
     @Test
     fun classes_golden_counts() {
@@ -201,8 +179,6 @@ class CmsGoldenTest {
 
     @Test
     fun classes_type_pid_tri_state() {
-        // 这三种输入必须在结果上可区分：字段缺失→null、显式 null→null、显式 0→0。
-        // 「顶级分类」与「父 id 真的是 0」在部分源里都存在，混成一样会让分类树画错。
         assertNull(CmsParser.classes("""{"class":[{"type_id":1}]}""").single().type_pid, "字段缺失 → null")
         assertNull(
             CmsParser.classes("""{"class":[{"type_id":1,"type_pid":null}]}""").single().type_pid,
@@ -221,8 +197,6 @@ class CmsGoldenTest {
             assertTrue(CmsParser.classes(it).isEmpty(), "应返回空表：$it")
         }
     }
-
-    // ---------------- api2233 变体 ----------------
 
     @Test
     fun api2233_golden_single_item() {
@@ -245,7 +219,6 @@ class CmsGoldenTest {
             "JSON 里的 \\/ 要还原成 /",
         )
         assertEquals("ah_ap2233", item._source)
-        // 该端点只给 5 个字段，其余保持 data class 默认 null——不是漏填
         assertNull(item.vod_year, "样本响应里有 year 字段，但本实现不映射它")
         assertNull(item.vod_content)
         assertNull(item.vod_actor)
@@ -253,7 +226,6 @@ class CmsGoldenTest {
 
     @Test
     fun api2233_reads_nested_info_vod_list() {
-        // 非标嵌套：info.vod.list + info.vod.total，缺一层就要退化成空
         val r = CmsParser.api2233Search("""{"info":{"vod":{"total":2,"list":[{"id":1,"name":"a"},{"id":2,"name":"b"}]}}}""", api2233)
 
         assertEquals(2, r.items.size)
@@ -272,7 +244,6 @@ class CmsGoldenTest {
 
     @Test
     fun api2233_empty_is_success_no_data() {
-        // 短剧站对长剧 0 命中属内容池特征，不是故障
         val r = CmsParser.api2233Search("""{"info":{"vod":{"total":0,"list":[]}}}""", api2233)
 
         assertEquals(RequestOutcome.SuccessNoData, r.outcome)
@@ -286,7 +257,6 @@ class CmsGoldenTest {
         assertEquals(RequestOutcome.ParseFailed, parseFailed.outcome)
         assertEquals("响应非 JSON", parseFailed.err)
 
-        // 结构合法但缺 info/info.vod/list：算成功无数据，不算解析失败
         listOf("""{}""", """{"info":{}}""", """{"info":{"vod":{}}}""").forEach {
             assertEquals(RequestOutcome.SuccessNoData, CmsParser.api2233Search(it, api2233).outcome, "输入=$it")
         }

@@ -21,24 +21,9 @@ import platform.CoreCrypto.kCCOptionPKCS7Padding
 import platform.CoreCrypto.kCCSuccess
 
 /**
- * [AesCipher] 的 iOS 实现（KMP P5-1）
+ * [AesCipher] 的 iOS 平台实现，基于 `CommonCrypto` 的 `CCCrypt` 支持 AES-CBC 与 AES-ECB 加解密。
  *
- * 走 `CommonCrypto` 的 `CCCrypt`：一个函数覆盖 CBC/ECB 两种模式，
- * 与 JVM 侧 `Cipher.getInstance("AES/{CBC,ECB}/PKCS5Padding")` 的语义一一对应。
- *
- * ## 三个必须逐条对齐的点
- *
- * 1. **填充是 PKCS7**：`kCCOptionPKCS7Padding`。AES 块长固定 16 字节，
- *    JDK 的 `PKCS5Padding` 在 16 字节块上就是 PKCS7，两端产出完全一致。
- * 2. **密钥截断**：`keyBits / 8` 字节，超出部分只取前 N —— 协议要求（见 [AesCipher] Kdoc）。
- *    不足时抛 `IllegalArgumentException`，与 JVM 的 `require` 一致。
- * 3. **ECB 无 IV**：`kCCOptionECBMode` 时传 `null`，CBC 必须传 16 字节。
- *
- * 【输出缓冲为什么是 `输入 + 16`】PKCS7 在最坏情况下（输入已是块整数倍）
- * 要补满一整块，故上限是 `size + BLOCK`。`CCCrypt` 不做预分配，缓冲区由调用方给。
- *
- * **运行时未验证（需 macOS）**：本文件只通过 Windows 上的 klib 编译验证，
- * 实际加解密结果需在 macOS/真机上与 JVM 侧对拍（见 docs/04 §16.7）。
+ * 使用 `kCCOptionPKCS7Padding` 对齐 16 字节块填充，密钥按 `keyBits / 8` 截断且长度不足时抛 `IllegalArgumentException`，ECB 模式不传 IV，输出缓冲按输入长度加 16 字节分配。
  */
 @OptIn(ExperimentalForeignApi::class)
 actual object AesCipher {
@@ -87,7 +72,6 @@ actual object AesCipher {
             val out = allocArray<UByteVar>(outCap)
             val moved = alloc<ULongVar>()
             moved.value = 0uL
-            // IV 先拷进本作用域的 C 数组：直接 usePinned 嵌套会与 key/input 的 pin 冲突
             val iv = if (ecb) {
                 null
             } else {

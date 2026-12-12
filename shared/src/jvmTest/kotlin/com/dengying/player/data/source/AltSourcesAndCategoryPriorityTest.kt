@@ -96,12 +96,10 @@ class AltSourcesAndCategoryPriorityTest {
             )
         }
 
-        // 等 cur 返回并让 altScope 完成 publish() 检查：只有当前源时不得先上屏
         withTimeout(2_000) { curReturned.await() }
         delay(50)
         assertEquals(0, batches.size, "只有当前源时不应先触发 onBatch")
 
-        // 首个非当前源抵达即立刻回调，无需等 slowAlt 或第二个非当前源
         fastGate.complete(Unit)
         val snap = withTimeout(2_000) { firstBatchSeen.await() }
         assertTrue(snap.any { it.sourceKey == "fastAlt" }, "首个非当前源抵达后应立即上屏")

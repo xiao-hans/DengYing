@@ -12,13 +12,9 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
- * 天翼视讯（tv189）解析层守卫测试 —— P3 批 C-8。
+ * 天翼视讯（tv189）BFF 响应解析层的金样本测试。
  *
- * 三份金样本是 2026-10-25 从 `https://h5.tv189.com` BFF 实录（真响应，非合成）：
- * `tv189_list.txt`（17904 B）、`tv189_detail.txt`（29026 B）、`tv189_play.txt`（7586 B）。
- *
- * 与其它源的守卫测试同一口径：**先钉样本规模再钉字段**（防止解析器退化成「返回空列表」
- * 还全绿），断言值全部取自实测输出，不是照规则脑补。
+ * 基于 `tv189_list.txt`、`tv189_detail.txt` 与 `tv189_play.txt` 样本，依次校验解析条目规模与具体字段映射。
  */
 class Tv189GoldenTest {
 
@@ -32,8 +28,6 @@ class Tv189GoldenTest {
         protocol = SourceProtocol.Tv189,
         caps = SourceCaps(search = true, category = true, detail = true, token = true, home = true),
     )
-
-    // ---------- 列表金样本 ----------
 
     @Test
     fun list_golden_scale() {
@@ -79,8 +73,6 @@ class Tv189GoldenTest {
     }
 
     private fun it0Name(item: com.dengying.player.core.VideoItem): String = item.vod_name
-
-    // ---------- 列表破损体与降级 ----------
 
     @Test
     fun list_malformed_bodies() {
@@ -177,8 +169,6 @@ class Tv189GoldenTest {
         assertEquals("免费正片", r.items[1].vod_remarks)
         assertEquals("免费正片", r.items[2].vod_remarks)
     }
-
-    // ---------- 详情金样本 ----------
 
     @Test
     fun detail_golden_fields() {
@@ -293,8 +283,6 @@ class Tv189GoldenTest {
         assertEquals("正片" + D + "C1", item.vod_play_url)
     }
 
-    // ---------- 换链金样本 ----------
-
     @Test
     fun play_golden_first_video() {
         val r = Tv189Parser.parsePlay(Golden.text("tv189_play"))
@@ -305,8 +293,6 @@ class Tv189GoldenTest {
 
     @Test
     fun play_golden_preview_marks_previewOnly() {
-        // 2026-11-08 真实抓样：免登录试看响应（code=917）—— videos 在响应顶层
-        // 而非 info.videoInfo（旧实现解析不到这个形态，试看链被整条丢掉）。
         val r = Tv189Parser.parsePlay(Golden.text("tv189_play_preview"))
         assertTrue(r.url.startsWith("https://vod3.nty.tv189.cn/"), r.url)
         assertTrue(r.url.contains("end=300"), "试看链带 end=300 截断参数")
@@ -316,7 +302,6 @@ class Tv189GoldenTest {
 
     @Test
     fun play_full_stream_not_marked_preview() {
-        // code=0 全片流没有 fullPlayable/trySeeLength 字段，不得误标
         assertFalse(Tv189Parser.parsePlay(Golden.text("tv189_play")).previewOnly)
     }
 
@@ -354,14 +339,11 @@ class Tv189GoldenTest {
 
     @Test
     fun play_ignores_code_non_zero() {
-        // 917 = 试看，也可能带 playUrl —— 迁移前的实现不检查 code，这里必须原样保留
         val body = """{"code":917,"msg":"试看","info":{"videoInfo":{"videos":[
             {"playUrl":"https://a/try.m3u8?end=300"}
         ]}}}"""
         assertEquals("https://a/try.m3u8?end=300", Tv189Parser.parsePlay(body).url, "试看照常返回")
     }
-
-    // ---------- 签名（无密钥纯函数） ----------
 
     @Test
     fun sign_raw_shape() {
@@ -391,8 +373,6 @@ class Tv189GoldenTest {
         assertEquals("B=x y&a=有中文&cltts=TS&", raw, "值不编码（大写 B 排在小写 a 前）")
     }
 
-    // ---------- 工具函数 ----------
-
     @Test
     fun cid_to_long_cases() {
         assertEquals(47919262L, Tv189Parser.cidToLong("C47919262"))
@@ -407,8 +387,6 @@ class Tv189GoldenTest {
 
     @Test
     fun episode_no_cases() {
-        // 正则 (\d+)\s*$ 要求数字在字符串末尾；「第1集」末尾是「集」→ 0
-        // 这是迁移前就有的行为（上游既有缺陷），此处按实际值钉住
         assertEquals(0, Tv189Parser.episodeNo("第1集"))
         assertEquals(0, Tv189Parser.episodeNo("第12集"))
         assertEquals(0, Tv189Parser.episodeNo("第 7 集"))
@@ -434,8 +412,6 @@ class Tv189GoldenTest {
     fun free_product_id_frozen() {
         assertEquals("1000000218", Tv189Parser.FREE_PRODUCT_ID, "只出全片免费内容，改了就全是 300 秒试看")
     }
-
-    // ---------- 搜索金样本（2026-11-08 keywordSearchCtyun 实录） ----------
 
     @Test
     fun search_golden_scale() {
@@ -463,8 +439,6 @@ class Tv189GoldenTest {
     }
     @Test
     fun search_filters_out_non_cpms() {
-        // 请求固定带 comeFrom=NEW_CPMS；解析层再滤一道——全库模式下 AQY（爱奇艺
-        // 外采）条目 authPlayVod 返回 6201 不可播，不能混进结果
         val body = """{"code":0,"info":{"total":2,"data":[
             {"ct":"1","v":{"contentId":"C47919262","title":"空枪","comeFrom":"NEW_CPMS"}},
             {"ct":"1","v":{"contentId":"C123","title":"爱奇艺外采","comeFrom":"AQY"}}
@@ -473,8 +447,6 @@ class Tv189GoldenTest {
         assertEquals(1, r.items.size)
         assertEquals("空枪", r.items.first().vod_name)
     }
-
-    // ---------- 首页版块金样本（2026-11-08 jsondata 实录） ----------
 
     @Test
     fun nav_golden_tabs() {
@@ -509,7 +481,6 @@ class Tv189GoldenTest {
         assertEquals("我想留在你身边", it0.vod_name)
         assertEquals("C47982123", it0.vod_uri)
         assertEquals("tv189", it0._source)
-        // 广告位里 clickType=0 但 title 为空的条目不收（金样本实录）
         assertTrue(sections.none { it.title == "推荐页广告位" })
     }
 }

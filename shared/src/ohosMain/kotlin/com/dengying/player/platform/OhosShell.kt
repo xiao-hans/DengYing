@@ -15,15 +15,9 @@ import platform.posix.dlopen
 import platform.posix.dlsym
 
 /**
- * 鸿蒙壳推过来的应用版本（EntryAbility 读 `bundleManager` 后经 NAPI 推入）。
+ * 保存由鸿蒙壳通过 NAPI 注入的应用版本信息（读取自 `bundleManager`）。
  *
- * 【为什么由壳推】`:ui` 关了 BuildConfig，读不到 HAP 的 `build-profile.json5`；
- * 更新提示必须和真正安装的包同版本，否则会出现「应用内显示 1.3.27、装的是
- * 1.3.26」的错位。Android 侧同口径在 `DengYingApp.appVersionName`（读 BuildConfig），
- * iOS 侧在 `IosAppDeps`（读 Info.plist）。
- *
- * 未注入时保持空串/0 —— 与 `UiDeps.appVersionName` 默认值的语义一致：
- * 「本平台不提供版本信息」，更新检查直接跳过。
+ * 未注入时保持默认空值，使上层版本检查按无版本信息处理并跳过更新提示。
  */
 object OhosAppInfo {
 
@@ -35,13 +29,7 @@ object OhosAppInfo {
     var versionCode: Long = 0L
         private set
 
-    /**
-     * 当前 HAP 是否为 debug 构建（壳从 bundleManager 的 appInfo.debug 读出）。
-     *
-     * 之前写死 true，导致 release 包也渲染账号密码表单与
-     * 「令牌设置」；Android 读 BuildConfig.DEBUG、iOS 读 Platform.isDebugBinary，
-     * 鸿蒙只能由壳推。默认 false：没推上来就按 release 处理（宁可少显示调试入口）。
-     */
+    /** 当前 HAP 是否为调试构建（由鸿蒙壳从 `bundleManager` 注入）；未注入时默认按 `false` 处理。 */
     @Volatile
     var isDebug: Boolean = false
         private set
@@ -54,16 +42,9 @@ object OhosAppInfo {
 }
 
 /**
- * 让 ArkTS 改窗口方向与系统栏（Kotlin → ArkTS 的反向调用）。
+ * 通过 `dlsym` 调用 `dengy_request_orientation` 向 ArkTS 反向请求调整窗口方向与系统栏状态。
  *
- * Android 用 `requestedOrientation` + `WindowInsetsController`，iOS 用
- * `IosOrientationLock` 请求方向；鸿蒙的方向和系统栏只能由 ArkUI 的 `window`
- * 接口改，而 Kotlin 调不到 ArkTS。于是 ArkTS 在 EntryAbility 里注册 sink
- * （`registerOrientationSink`），这里经 `dlopen("libentry.so", RTLD_NOLOAD)`
- * + `dlsym` 调 `dengy_request_orientation` 投递请求。
- *
- * 未注册（老 HAP、桌面预览）时 [requestLandscape] 返回 false，调用方静默降级 ——
- * 与 `FullscreenState` 契约「只请求、不保证生效，且不得抛异常」一致。
+ * 未注册宿主实现时 [requestLandscape] 返回 `false` 并静默降级，不抛出异常。
  */
 @OptIn(ExperimentalForeignApi::class)
 object OhosWindowControl {
@@ -72,10 +53,10 @@ object OhosWindowControl {
     private var requestSymbol: CPointer<CFunction<(Int) -> Int>>? = null
 
     /**
-     * 请求窗口进入/退出全屏方向。
+     * 请求窗口进入或退出横屏全屏模式。
      *
-     * @param landscape true = 横屏并把系统栏收起；false = 竖屏并恢复系统栏
-     * @return 请求是否已投递给 ArkTS（true 只代表投递成功，不保证窗口已转）
+     * @param landscape `true` 表示请求横屏并收起系统栏，`false` 表示请求竖屏并恢复系统栏
+     * @return 请求是否已成功投递至 ArkTS（不保证窗口方向必然切换）
      */
     fun requestLandscape(landscape: Boolean): Boolean {
         val fn = resolve() ?: return false
@@ -94,12 +75,9 @@ object OhosWindowControl {
 }
 
 /**
- * 让 ArkTS 执行「壳动作」：打开外部链接、写系统剪贴板（Kotlin → ArkTS）。
+ * 通过 `dlsym` 调用 `dengy_shell_call` 向 ArkTS 反向请求执行系统壳动作（打开外部链接、写入剪贴板）。
  *
- * 与 [OhosWindowControl] 同一条反向通道形态，共用 C 侧 `dengy_shell_call`
- * + ArkTS 的 `registerShellSink((op, arg) => void)`。没注册 sink（老 HAP、
- * 桌面预览）时返回 false，调用方按「本平台不支持」处理 —— 与
- * `UiDeps.openExternalUrl` / `copyText` 返回 Boolean 的契约一致。
+ * 未注册宿主实现时返回 `false`，交由上层按平台不支持处理。
  */
 @OptIn(ExperimentalForeignApi::class)
 object OhosShellControl {
@@ -131,7 +109,6 @@ object OhosShellControl {
      * @return 是否已投递给 ArkTS（true 只代表投递成功，不保证系统动作已完成）
      */
     fun call(op: Int, arg: String): Boolean {
-        // 不校验 arg 非空：OP_RESTORE_BRIGHTNESS 就是无参动作。
         if (op <= 0) return false
         val fn = resolve() ?: return false
         return runCatching {
@@ -153,10 +130,9 @@ object OhosShellControl {
 }
 
 /**
- * 壳回调入口（C 侧 `dlsym(handle, "dengy_set_app_version")` 取址调用）。
+ * C 侧通过 `dlsym` 调用的应用版本注入回调入口。
  *
- * 必须是顶层函数：@CName 标在 object 成员上会多出 receiver 参数，桥按两参
- * 签名调用时整体错位。
+ * 必须保持为顶层函数，避免 `@CName` 附带 receiver 参数导致 C 侧调用签名错位。
  */
 @OptIn(ExperimentalForeignApi::class, kotlin.experimental.ExperimentalNativeApi::class)
 @kotlin.native.CName("dengy_set_app_version")
@@ -165,11 +141,9 @@ fun setAppVersionFromShell(name: CPointer<ByteVar>?, code: Long, debug: Int) {
 }
 
 /**
- * 壳推送的屏幕/音量真值（ArkTS → Kotlin）。
+ * 保存壳侧推送的屏幕亮度与媒体音量基准值（ArkTS 到 Kotlin）。
  *
- * 亮度、媒体音量只有 ArkTS 能读（`window.getWindowProperties`.brightness、
- * `audioVolumeManager`），Kotlin 侧的手势需要一个「起点」，所以壳在
- * onWindowStageCreate 与音量回调里各推一次。取不到时保留 NaN，调用方退化为 0.5。
+ * 未获取时保持 `NaN`，调用方回退使用 `0.5`。
  */
 object OhosScreenLevels {
     @Volatile

@@ -1,30 +1,9 @@
 package com.dengying.player.domain.source
 
-
 /**
- * 源健康分（FR-107、OPS-005）—— 纯模块，不依赖 Android
+ * 基于 8 样本滚动窗口的源健康度评估规则（仅驻留内存，不持久化）。
  *
- * ## 设计约定，不自行改造
- *
- * | 项 | 规定 |
- * |---|---|
- * | 滚动窗口 | **8 样本** |
- * | `SuccessNoData` | **不扣分**——源响了但没这片，不是源的错 |
- * | `Suspicious` | 排末尾、**不删除** |
- * | 全 `Suspicious` | **仍兜底全试**——否则"全部不可用"时会误报无结果 |
- * | 持久化 | **不持久化**——避免把一次弱网故障固化为长期惩罚 |
- *
- * ## 为什么这些细节重要
- *
- * - **`SuccessNoData` 不扣分**：把"没搜到"当失败会让内容少的正常源被误判为坏源。
- * - **不删除**：源会恢复。删掉就意味着用户永久失去一个源，且要改清单发版才能加回。
- * - **全可疑仍兜底**：把"全部可疑"当"全部不可用"会让应用在弱网下直接报无结果，
- *   而实际上可能只是刚才几次运气差。
- *
- * ## 与人工 `tier` 的关系
- *
- * `tier` 是**排序主键**（人工先验、实测快照），健康分只做**同级纠偏**——
- * 它不推翻 tier，只在同 tier 内把连续失败的源往后排。
+ * `tier` 仍为排序主键，健康分仅在同 `tier` 内将连续失败的 `Suspicious` 源排至末尾而不删除；`SuccessNoData` 不扣分，全部源均处于 `Suspicious` 时仍兜底全试。
  */
 object SourceHealthRules {
 
@@ -58,15 +37,10 @@ object SourceHealthRules {
      */
     private const val SCORE_MIN = -8
 
-    /** 分数上限：连续成功累加到 8 即封顶，避免老源靠历史分数压倒新实测 */
+    /** 健康分上限，防止历史连续成功累加过高而掩盖近期失败。 */
     private const val SCORE_MAX = 8
 
-    /**
-     * 判定为可疑的分数阈值。
-     *
-     * 取 **-2**：即"窗口内至少连续两次失败"才转可疑。
-     * 单次失败可能是偶发抖动，一次就降级会让源在正常网络波动下反复横跳。
-     */
+    /** 判定为可疑状态的分数阈值（-2），避免单次偶发失败即触发降级。 */
     private const val SUSPICIOUS_THRESHOLD = -2
 
     /** 单源的健康记录 */
@@ -85,14 +59,9 @@ object SourceHealthRules {
     fun newHealth(key: String) = Health(key, 0, 0, Outcome.Ok)
 
     /**
-     * 把一次结果并入健康记录，返回**新的**记录（不修改入参）。
+     * 将单次请求结果并入健康记录并返回新实例（不修改原记录）。
      *
-     * 计分规则：`Ok` → **+1**；`SuccessNoData` → **0**（不扣分）；`Failed` → **-1**。
-     * 钳制范围 `[-8, +8]`。
-     *
-     * **不做时间衰减**。窗口是"最近 N 次"而非"最近 N 分钟"——
-     * 加时间衰减会引入时钟依赖，使判定不可单测，而收益有限（会话本就是短时的，
-     * 且健康分不持久化，每次启动都从零开始）。
+     * 计分规则：`Ok` 计 +1、`SuccessNoData` 计 0、`Failed` 计 -1，分值钳制在 `[-8, +8]`，按最近样本窗口计数且不做时间衰减。
      */
     fun record(h: Health, outcome: Outcome): Health {
         val delta = when (outcome) {
@@ -115,18 +84,15 @@ object SourceHealthRules {
         if (h.score <= SUSPICIOUS_THRESHOLD) State.Suspicious else State.Active
 
     /**
-     * 对一组项按健康分排序（稳定：同分保持输入顺序）。
+     * 按健康分对列表进行稳定排序（同分保持输入顺序），仅后置可疑项而不删除任何源。
      *
-     * **不删除任何源**——明确"排末尾不删除"。
-     * 返回的是排序后的完整列表，调用方据此决定尝试顺序。
+     * @return 排序后的完整列表
      */
     fun <T> sortByHealth(
         items: List<T>,
         keyOf: (T) -> String,
         healthOf: (String) -> Health?,
     ): List<T> {
-        // 用 withIndex 保留原序，避免依赖 sort 的稳定性（Kotlin 的 sort 是稳定的，
-        // 但显式带 idx 让"同分保持输入顺序"这条契约不依赖语言实现细节）
         return items.withIndex()
             .sortedWith(
                 compareByDescending<IndexedValue<T>> { healthOf(keyOf(it.value))?.score ?: 0 }
@@ -136,12 +102,9 @@ object SourceHealthRules {
     }
 
     /**
-     * 是否需要"兜底全试"。
+     * 判断是否需要兜底尝试全部源，避免弱网下全部源处于可疑状态时误报无结果。
      *
-     * **全部源都可疑时仍兜底全试**。若不兜底，弱网下会直接报"无结果"，
-     * 而实际上源可能只是刚才几次运气差。
-     *
-     * @return 全部源都可疑（且至少有一个源）时返回 true
+     * @return 列表非空且所有源均为可疑状态时返回 true
      */
     fun needFallbackAll(healths: List<Health>): Boolean {
         if (healths.isEmpty()) return false
@@ -159,12 +122,7 @@ object SourceHealthRules {
         val note: String,
     )
 
-    /**
-     * 生成调试视图的行（OPS-005：源失效的人工发现途径）。
-     *
-     * 视图的目的是**让人能判断"这个源是不是坏了"**，故每行必须给出可行动的信息：
-     * 当前状态、分数、样本数、最近一次结果。只说"可疑"不够——用户需要知道凭什么。
-     */
+    /** 将健康记录转换为调试视图行，包含当前状态、分数、样本数及最近一次结果。 */
     fun toRow(h: Health): Row {
         val st = stateOf(h)
         val note = when {
@@ -174,8 +132,6 @@ object SourceHealthRules {
             h.lastOutcome == Outcome.SuccessNoData -> "请求正常但无该片，不计为故障"
             else -> "正常"
         }
-        // 一条重要的显示约定：可疑源必须标注「仍会尝试」。
-        // 否则用户会以为源被禁用了，而规则明确"排末尾不删除"——它会继续参与聚合，只是排在后面。
         return Row(h.key, st, h.score, h.samples, h.lastOutcome, note)
     }
 

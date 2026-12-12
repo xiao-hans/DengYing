@@ -18,12 +18,9 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 
 /**
- * 发现页 → 详情 → 返回 → 再进 的会话交接回归。
+ * 校验从发现页进入详情页、返回后再次进入同一视频时的播放会话交接行为。
  *
- * 覆盖的真机 bug：第二次进入详情时 `previewHolding` 因 `engine != null` 失效、
- * `engineHolding` 因 `stop()` 清了 `lastSetUrl` 失效，于是同步写一帧
- * Resolving + totalTime=0，随后又对同一条流 `setMedia` —— 用户看到"已滑进详情
- * 又加载一次"。
+ * 确保二次进入时正确复用或交接会话状态，避免无效重置进度或对同一流重复发起 `setMedia`。
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class PlaybackSessionHandoffTest {
@@ -45,7 +42,6 @@ class PlaybackSessionHandoffTest {
     fun stopThenReenterKeepsPlayingWithoutReload() = runTest(main) {
         val engine = FakeEngine()
         PlaybackSession.init(FakeHost(engine))
-        // 进度循环是 while(true) + delay(1s)，跑在虚拟时钟上会让 advanceUntilIdle 不返回。
         PlaybackSession.cancelProgressTickerForTest()
 
         val url = "https://cdn.example.com/ep1.m3u8"
@@ -54,7 +50,6 @@ class PlaybackSessionHandoffTest {
         engine.total = 600_000L
         engine.playing = true
 
-        // 发现页点进详情（预览引擎已在播这一条）
         playLocal(url, startAtMs = 12_000L)
 
         assertEquals(
@@ -65,16 +60,12 @@ class PlaybackSessionHandoffTest {
         assertEquals(0, engine.setMediaCount, "预览引擎正在播，不得 setMedia")
         assertEquals(600_000L, PlaybackSession.state.value.totalTime, "交接必须沿用引擎时长")
 
-        // 让 play() 里的接管协程真正跑完：此后会话持有该引擎，才是"再进详情"的现场。
-        // 不推进的话 engine 仍为 null，第二次 play 走的是"首次进入"分支，测不到 bug。
         advanceUntilIdle()
         assertEquals(0, engine.setMediaCount, "接管不得重建媒体")
 
-        // 返回发现页：表面归零 → releaseInline → stop()
         PlaybackSession.stop()
         assertEquals(PlaybackSession.Status.Idle, PlaybackSession.state.value.status)
 
-        // 再进详情：lastSetUrl 已被清空，但引擎里还是同一条流
         playLocal(url, startAtMs = 12_000L)
 
         assertEquals(
@@ -88,7 +79,6 @@ class PlaybackSessionHandoffTest {
         advanceUntilIdle()
         assertEquals(0, engine.setMediaCount, "接管协程跑完后也不得 setMedia")
 
-        // 播到结尾后再点同一集：语义是重播，必须重建媒体，否则停在片尾
         engine.position = engine.total
         engine.playing = false
         playLocal(url, startAtMs = 0L)
@@ -100,7 +90,6 @@ class PlaybackSessionHandoffTest {
         advanceUntilIdle()
         assertEquals(1, engine.setMediaCount, "播完重播必须 setMedia 一次")
 
-        // 播放期报错后再退出重进：不能把"错误地址"当成画面连续，否则黑屏且无法恢复
         engine.fail()
         assertEquals(PlaybackSession.Status.Error, PlaybackSession.state.value.status)
         PlaybackSession.stop()
@@ -113,7 +102,6 @@ class PlaybackSessionHandoffTest {
         advanceUntilIdle()
         assertEquals(2, engine.setMediaCount, "错误后重进必须重试 setMedia")
 
-        // 还没 READY 就退出（duration 未知、也不在播）：同样不算"握着"这条流
         engine.total = 0L
         engine.position = 0L
         engine.playing = false
@@ -211,4 +199,3 @@ private class FakeEngine : PlayerEngine {
 
     override fun viewHandle(): Any? = null
 }
-

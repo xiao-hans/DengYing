@@ -9,37 +9,9 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 
 /**
- * 统一 HTTP 客户端 —— 源适配层唯一出网入口
+ * 统一 HTTP 客户端，作为源适配层唯一出网入口，基于平台 [HttpTransport] 实现且不引入第三方网络库。
  *
- * 设计要点：
- *  - 返回 `status`：失败不再折叠成空串，「无数据 / 请求失败 / 解析失败」可区分的前置条件
- *  - GET/POST 共用一份超时与头策略；**不做 UA 轮换、不加代理、不打散节奏**（SEC-006）
- *  - 不抛网络异常：任何异常一律 `status = 0`
- *
- * FR-105 / NFR-004：**全部出网都经全局并发闸门**（[ConcurrencyGate]）。
- * 闸门放在这一层而不是各个聚合函数里——这里是唯一出口，因此任何新增源、
- * 任何新调用路径都自动受约束，不需要每个调用点记得限流。
- * 「每个聚合函数各自为限」在数学上等于没有上限：分类映射与列表请求会叠加。
- *
- * 【为什么用 `HttpURLConnection` 而不是第三方 HTTP 库】
- * 产品契约 SEC-001 要求「运行时依赖清单为空 / 不接入第三方 SDK」。
- * 鸿蒙版用 `@ohos.net.http` 走系统栈；Android 侧对应的系统栈就是 HttpURLConnection。
- * 它满足本项目的全部需要：自定义头、逐请求超时、二进制收发、状态码、可控重定向。
- * 引入 OkHttp 会为「连接池复用」这类收益付出一个第三方依赖的代价，与本项目的取舍不符。
- *
- * ## KMP 分层（P3 批 D）
- *
- * 本文件在 `commonMain`，**不碰任何平台 API**。真正发请求的那一段被抽成
- * [HttpTransport]（expect），Android/JVM 共用的 actual 落在 `jvmSharedMain`。
- * 分层依据是「哪些语义必须与平台无关」：
- *  - 闸门：`ConcurrencyGate.outbound` 必须包住**整个**请求生命周期（含超时窗口），
- *    这条契约与传输实现无关，放在这里才能「换平台不用重新证明一次」
- *  - 请求头合并、两个 UA 常量、超时默认值：纯数据，各端必须完全一致
- *  - `elapsedMs` 的取点：`t0` 取在**进闸门之前**（排队时间也要算进耗时），
- *    transport 只看得见闸门内，所以差值必须在**这里**算
- *  - `status = 0` 的失败折叠、`safeJson` 判空规则
- *
- * 落到 actual 的只有「真发请求 + 读流 + 失败排障日志」。
+ * 全部请求经由 [ConcurrencyGate] 全局并发闸门限流，在闸门外计算包含排队时间的 `elapsedMs`；网络异常统一折叠为 `status = 0` 不向外抛出，不做 UA 轮换或代理。
  */
 object HttpClient {
     /** 仅测试注入：伪造整段二进制请求，生产恒为 null */
@@ -77,7 +49,7 @@ object HttpClient {
     /** 系统 UA（默认） */
     const val UA_SYSTEM: String = "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36"
 
-    /** PC UA（部分源实测要求桌面端 UA） */
+    /** 桌面端 User-Agent 常量，供要求桌面端标识的视频源使用。 */
     const val UA_PC: String =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 
@@ -98,7 +70,6 @@ object HttpClient {
         /** 完整响应头（头名小写）；默认空，兼容现有构造点 */
         val headers: Map<String, String> = emptyMap(),
     ) {
-        // data class 里含 ByteArray 必须手写 equals/hashCode，否则是引用比较。
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
             if (other !is HttpBinaryResult) return false
@@ -123,35 +94,9 @@ object HttpClient {
     }
 
     /**
-     * 发送一次请求。
+     * 在并发闸门保护下执行单次 HTTP 请求并维持系统连接池与透明 gzip 解压行为，连接会在读流结束后按需断开兜底。
      *
-     * 【闸门包住整个请求生命周期】含超时窗口——只包"发起"是不够的：
-     * 连接建立后仍占用系统连接数，出闸门等于放开了上限。
-     *
-     * ## 关于连接复用（实测结论，勿再"优化"）
-     *
-     * actual 里**无条件** `conn.disconnect()`，看起来像"每次请求都掐掉 socket"，
-     * 但实测（见 `app/src/test/.../HttpClientConnectionReuseTest.kt`）**并非如此**：
-     *
-     *  - JDK 18：3 次连续 GET → 服务端只 `accept` **1** 次
-     *  - Android 16（SDK 36，OkHttp 内核）：同样只 `accept` **1** 次
-     *
-     * 原因是：`stream.use { }` 关闭流的那一刻，连接**已经还回 keep-alive 池**；
-     * 之后再 `disconnect()` 拿不回池里的连接，是空操作。JDK 文档的措辞
-     * "may close the underlying socket if a persistent connection is **otherwise
-     * idle** at that time" 指的是另一种情况——流没读完、连接还挂在当前请求名下。
-     *
-     * 所以「删掉 disconnect 以启用连接复用」是**伪优化**：代码变复杂，
-     * 收益为零。反过来，「响应体没读完时不 disconnect」才是真 bug——那条连接
-     * 带着未读字节回到池里，下一个请求会先读到残渣。故保持无条件 disconnect：
-     * 读干净的场景它是空操作，没读干净的场景它正好兜底。
-     *
-     * 【gzip 不动】**刻意不设** `Accept-Encoding`：系统栈（Android 的
-     * `HttpURLConnectionImpl` 走 OkHttp 内核）在调用方未设置该头时会自动加
-     * `Accept-Encoding: gzip` 并**透明解压**。一旦自己设了这个头，透明解压就
-     * 关掉了，得自己 gunzip——那是有害改动，不是优化。
-     *
-     * @return 被闸门丢弃时返回 `null`，调用方据此给出 `elapsedMs = 0`
+     * @return 请求被并发闸门丢弃时返回 `null`，调用方据此设置 `elapsedMs = 0`
      */
     private suspend fun send(
         method: String,
@@ -162,16 +107,7 @@ object HttpClient {
         readMs: Int,
         binary: Boolean,
     ): Any? {
-        // 用单调时钟（Clock.elapsedMs），不用墙钟：elapsedMs 是「耗时」，
-        // 墙钟会被 NTP 校时与用户改表影响，可能算出负数。
-        // t0 取在**进闸门之前**：排队等空位的时间也要算进耗时里。
-        // 调用方靠 elapsedMs == 0 区分「没发出去」（被闸门丢弃）与「发出去了但失败」。
         val t0 = Clock.elapsedMs()
-        // 差值必须在闸门**内**算完：elapsedMs 的语义是「这次出网花了多久」，
-        // 不含归还空位与唤醒下一个等待者的开销。放到闸门外算会把这部分算进去，
-        // 高并发时逐次累积成可观测的漂移。
-        // 优先级从协程上下文读：调用方用 NetPriority.Background 标记后台预取，
-        // 后台档只能用部分空位，请求因此不必排在整批后台搜索之后。
         val isBg = currentCoroutineContext()[NetPriority]?.background == true
         var waitedMs = 0L
         val pair = ConcurrencyGate.outbound.run(background = isBg) {
@@ -179,9 +115,6 @@ object HttpClient {
             val raw = HttpTransport.send(method, url, body, headers, connectMs, readMs, binary)
             raw to (Clock.elapsedMs() - t0)
         } ?: return null
-        // 【排队开销必须可见】elapsedMs 含排队时间，若闸门被别的请求占满，
-        // 一个本该 400ms 的详情会被记成 3000ms，看起来像「源站慢」。
-        // 只有超过 50ms 才打，正常直通不打，避免刷屏。
         if (waitedMs > 50) {
             PlaybackProbe.note("net-queue", "${waitedMs}ms url=${url.take(60)}")
         }
@@ -194,12 +127,7 @@ object HttpClient {
         }
     }
 
-    /**
-     * GET。
-     *
-     * 被闸门丢弃（FR-207 的取消）时返回 `status = 0, elapsedMs = 0`——
-     * 调用方靠 `elapsedMs == 0` 可区分「没发出去」与「发出去了但失败」。
-     */
+    /** 发起 HTTP GET 请求；被并发闸门取消丢弃时返回 `status = 0` 且 `elapsedMs = 0`，用以区分未发出与请求失败。 */
     suspend fun get(
         url: String,
         headers: Map<String, String>? = null,
@@ -211,12 +139,7 @@ object HttpClient {
         return (r as? HttpResult) ?: HttpResult(0, "", 0)
     }
 
-    /**
-     * GET 原始字节。
-     *
-     * 用途：离线下载 HLS 分片与 MP4。仍走统一闸门与平台传输，不新增出网通道。
-     * 下载分片可能较大，默认读超时放宽到 30s；调用方按需覆盖。
-     */
+    /** 经统一并发闸门与平台传输层发起原始字节 GET 请求，用于离线下载分片及直链媒体；默认读超时为 30 秒，可按需覆盖。 */
     suspend fun getBinary(
         url: String,
         headers: Map<String, String>? = null,
@@ -229,11 +152,9 @@ object HttpClient {
     }
 
     /**
-     * 流式 GET：响应体分块回调，不把整个文件装进堆内存。
+     * 流式 GET 请求，通过回调分块输出响应体以避免整文件驻留堆内存。
      *
-     * 传输层不支持流式（返回 status = -1）时自动回退整段 [getBinary]，
-     * 再把整段字节作为一块回调；调用方无需分支。
-     * 所有请求仍经统一闸门，后台优先级沿用 [NetPriority]。
+     * 传输层不支持流式（返回 `status = -1`）时自动回退为 [getBinary] 并整块回调，仍受统一并发闸门与 [NetPriority] 约束。
      */
     suspend fun sendStreaming(
         url: String,
@@ -250,12 +171,9 @@ object HttpClient {
     }
 
     /**
-     * 两阶段流式 GET：读完状态头后先由 [onResponse] 判定是否继续读取响应体。
+     * 两阶段流式 GET 请求：先读取响应状态与响应头并由 [onResponse] 决定是否继续读取响应体。
      *
-     * 非 2xx 和 [StreamDisposition.ABORT] 都只回传状态/头，绝不把错误体塞给
-     * [onChunk]。平台不支持流式时回退整段请求，回退路径同样遵守这两条约束。
-     * 本函数绝吞掉网络异常（仍按项目契约折叠为 `status = 0`），
-     * 但 [CancellationException] 与 [StreamAbortException] 必须原样透传给调用方。
+     * 非 2xx 响应及 [StreamDisposition.ABORT] 均不向 [onChunk] 投递错误体；不支持流式时自动回退整段请求，网络异常折叠为 `status = 0`，[CancellationException] 与 [StreamAbortException] 原样透传。
      */
     suspend fun sendStreamingWithHeaders(
         url: String,
@@ -273,8 +191,6 @@ object HttpClient {
         streamingWithHeadersForTest?.let {
             return it(url, mergeHeaders(headers), connectMs, readMs, onResponse, onChunk)
         }
-        // 测试缝设了但没有自定义流：走真实 sendStreaming 需要平台 actual，
-        // jvmTest 没有可注入的传输，故此路径保持原契约，由测试使用 hook 提供数据。
         val t0 = Clock.elapsedMs()
         val isBg = currentCoroutineContext()[NetPriority]?.background == true
         val merged = mergeHeaders(headers)
@@ -286,8 +202,6 @@ object HttpClient {
         if (raw.status != -1) {
             return HttpBinaryResult(raw.status, ByteArray(0), pair.second, contentLengthOf(raw.headers), raw.headers)
         }
-        // 平台无流式：回退整段下载。注意回退发生在同一个闸门空位内，
-        // 不额外占一个槽；回调拿到的是整个 ByteArray，调用方按一块写盘即可。
         val bytes = HttpTransport.send("GET", url, null, merged, connectMs, readMs, true)
         if (bytes.status in 200..299 && onResponse(bytes.status, bytes.headers) == StreamDisposition.PROCEED) {
             onChunk(bytes.bytes)
@@ -316,12 +230,7 @@ object HttpClient {
         return (r as? HttpResult) ?: HttpResult(0, "", 0)
     }
 
-    /**
-     * POST 二进制：请求体与响应体都按原始字节收发。
-     *
-     * 用途：桔子的 v5 接口 —— 请求体是 protobuf 字节（发 Base64 文本会得 400），
-     * 响应也是 protobuf 字节（按字符串读会被解成乱码）。
-     */
+    /** 以原始二进制字节流收发请求体与响应体的 HTTP POST 请求，适用于 protobuf 等非文本接口。 */
     suspend fun postBinary(
         url: String,
         body: ByteArray,
@@ -339,17 +248,7 @@ object HttpClient {
         return if (r.status == 200) r.body else ""
     }
 
-    /**
-     * 安全 JSON 解析：非 JSON（HTML 错误页等）返回 null。
-     *
-     * 判据是**以 `<` 起始**——部分源的错误页会带 200 状态码，
-     * 只看状态码会把错误页当数据。
-     *
-     * 返回值类型随批 D 从 `org.json.JSONObject` 换成 kotlinx 的 [JsonObject]
-     * （原类型在 Kotlin/Native 上不存在）。判空规则逐条不变：空串 → null、
-     * 去空白后以 `<` 起始 → null、解析失败 → null。当前**零调用者**
-     * （10 个 adapter 已改为直接吃响应文本），保留是为了不删掉既有契约。
-     */
+    /** 安全解析 JSON 对象；输入为空串、去空白后以 `<` 起始（如 HTML 错误页）或解析失败时返回 `null`。 */
     fun safeJson(text: String): JsonObject? {
         if (text.isEmpty()) return null
         val t = text.trim()

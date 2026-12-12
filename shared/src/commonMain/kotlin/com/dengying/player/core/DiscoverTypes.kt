@@ -3,11 +3,9 @@ package com.dengying.player.core
 import com.dengying.player.platform.UrlCodec
 
 /**
- * 发现层条目来源。
+ * 发现层条目来源类型。
  *
- * 与 [CmsSource] 是**两套体系**：`CmsSource` 描述「站内可播放的内容源」（带 api/caps/rule/
- * playGap，条目必须能换链播放）；发现层条目是**站外元数据**，只有站外详情页地址，
- * 本应用无法换链。详见 `docs/04-验证记录.md` §15.6.1 的设计定稿。
+ * 与表示站内可换链播放源的 [CmsSource] 独立，发现层条目仅提供站外元数据及详情页地址。
  */
 enum class DiscoverKind(
     /** 展示名 */
@@ -21,14 +19,9 @@ enum class DiscoverKind(
 }
 
 /**
- * 发现层条目 —— **不是 [VideoItem]**。
+ * 发现层条目数据模型，独立于可播放的 [VideoItem]。
  *
- * 刻意不复用 `VideoItem`：
- *  - `VideoItem._source` 必须指向一个能换链的源 key，发现层条目没有；
- *  - `VideoItem.vod_id` 是数字 id，而豆瓣 id 是字符串、爱奇艺联想词 `aid=0`；
- *  - 联想词压根不是作品（只是候选关键词），塞进 `VideoItem` 会得到一堆 id=0 的假条目。
- *
- * 字段形态由两个端点的实测响应决定，差异全部显式建模（见 [isEntity] / [year]）。
+ * 发现层条目既包含站外影视作品（字符串 ID、无 `_source` 源标识），也包含候选搜索联想词，具体形态差异由 [isEntity] 与 [year] 等字段显式区分。
  */
 data class DiscoverItem(
     /** 显示名。豆瓣 `title`；爱奇艺 `name` */
@@ -54,22 +47,17 @@ data class DiscoverItem(
     /** 来源 */
     val kind: DiscoverKind = DiscoverKind.IqiyiSuggest,
     /**
-     * 是否实体作品。
+     * 标识当前条目是否为实体作品（豆瓣恒为 `true`，爱奇艺以 `aid > 0` 判定）。
      *
-     * 豆瓣恒 `true`；爱奇艺 = `aid > 0`（实测 `aid` 与 `vid` 同值，取 `aid`）。
-     * 联想词（`aid=0`）的唯一用途是「当搜索关键词」，UI 应把它们渲染成可点的关键词而非作品卡片。
+     * 为 `false` 时表示候选搜索联想词，UI 应渲染为可点击关键词而非作品卡片。
      */
     val isEntity: Boolean = true,
 )
 
 /**
- * 发现层一次拉取的结果。
+ * 发现层单次拉取的结果封装。
  *
- * **刻意不并入 [FetchResult]**：`FetchResult.outcome` 是四态判定，参与源健康度统计
- * （`SourceHealthRules` / `SearchNotice` 的计数口径）。发现层端点会出现第三种失败形态——
- * 「本次拿不到、稍后再试」（豆瓣 IP 级风控），它既不是 `RequestFailed`（源没坏）
- * 也不是 `SuccessNoData`（不是确实没数据），硬塞四态会污染统计。
- * 因此这里只有「有没有拿到条目」+ 一条面向用户的 [err]。
+ * 不复用 [FetchResult]，以避免发现层外部限流或风控导致的暂态失败污染站内源健康度统计（`SourceHealthRules` / `SearchNotice`）；仅保留 [items] 与面向用户的错误提示 [err]。
  */
 data class DiscoverFeed(
     val kind: DiscoverKind,
@@ -91,26 +79,16 @@ object DiscoverQuery {
     const val IQIYI_SUGGEST_BASE: String = "https://suggest.video.iqiyi.com/"
     const val DOUBAN_SEARCH_BASE: String = "https://movie.douban.com/j/new_search_subjects"
 
-    /**
-     * 豆瓣榜单**老端点**。
-     *
-     * `new_search_subjects`（[DOUBAN_SEARCH_BASE]）在 2026-11-01 实测被豆瓣按 IP
-     * 软风控：返回 `{"data":[]}` 空数组而非报错，连原本可用的「动漫」也一起失效。
-     * `search_subjects` 风控更松，同 IP 连续 6 次请求仍返回 20 条（间隔 15–20s）。
-     */
+    /** 豆瓣榜单查询接口的基础地址，作为 [DOUBAN_SEARCH_BASE] 的替代端点提供更稳定的分页响应。 */
     const val DOUBAN_SUBJECTS_BASE: String = "https://movie.douban.com/j/search_subjects"
 
     /** 豆瓣动漫榜单默认标签 */
     const val DOUBAN_ANIME_TAG: String = "动漫"
 
-    /** 豆瓣每页条数（实测一次 20 条是端点默认上限，显式传同值让行为可控） */
+    /** 豆瓣榜单接口单页返回的默认条数上限。 */
     const val DOUBAN_PAGE_SIZE: Int = 20
 
-    /**
-     * 爱奇艺搜索联想。
-     *
-     * `p=1` / `t=0` 是移动端接口的固定参数（`p` 页码、`t` 疑似时间戳，实测传 0 可用）。
-     */
+    /** 构造爱奇艺搜索联想请求地址，`p=1` 与 `t=0` 为移动端接口固定参数。 */
     fun iqiyiSuggestUrl(keyword: String): String =
         IQIYI_SUGGEST_BASE +
             "?if=mobile&key=" + UrlCodec.encode(keyword) +
@@ -130,14 +108,13 @@ object DiscoverQuery {
     }
 
     /**
-     * 豆瓣分类榜单（`search_subjects` 老端点）。
+     * 构造豆瓣分类榜单请求地址（`search_subjects` 接口）。
      *
-     * 条目字段与 [doubanAnimeUrl] 那个端点完全兼容（`title`/`rate`/`cover`/`url`/`id`），
-     * 只有顶层数组名不同（`data` vs `subjects`），故解析器共用。
+     * 条目字段与 [doubanAnimeUrl] 兼容，仅顶层数组名不同（`subjects` 与 `data`），共用同一解析器。
      *
-     * @param type 豆瓣的粗分类：`movie` 或 `tv`
-     * @param tag 细分标签（中文，如「热门」「综艺」「日本动画」）
-     * @param start 0 基偏移量（不是页号）
+     * @param type 豆瓣粗分类，`movie` 或 `tv`
+     * @param tag 中文细分标签，如「热门」「综艺」「日本动画」
+     * @param start 0 基偏移量
      */
     fun doubanRankingUrl(type: String, tag: String, start: Int = 0): String {
         val s = if (start < 0) 0 else start
@@ -152,26 +129,13 @@ object DiscoverQuery {
     fun doubanPageOf(start: Int): Int = if (start < 0) 0 else start / DOUBAN_PAGE_SIZE
 }
 
-/**
- * 首页分类 → 豆瓣榜单 (type, tag) 的映射。
- *
- * 【为什么单独成对象】首页 6 个分类要各自对应豆瓣的一个榜单。这层映射是纯数据，
- * 与网络、Android 都无关，抽出来就能被单测钉住——否则「哪个分类对应哪个 tag」
- * 只能靠读 ViewModel 的 when 分支确认，改错了没人发现。
- *
- * 映射依据是 2026-11-01 实测（`docs/04-验证记录.md` §16.28）：六个组合全部返回 20 条。
- */
+/** 首页分类到豆瓣榜单 `(type, tag)` 的纯数据映射，供界面筛选与单元测试复用。 */
 object DoubanRankingTag {
 
     /** 豆瓣 `type` 粗分类 */
     const val TYPE_MOVIE = "movie"
     const val TYPE_TV = "tv"
-    /**
-     * 豆瓣「短片」粗分类。
-     *
-     * 短剧的榜单只能用 `mv`：`tv/短剧` 实测返回 `{"subjects":[]}`（0 条），
-     * 而 `mv/短剧` 返回 20 条且内容确实是短剧（《通灵妃》《十八岁》等）。
-     */
+    /** 豆瓣「短片」粗分类，用于请求短剧榜单（`tv` 分类下无短剧数据）。 */
     const val TYPE_MV = "mv"
 
     /**

@@ -9,14 +9,9 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 /**
- * 山楂4k 解析守卫（批 C-3）。
+ * 山楂4k（[ShanzhaParser]）解析层的接口契约测试。
  *
- * 上游 `qkys.qukanwh.com` 长期 502，金样本录不到，所以这里钉的是
- * **接口契约**而不是线上样本：容器回退链、候选字段名容错、跳过规则、
- * `total` 缺省、换链接口、请求体形状。
- *
- * 这些期望值的来源：先用 org.json 原实现（`git show 91f400e`）与
- * [ShanzhaParser] 做 12 组 parity 比对全绿，再把同一批输入固化成断言。
+ * 校验容器回退链、候选字段名容错、无效行跳过、`total` 缺省处理、换链接口及请求体结构。
  */
 class ShanzhaGoldenTest {
 
@@ -30,8 +25,6 @@ class ShanzhaGoldenTest {
         protocol = SourceProtocol.Shanzha,
         caps = SourceCaps(search = true, category = false, detail = false, token = true),
     )
-
-    // ---------------- 容器回退链 ----------------
 
     @Test
     fun container_falls_back_list_records_rows_then_toplevel() {
@@ -66,14 +59,11 @@ class ShanzhaGoldenTest {
         assertEquals(listOf("L"), r.items.map { it.vod_name })
     }
 
-    // ---------------- 候选字段名 ----------------
-
     @Test
     fun id_candidates_in_order() {
         assertEquals(7L, idOf("""{"id":7}"""))
         assertEquals(8L, idOf("""{"vodId":8}"""))
         assertEquals(9L, idOf("""{"movieId":9}"""))
-        // 0 与负数都算「没取到」，继续找下一个候选
         assertEquals(10L, idOf("""{"id":0,"vodId":10}"""))
         assertEquals(11L, idOf("""{"id":-5,"movieId":11}"""))
     }
@@ -88,7 +78,6 @@ class ShanzhaGoldenTest {
     @Test
     fun id_truncates_float_and_rejects_boolean() {
         assertEquals(1L, idOf("""{"id":1.9}"""))
-        // 布尔不在 pickNumber 的接受范围，落到下一个候选
         assertEquals(15L, idOf("""{"id":true,"vodId":15}"""))
     }
 
@@ -97,7 +86,6 @@ class ShanzhaGoldenTest {
         assertEquals("N1", nameOf("""{"id":1,"name":"N1"}"""))
         assertEquals("N2", nameOf("""{"id":1,"vodName":"N2"}"""))
         assertEquals("N3", nameOf("""{"id":1,"title":"N3"}"""))
-        // 空串与 null 都继续往下找
         assertEquals("N4", nameOf("""{"id":1,"name":"","vodName":"N4"}"""))
         assertEquals("N5", nameOf("""{"id":1,"name":null,"title":"N5"}"""))
     }
@@ -125,8 +113,6 @@ class ShanzhaGoldenTest {
         assertEquals("9", remarksOf("""{"id":1,"name":"A","score":9}"""))
         assertEquals("9.6", remarksOf("""{"id":1,"name":"A","score":9.6}"""))
     }
-
-    // ---------------- 跳过规则 ----------------
 
     @Test
     fun rows_are_dropped_when_id_or_name_missing() {
@@ -157,8 +143,6 @@ class ShanzhaGoldenTest {
         val r = ShanzhaParser.parseSearch(src, """{"data":{"list":[{"id":1,"name":"A"}]}}""")
         assertEquals("ah_shanzha", r.items.single()._source)
     }
-
-    // ---------------- total / 四态 ----------------
 
     @Test
     fun total_comes_from_data_total_else_item_count() {
@@ -199,8 +183,6 @@ class ShanzhaGoldenTest {
 
     @Test
     fun wrong_shaped_containers_degrade_to_empty_not_failure() {
-        // org.json 的 optJSONObject/optJSONArray 遇到类型不符返回 null 而不抛：
-        // 于是容器链全部落空 → 空列表 → SuccessNoData。这是迁移前的既有语义。
         for ((body, where) in listOf(
             """{"data":"str"}""" to "data is string",
             """{"data":{"list":"notarray"}}""" to "list is not array",
@@ -214,8 +196,6 @@ class ShanzhaGoldenTest {
         }
     }
 
-    // ---------------- 换链接口 ----------------
-
     @Test
     fun play_url_only_accepts_json_string() {
         assertEquals("http://x/a.m3u8", ShanzhaParser.playUrl("""{"url":"http://x/a.m3u8"}"""))
@@ -226,8 +206,6 @@ class ShanzhaGoldenTest {
         assertEquals("", ShanzhaParser.playUrl(""))
         assertEquals("", ShanzhaParser.playUrl(null))
     }
-
-    // ---------------- 请求体 ----------------
 
     @Test
     fun search_body_shape() {
@@ -240,7 +218,6 @@ class ShanzhaGoldenTest {
 
     @Test
     fun search_body_escapes_specials() {
-        // 引号、反斜杠、尖括号由序列化器转义；中文与 emoji 原样保留
         assertEquals(
             """{"condition":{"value":"a\"b"},"pageNum":1,"pageSize":40}""",
             ShanzhaParser.searchBody("a\"b"),
@@ -255,11 +232,7 @@ class ShanzhaGoldenTest {
         )
     }
 
-    // ---------------- 小工具 ----------------
-
     private fun bodyOf(row: String): String {
-        // 这些用例只考察「候选字段名容错」，name 不是被测字段时补一个占位，
-        // 否则行会因 name 为空被跳过。
         val r = if (row.contains("\"name\"") || row.contains("\"vodName\"") ||
             row.contains("\"title\"")
         ) {

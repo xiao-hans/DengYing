@@ -20,44 +20,9 @@ import platform.ArkGraphics2D.NativeWindow.OH_NativeWindow_NativeObjectReference
 import platform.ArkGraphics2D.NativeWindow.OH_NativeWindow_NativeObjectUnreference
 
 /**
- * ArkUI XComponent surfaceId → native `OHNativeWindow` 的全局通道。
+ * 维护 ArkUI `XComponent` 的 `surfaceId` 到原生 `OHNativeWindow` 的进程级桥接通道。
  *
- * ## 数据流
- *
- * ```
- * ComposePage.ets  XComponent.onLoad
- *   → getXComponentSurfaceId()            (ArkTS，string)
- *   → dengying.setVideoSurfaceId(id)      (NAPI，napi_init.cpp)
- *   → dlsym "dengy_set_video_surface"     (libdengyui.so 的 @CName)
- *   → OhosVideoSurfaceBridge.updateSurface(surfaceId.toULong())
- *   → OH_NativeWindow_CreateNativeWindowFromSurfaceId (API 12)
- *   → OhosPlayerEngine.onVideoSurfaceChanged(window)
- *   → OH_AVPlayer_SetVideoSurface(player, window)（Prepare 之前）
- * ```
- *
- * ## 时序约束
- *
- * - `OH_AVPlayer_SetVideoSurface` 必须在 `Prepare` 之前设置（avplayer.h 明确）。
- *   引擎在 `setMedia` 里创建 player 后、`SetURLSource`/`Prepare` 前取当前 window。
- * - surface 晚于 player 到达时：这里缓存 window 并通知活动引擎。IDLE /
- *   INITIALIZED 态直接补设（仍在 Prepare 之前）；Prepare 之后再到达的新
- *   surface 由引擎安全重建（保留 url/位置/起播意图重新 Prepare），因此窗口
- *   重建后画面不会黑到下一次 setMedia。
- * - 同一 window 上的「旧 player ReleaseSync → 新 player SetVideoSurface」
- *   由引擎串行化，两个 player 不会同时消费同一 surface。
- * - surface 销毁：先通知引擎置空缓存，再 `DestroyNativeWindow` 释放「创建引用」。
- *   正在使用该 window 的 player 各自持有一份
- *   `OH_NativeWindow_NativeObjectReference`（由 [retainForPlayerRelease] 加），
- *   只有等它的 `OH_AVPlayer_ReleaseSync` 成功返回后（后台）才
- *   [releasePlayerWindow] 减引用；ReleaseSync 失败则保留引用，避免 native
- *   仍在使用时被回收。因此 bridge 从不销毁仍被 player 使用的 window：
- *   `external_window.h` 明确要求并发销毁必须用这对引用计数接口。
- *   retain 在 UI 线程，release 在 ReleaseSync 返回后的后台线程。
- *
- * ## 为什么不在 UI 层做
- *
- * 这段状态是「进程级唯一显示面」的，和 Compose 组合树无关：页面重建、
- * 引擎单例复用都不应丢 surface。放在 shared 里也让 ArkTS 只需一条 NAPI。
+ * 缓存当前显示面并通知活动引擎在 `Prepare` 前完成绑定；通过 `retainForPlayerRelease` 与 `releasePlayerWindow` 管理原生引用计数，确保并发销毁时不回收仍被播放器占用的 window。
  */
 object OhosVideoSurfaceBridge {
 
@@ -94,9 +59,6 @@ object OhosVideoSurfaceBridge {
     @Volatile
     private var window: CPointer<OHNativeWindow>? = null
 
-    // K/N（非 JVM）没有 kotlin.synchronized。这里的所有调用都来自 UI 线程
-    // （ArkTS onLoad/onDestroy 与 Compose 主线程），用不可变快照 + @Volatile
-    // 发布即可，避免引入平台锁依赖。
     @Volatile
     private var engines: List<OhosPlayerEngine> = emptyList()
 
@@ -140,10 +102,7 @@ object OhosVideoSurfaceBridge {
         val oldWindow = window
         window = null
 
-        // 先让引擎断掉旧 window（AVPlayer 侧不提供 clear surface，置空引用即可）。
         engines.forEach { it.onVideoSurfaceChanged(null) }
-        // 只释放 bridge 自己的「创建引用」。若还有 player 持有该 window，
-        // 它那份 Reference 会让对象存活到 ReleaseSync 返回后的 Unreference。
         if (oldWindow != null) {
             OH_NativeWindow_DestroyNativeWindow(oldWindow)
         }
@@ -207,16 +166,10 @@ object OhosVideoSurfaceBridge {
     }
 }
 
-// @CName 必须是顶层函数（不能标在 object 成员上，否则会多一个 receiver 参数）。
-// ArkTS 侧读到窗口方向后经 NAPI 推过来；rememberIsLandscape() 读它决定全屏分支。
 @CName("dengy_set_landscape")
 fun dengySetLandscape(landscape: Int) {
     OhosVideoSurfaceBridge.setLandscape(landscape != 0)
 }
-
-// ArkTS 侧 surfaceId 是十进制字符串；napi_init.cpp 用 strtoull 按 uint64_t 原样传入。
-// 这里也必须是 ULong（64 位无符号）：surfaceId 可能超过 Long.MAX_VALUE，
-// 用 Long 会饱和成错误 id。
 
 @CName("dengy_set_video_surface")
 fun dengySetVideoSurface(surfaceId: ULong) {

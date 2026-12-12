@@ -20,11 +20,9 @@ private const val IO_BUFFER = 32 * 1024
 private const val MAX_PRESIZE = 4L * 1024 * 1024
 
 /**
- * 海报下载的 JVM 实现（`jvmSharedMain`：Android 与 JVM 共用同一份）。
+ * 海报字节下载的 JVM/Android 共享实现，使用 `HttpURLConnection` 请求图片数据。
  *
- * 与 `:shared` 的 `HttpTransport.jvm.kt` 是**两份独立的实现**，不是遗漏：
- * 契约不同（这里要跟随重定向、要 image 系的 Accept、要 8 秒超时），
- * 且 `HttpTransport` 明确「不跟随重定向」，无法在其之上表达。
+ * 独立配置跟随重定向、图片 `Accept` 请求头与 8 秒超时，不复用禁止重定向的 `HttpTransport`。
  */
 actual object PosterFetch {
     actual suspend fun fetch(url: String): ByteArray? = withContext(ioDispatcher) {
@@ -34,7 +32,6 @@ actual object PosterFetch {
                 connectTimeout = 6000
                 readTimeout = 8000
                 instanceFollowRedirects = true
-                // 配合应用启动安装的 HttpResponseCache 复用图床磁盘缓存；API 侧 HttpTransport 已显式 useCaches = false
                 useCaches = true
                 setRequestProperty(
                     "User-Agent",
@@ -45,13 +42,9 @@ actual object PosterFetch {
             }
             val code = conn.responseCode
             if (code !in 200..299) {
-                // 非 2xx 以前静默返回 null，真机海报全兜底时无法区分 418 防盗链 / 404 / 5xx。
                 Log.w("DY/Net", "poster HTTP $code ${url.take(100)}")
                 return@withContext null
             }
-            // 预分配 + 大缓冲：海报 50-200KB，readBytes() 内部 8KB 缓冲要读几十次；
-            // 且 ByteArrayOutputStream 默认 32 字节起步倍增扩容会多次复制。
-            // Content-Length 由 CDN 报，超过上限就退回默认策略防坏头撑爆内存。
             val hint = try {
                 conn.contentLengthLong
             } catch (e: Exception) {
@@ -64,17 +57,12 @@ actual object PosterFetch {
                 out.toByteArray()
             }
         } catch (e: Exception) {
-            // 平台日志门面：Android actual 会把 tag 截断到 23 字符。
             Log.w("DY/Net", "poster ${url.take(100)} ${e.message ?: ""}")
             null
         } finally {
-            // 无条件 disconnect：`use { }` 关闭流时连接已还回 keep-alive 池，
-            // 此时 disconnect() 是空操作（实测：连续 3 张海报只建 1 条 TCP 连接）；
-            // 而响应体没读干净时它正好丢弃这条带残渣的 socket。
             try {
                 conn?.disconnect()
             } catch (e: Exception) {
-                // 忽略
             }
         }
     }

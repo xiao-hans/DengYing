@@ -10,15 +10,8 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 
 /**
- * AH 首页「现场合成」适配器（方案路线 B）。
- *
- * AH 的首页 JSON 由设备端运行时拼接主机名，PC 上抓不到（通路 A 未闭环）。
- * 但 AH 的 CMS 源 `ah_ap2233` 支持标准 `ac=videolist` / `ac=detail`：
- * 按 电影 / 电视剧 / 综艺 / 动漫 四个 typeId 各拉一页，再用批量 detail 补齐
- * 封面与年份/地区，交给 [HomeFeedComposer] 编排出与 AH 首页同形的版块。
- *
- * 这里的 key 是 `ah_ap2233` 自己的，播放能力受该源 `playGap` 限制；
- * 卡片进详情后可走「其他资源站」换源，与首页只负责发现的产品口径一致。
+ * AH 首页合成适配器，基于 `ah_ap2233` 的标准 `ac=videolist` 与 `ac=detail` 接口按分类拉取并补齐详情，再由 [HomeFeedComposer] 编排为首页版块。
+ * 该源仅承担首页内容发现，播放能力受其 `playGap` 限制，进入详情后可通过跨源换线播放。
  */
 internal object AhHomeAdapter {
 
@@ -28,7 +21,7 @@ internal object AhHomeAdapter {
     /** 每个分类先取这么多条，补全后再由 composer 截断/轮转 */
     private const val FETCH_PER_CATEGORY = 14
 
-    /** 分类名 → api2233 的 typeId（实测 t=1 电影 2523 / t=2 电视剧 3439 / t=3 综艺 57 / t=4 动漫 1241） */
+    /** 分类名与 `api2233` `typeId` 的映射列表。 */
     private val CATEGORIES = listOf(
         "电影" to 1,
         "电视剧" to 2,

@@ -5,17 +5,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
-/**
- * AH 账号请求体与错误文案回归（`ui/src/commonMain/.../account/AhAuth.kt`）。
- *
- * 契约来源：`D:\workspace\AHVideo\AH视频_账号体系登录注册接口文档.md`
- * - §5.2 服务端字段名是 `account`，只传 `username` 会 422；
- * - §5.9 QQ 登录走 `/auth/login` + `is_third_party=true`，`password` 与 `account` 同值；
- * - §5.4 注册账号格式为纯数字或邮箱；§5.5 错误码与文案。
- *
- * 这些是纯函数，HTTP 层不参与，所以能在 JVM 上直接锁住「字段名被改回 username」
- * 这类会让整条登录链静默失效的回归。
- */
+/** 校验账号请求体构造与错误文案映射的纯函数单元测试，覆盖 `account` 字段、第三方登录参数、账号格式及错误码解析。 */
 class AhAuthRequestBodyTest {
 
     private val token = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
@@ -26,7 +16,6 @@ class AhAuthRequestBodyTest {
         assertTrue(body.contains("\"account\":\"13800000000\""), body)
         assertFalse(body.contains("\"username\""), body)
         assertTrue(body.contains("\"password\":\"secret1\""), body)
-        // ts 必须是字符串形态（服务端把毫秒数值判为 Expired）
         assertTrue(body.contains("\"ts\":\"1794755442\""), body)
         assertTrue(body.contains("\"app_auth_token\":\"$token\""), body)
     }
@@ -36,21 +25,17 @@ class AhAuthRequestBodyTest {
         val login = AhAuth.buildLoginBody("a@b.com", "secret1", "1794755442", token)
         val register = AhAuth.buildRegisterBody("a@b.com", "secret1", "1794755442", token, "   ")
         assertEquals(login, register)
-        // 注册页已去掉邀请码输入框，调用方固定传空串：请求体不得残留 invite_code 字段
         assertFalse(register.contains("invite_code"), register)
     }
 
     @Test
     fun authErrorMessageHidesTokensAndEndpoints() {
-        // 客户可见文案不出现令牌/接口/appid 等内部术语
         assertEquals(AUTH_UNAVAILABLE_TEXT, authErrorMessage("Invalid app_auth_token"))
         assertEquals(AUTH_UNAVAILABLE_TEXT, authErrorMessage("403 /auth/login 101983842"))
         assertEquals("网络不可用，稍后再试", authErrorMessage("网络连接失败"))
         assertEquals("注册太频繁，稍后再试", authErrorMessage("同一 IP 注册次数已达上限"))
-        // 表单校验类文案原样给用户，说明该改哪里
         assertEquals("密码长度不能少于6位", authErrorMessage("密码长度不能少于6位"))
         assertEquals("请输入账号", authErrorMessage("请输入账号"))
-        // 其余（账号密码错、未知服务端错误）收敛成一句，不泄露服务端原文
         assertEquals("账号或密码不对", authErrorMessage("Unauthorized"))
         assertEquals("账号或密码不对", authErrorMessage("Invalid JSON body"))
     }
@@ -135,7 +120,6 @@ class AhAuthRequestBodyTest {
         assertTrue(
             AhAuth.friendlyError(503, "", isLogin = true).contains("暂时不可用"),
         )
-        // 未知文案保留服务端原文，前面加动作前缀，方便用户截图反馈
         assertTrue(
             AhAuth.friendlyError(400, "Invalid JSON body", isLogin = true)
                 .startsWith("登录失败："),

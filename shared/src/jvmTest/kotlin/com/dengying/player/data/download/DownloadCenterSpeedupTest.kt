@@ -122,9 +122,6 @@ class DownloadCenterSpeedupTest {
             onChunk(MP4)
             HttpClient.HttpBinaryResult(200, ByteArray(0), 0, MP4.size.toLong())
         }
-        // 【先等干净】并发额度是全局的：上一个用例若还留着一个 RUNNING 任务，
-        // 这里就只剩 1 个额度，5 个分片会被串行下载，peak 恒为 1（全量跑必挂、
-        // 单跑该用例却过）。等它落地再入队，peak>=2 才是有意义的断言。
         waitForIdle()
         DownloadCenter.enqueue(req(1, "https://e.test/a.m3u8"))
         awaitStatus(idOfReq(1), DownloadCenter.Status.DONE)

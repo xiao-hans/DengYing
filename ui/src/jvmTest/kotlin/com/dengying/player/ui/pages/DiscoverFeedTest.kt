@@ -5,14 +5,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
-/**
- * 发现页无限流取片器（计划 14 目标 7）。
- *
- * 三条不变式：
- *  - 同一轮里不重复（`DiscoverEntry.key` 要有区分度，否则 LazyColumn key 冲突）；
- *  - 池子取尽后开新一轮重洗，而不是停下（这就是「无限流」的全部含义）；
- *  - 池子在浏览中扩容（分类分页陆续到货）后，新片进入后续轮次，不重建列表。
- */
+/** 发现页无限流取片器单元测试，验证同轮键唯一性、池耗尽后自动重洗续播以及动态扩容片源无缝进入后续轮次。 */
 class DiscoverFeedTest {
 
     private fun pool(n: Int) = (1..n).map { VideoItem(vod_id = it.toLong(), vod_name = "片$it") }
@@ -27,7 +20,6 @@ class DiscoverFeedTest {
         assertEquals(10, first.take(10).map { it.vod.vod_id }.toSet().size, "第一轮内不得重复")
         assertEquals(0, first[0].round)
 
-        // 前 10 条属于第 0 轮，第 11 条起进入第 1 轮
         assertTrue(first.drop(10).all { it.round == 1 })
     }
 
@@ -51,7 +43,6 @@ class DiscoverFeedTest {
         val small = pool(2)
 
         src.nextBatch(small)
-        // 分类分页到货：池子从 2 条变 4 条
         val grown = pool(4)
         val seen = mutableSetOf<Long>()
         repeat(6) { src.nextBatch(grown).forEach { seen += it.vod.vod_id } }

@@ -4,12 +4,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
-/**
- * FR-635 自动换源口径：进详情页就直接选中播放最完整的源。
- *
- * 这些断言钉的是「什么时候打扰用户」的边界——多换一次源就是多一次整页
- * 重新加载，少换一次就是用户点开只有 1 集的试看线。
- */
+/** 验证详情页自动优选与换源策略的触发边界，确保优先选中剧集最完整的可用源。 */
 class BestSourcePolicyTest {
 
     @Test
@@ -71,22 +66,17 @@ class BestSourcePolicyTest {
         assertTrue(targets.isEmpty(), "不能换到自己，实际=$targets")
     }
 
-    /**
-     * DVP §10：6s 快照里没出现更好的源，不代表「没有更好的源」——慢源还没回来。
-     * 快照只带未探测的候选，此时口径必须是「不换、继续等」，而不是「保持现状即结论」。
-     */
+    /** 验证快照仅包含未探测完的候选源时不提前触发换源，继续等待慢速片源返回完整结果。 */
     @Test
     fun `快照缺集数时不换源继续等完整候选`() {
         val snapshot = rankedSwitchTargets(
             currentKey = "ah_ap2233",
             currentEpCount = 12,
             currentHasGap = false,
-            // 快照里的候选都还没探测到集数（epCount = -1）
             candidates = listOf(SourceFacts("hulu_hongniu", -1), SourceFacts("hulu_uku", -1)),
         )
         assertTrue(snapshot.isEmpty(), "未探测的快照不能作为换源依据，实际=$snapshot")
 
-        // 完整候选到位后，更完整的那条（40 集，晚到）应当胜出；集数持平的（12）不动
         val complete = rankedSwitchTargets(
             currentKey = "ah_ap2233",
             currentEpCount = 12,
@@ -98,8 +88,6 @@ class BestSourcePolicyTest {
         )
         assertEquals(listOf("hulu_ffzy"), complete)
     }
-
-    // ---- 早选之后的唯一一次升级（FR-635）----
 
     @Test
     fun `集数未知时不拿它做升级依据`() {

@@ -3,16 +3,9 @@ package com.dengying.player.data.source.crypto
 import com.dengying.player.platform.AesCipher
 
 /**
- * 对称加密原语（AES-128/256 · CBC/ECB · PKCS7）
+ * 对称加密工具（AES-128/256 · CBC/ECB · PKCS7）。
  *
- * 用途：桔子源请求体 AES-256-ECB、publicParams 头 AES-128-CBC；瓜皮源表单 AES-128-CBC。
- *
- * 【P2 迁移】真正的加解密下沉到 `platform.AesCipher`（expect/actual）：
- * Android/JVM 侧的 actual 就是原来的 `javax.crypto` 代码，逐字未改。
- * 本对象只保留**协议字面量到密钥位数的换算**与 hex 便捷方法，属于与平台无关的部分。
- *
- * 说明：`alg` 参数的取值保持原工程的 'AES128' / 'AES256' 字面量，
- * 以便调用点与协议文档逐条对得上，减少移植时的对照成本。
+ * 将协议算法字面量（`'AES128'` / `'AES256'`）映射为密钥位数并提供十六进制便捷方法，实际加解密委托给 `AesCipher`。
  */
 object Aes {
 

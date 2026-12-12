@@ -54,7 +54,7 @@ fun LoadingView(text: String = "加载中…", height: Int = 300) {
     }
 }
 
-/** 整页错误态：矢量图标 + 说明 + 液态重试胶囊（FR-109）。 */
+/** 展示整页错误状态视图，包含矢量图标、说明文案与可选的液态重试按钮。 */
 @Composable
 fun ErrorView(message: String, onRetry: (() -> Unit)? = null, height: Int = 300) {
     Column(
@@ -94,7 +94,7 @@ fun ErrorView(message: String, onRetry: (() -> Unit)? = null, height: Int = 300)
     }
 }
 
-/** 空态文案（居中，完整展示 FR-508 更高版本提示）。 */
+/** 居中展示空状态提示文案。 */
 @Composable
 fun EmptyView(text: String) {
     Box(
@@ -112,9 +112,9 @@ fun EmptyView(text: String) {
 }
 
 /**
- * 破坏性操作液态玻璃确认框（FR-505）：
- * 升级自原生 Material3 `AlertDialog`，采用 `LiquidDialogContainer` + 双液态胶囊按钮，
- * 保持取消优先焦点权重与「仅确认时触发 `onConfirm`」的结构保证。
+ * 渲染用于破坏性操作的液态玻璃确认弹窗。
+ *
+ * 基于 `LiquidDialogContainer` 与双液态胶囊按钮，保持取消优先焦点权重且仅在用户确认时触发 `onConfirm`。
  */
 @Composable
 fun ConfirmDialog(

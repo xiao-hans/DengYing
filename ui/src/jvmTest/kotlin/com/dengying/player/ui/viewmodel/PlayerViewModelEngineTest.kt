@@ -31,17 +31,9 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 /**
- * `PlayerViewModel` 的引擎生命周期回归（审计 B-2 / B-6 / B-7）。
+ * `PlayerViewModel` 引擎生命周期单元测试，通过模拟 [PlayerEngine] 验证进度任务去重、解绑监听清理及清晰度切换失败回退逻辑。
  *
- * 这里用记录调用的假 [PlayerEngine] 直接驱动 ViewModel：
- *  - B-6：重复 `onPlaying` 只能有一个进度 Job；
- *  - B-7：切换/解绑引擎必须注销监听器，解绑窗口内的回调不得再进入 VM；
- *  - B-2：换档成功后对新地址 `setMedia` 并从保留位置起播；探测失败必须回退
- *    原地址继续播，不能把 `engine` 留在 null（永久黑屏）。
- *
- * ViewModel 的 `init` 会走真实解析链（网络），故测试用 `startOnInit = false`
- * 构造，并注入 `probeReachability` 假结果；`PlaybackSession` 在 `@BeforeTest`
- * 用**独立调度器**提前初始化，避免它的常驻进度循环干扰 `runTest` 的虚拟时钟。
+ * 构造时禁用自动解析起播并注入模拟可达性探测，同时在独立调度器预初始化 `PlaybackSession` 以避免干扰测试虚拟时钟。
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class PlayerViewModelEngineTest {
@@ -70,7 +62,6 @@ class PlayerViewModelEngineTest {
             override fun forceRelease() {}
             override fun surfaceCount(): Int = 0
         })
-        // 会话级进度循环是 while(true)+delay，跑在测试调度器上会让虚拟时钟永不空闲。
         PlaybackSession.cancelProgressTickerForTest()
     }
 
@@ -80,8 +71,6 @@ class PlayerViewModelEngineTest {
         Dispatchers.resetMain()
     }
 
-    // ------------------------------------------------------------------ B-6
-
     @Test
     fun `重复 onPlaying 只保留一个进度循环`() = runTest(timeout = 20.seconds) {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
@@ -90,7 +79,6 @@ class PlayerViewModelEngineTest {
         vm.attachEngine()
 
         try {
-            // ExoPlayer 的 onIsPlayingChanged(true) 会在暂停恢复、seek、缓冲恢复时反复触发
             engine.emitPlaying()
             engine.emitPlaying()
             engine.emitPlaying()
@@ -107,12 +95,9 @@ class PlayerViewModelEngineTest {
             advanceTimeBy(3_000)
             assertEquals(readsAtPause, engine.positionReads, "暂停后进度循环必须取消")
         } finally {
-            // 常驻循环必须在本测试内停掉，否则 runTest 收尾会在虚拟时钟上永不空闲。
             vm.stopProgressLoopForTest()
         }
     }
-
-    // ------------------------------------------------------------------ B-7
 
     @Test
     fun `切换引擎时注销监听器，解绑窗口内的回调不得进入 VM`() = runTest(timeout = 20.seconds) {
@@ -122,7 +107,6 @@ class PlayerViewModelEngineTest {
         var playingSeenDuringProbe = true
         var vmRef: PlayerViewModel? = null
         val probe: suspend (String) -> HlsUtil.ReachResult = {
-            // 此刻 bindEngine(null) 已执行，探测尚未返回——正是"引擎解绑窗口"。
             listenersDuringProbe = engine.listeners.size
             engine.emitPlaying()
             playingSeenDuringProbe = vmRef?.state?.isPlaying ?: false
@@ -146,8 +130,6 @@ class PlayerViewModelEngineTest {
         }
     }
 
-    // ------------------------------------------------------------------ B-2
-
     @Test
     fun `换档成功后对新地址 setMedia 并从保留位置起播`() = runTest(timeout = 20.seconds) {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
@@ -157,7 +139,7 @@ class PlayerViewModelEngineTest {
 
         try {
             engine.emitPlaying()
-            advanceTimeBy(1_100) // 让进度循环把 curTime 推到一个非零值
+            advanceTimeBy(1_100)
             assertEquals(42_000L, vm.state.curTime)
 
             vm.applyQuality(NEW_URL)
@@ -185,12 +167,10 @@ class PlayerViewModelEngineTest {
             runCurrent()
             val before = engine.setMediaCalls.size
 
-            // 换到第二集：resolvedUrl 先被写成原始 token，解析尚未完成
             vm.switchEpisode(1)
             runCurrent()
             assertEquals(1, vm.state.curEpIndex)
 
-            // 解析窗口内用户换档且探测失败：只能走 resolveUrl()，不得回退 token
             vm.applyQuality(NEW_URL)
             runCurrent()
 
@@ -258,8 +238,6 @@ class PlayerViewModelEngineTest {
         vm.attachEngine()
 
         try {
-            // 先走一次真实起播，制造生产回退路径的前提：startedUrl == previousUrl。
-            // 否则回退会落到 setMedia 分支，测不到同址 seek/play 的真实形态。
             vm.primeEngineForTest(OLD_URL)
             runCurrent()
             assertEquals(OLD_URL, engine.currentUrl)
@@ -318,8 +296,6 @@ class PlayerViewModelEngineTest {
         }
     }
 
-    // ------------------------------------------------------------------ 取消 / 并发
-
     @Test
     fun `换档探测中 onCleared 后不得再 setMedia 也不得重挂监听器`() = runTest(timeout = 20.seconds) {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
@@ -338,7 +314,6 @@ class PlayerViewModelEngineTest {
             runCurrent()
             assertEquals(0, engine.listeners.size, "探测期间引擎已解绑")
 
-            // 探测还挂在网络上时页面被销毁
             vm.clearForTest()
             gate.complete(Unit)
             runCurrent()
@@ -362,7 +337,6 @@ class PlayerViewModelEngineTest {
                 try {
                     gateA.await()
                 } catch (e: CancellationException) {
-                    // 模拟不响应取消的旧探测：即使恢复执行，结果也必须被代际检查丢弃
                 }
                 failProbe()
             } else {
@@ -375,11 +349,9 @@ class PlayerViewModelEngineTest {
         try {
             vm.applyQuality(urlA)
             runCurrent()
-            // A 仍挂在探测上，用户立刻改选 B
             vm.applyQuality(urlB)
             runCurrent()
 
-            // 旧探测此刻才返回（且失败）——不得回退、不得覆盖新选择
             gateA.complete(Unit)
             runCurrent()
 
@@ -414,8 +386,6 @@ class PlayerViewModelEngineTest {
         }
     }
 
-    // ------------------------------------------------------------------ 会话进度
-
     @Test
     fun `同一集换档不重置会话进度`() = runTest(timeout = 20.seconds) {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
@@ -434,7 +404,6 @@ class PlayerViewModelEngineTest {
         )
         assertEquals(30_000L, PlaybackSession.currentState().curTime, "起播位置应写入会话")
 
-        // 换清晰度：同一集（vodId+source+episodeIndex 相同），只换 url
         PlaybackSession.registerPlayback(
             url = "http://old.example/ep0-1080p.m3u8",
             headers = "",
@@ -454,8 +423,6 @@ class PlayerViewModelEngineTest {
         )
         runCurrent()
     }
-
-    // ------------------------------------------------------------------ 观看历史（计划 14）
 
     @Test
     fun `进度过 3 秒立刻写一次历史`() = runTest(timeout = 20.seconds) {
@@ -496,11 +463,10 @@ class PlayerViewModelEngineTest {
 
         try {
             engine.emitPlaying()
-            advanceTimeBy(1_500) // 首个 tick 写 6000
+            advanceTimeBy(1_500)
             runCurrent()
             awaitHistory(kv, "\"position\":6000")
 
-            // 第二个 tick 只更新 curTime（未到 5 tick 周期），随后用户暂停
             engine.position = 11_000L
             advanceTimeBy(1_500)
             runCurrent()
@@ -525,8 +491,6 @@ class PlayerViewModelEngineTest {
             }
         }
     }
-
-    // ------------------------------------------------------------------ 脚手架
 
     private fun newVm(
         engine: PlayerEngine,

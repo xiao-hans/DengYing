@@ -7,13 +7,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
-/**
- * 发现层展示规则的契约用例。
- *
- * 这两条规则决定「什么能上屏」，而错误的后果是用户可见的：
- * 联想区多出一排空壳 chips、榜位出现一块没有海图的灰底。
- * 规则本身是纯数据变换，抽到 domain 后即可完整覆盖。
- */
+/** 发现页展示规则的契约测试，验证联想词过滤与榜单缺图兜底等纯数据变换逻辑。 */
 class DiscoverRulesTest {
 
     private fun item(
@@ -25,8 +19,6 @@ class DiscoverRulesTest {
 
     private fun feed(vararg items: DiscoverItem, kind: DiscoverKind = DiscoverKind.IqiyiSuggest) =
         DiscoverFeed(kind = kind, items = items.toList())
-
-    // ---- suggestItems ----
 
     @Test
     fun `联想区丢弃纯联想词`() {
@@ -46,7 +38,6 @@ class DiscoverRulesTest {
 
     @Test
     fun `联想区不因缺封面而丢弃`() {
-        // chips 是文字标签，没有封面无所谓
         val f = feed(item("无图", pic = ""))
         assertEquals(1, DiscoverRules.suggestItems(f).size)
     }
@@ -65,8 +56,6 @@ class DiscoverRulesTest {
         )
         assertEquals(2, DiscoverRules.suggestItems(f).size)
     }
-
-    // ---- rankingItems ----
 
     @Test
     fun `榜位丢弃无封面条目`() {
@@ -94,7 +83,6 @@ class DiscoverRulesTest {
 
     @Test
     fun `两条规则对封面要求不同这不合并成一个函数__suggest 留图 ranking 要图`() {
-        // 同一条目：联想区收、榜位弃。钉住这个刻意差异，防止后人「顺手合并」
         val f = feed(item("无图", pic = ""))
         assertEquals(1, DiscoverRules.suggestItems(f).size)
         assertEquals(0, DiscoverRules.rankingItems(f).size)

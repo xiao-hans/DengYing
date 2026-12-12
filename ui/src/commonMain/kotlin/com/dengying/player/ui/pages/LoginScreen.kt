@@ -51,16 +51,9 @@ import com.dengying.player.ui.theme.Palette
 import kotlinx.coroutines.launch
 
 /**
- * AH 账号体系登录页（文档 §4 / §5 的 UI 文案）。
+ * 账号体系登录页，承载登录、注册与 QQ 登录入口及错误提示。
  *
- * 「我的」页点「登录」跳到这里，而不是就地展开表单：登录/注册/QQ 三条路径
- * 与错误提示都需要比窗格更完整的纵向空间，且返回后「我的」页能重新读取
- * 登录态快照。全页沿用玻璃浮层 + Palette + DyIcons，不引第三方 SDK。
- *
- * 【release 无令牌】登录服务要求客户端持有编译期签名令牌（`app_auth_token`），
- * 目前只有 debug 通道带令牌。release 不渲染注定失败的账号密码表单，也不展示
- * 令牌说明/入口，直接告知「登录暂不可用」——与其让用户白填一遍再看报错，
- * 不如一开始就说清楚。表单与令牌设置只在 debug 构建渲染（`UiDeps.isDebug`）。
+ * 仅在 `UiDeps.isDebug` 调试构建下渲染账号密码表单与令牌配置入口；正式构建未配置编译期签名令牌（`app_auth_token`）时直接提示登录暂不可用。
  */
 @Composable
 fun LoginScreen(
@@ -75,12 +68,9 @@ fun LoginScreen(
     var busy by rememberSaveable { mutableStateOf(false) }
     var feedback by rememberSaveable { mutableStateOf("") }
     var success by rememberSaveable { mutableStateOf(false) }
-    // 令牌设置：签名令牌（app_auth_token，300 秒内有效）与会话令牌（refresh_token，不需签名）
     var showTokenSheet by rememberSaveable { mutableStateOf(false) }
     var tokenDraft by rememberSaveable { mutableStateOf("") }
     var sessionDraft by rememberSaveable { mutableStateOf("") }
-    // 【令牌状态镜像】提示文案要随保存动作刷新。直接读 AhAuth.savedAppAuthToken() 不是 State，
-    // 保存后本页不会重组，会出现「已保存却仍提示未取得」的错位。
     var hasSavedToken by rememberSaveable { mutableStateOf(AhAuth.savedAppAuthToken().isNotEmpty()) }
 
     GlassPage(
@@ -94,7 +84,6 @@ fun LoginScreen(
             .padding(top = 60.dp, bottom = 28.dp),
     ) {
         Spacer(Modifier.height(10.dp))
-        // ---- 品牌区 ----
         GlassSurface(
             modifier = Modifier
                 .padding(horizontal = 16.dp)
@@ -133,7 +122,6 @@ fun LoginScreen(
 
         Spacer(Modifier.height(12.dp))
         if (isDebug) {
-            // ---- 登录表单 ----
             GlassSurface(
                 modifier = Modifier
                     .padding(horizontal = 16.dp)
@@ -185,7 +173,6 @@ fun LoginScreen(
                                             success = true
                                         }
                                         is AhAuth.Outcome.Error -> {
-                                        // 原始消息含令牌/HTTP 码等内部信息，只进日志
                                         com.dengying.player.platform.Log.w(
                                             "DY/Auth",
                                             "auth failed: ${outcome.message}",
@@ -216,7 +203,6 @@ fun LoginScreen(
                 }
             }
         } else {
-            // ---- release：登录通道未接通，别让用户白填一遍 ----
             GlassSurface(
                 modifier = Modifier
                     .padding(horizontal = 16.dp)
@@ -245,7 +231,6 @@ fun LoginScreen(
         }
 
         Spacer(Modifier.height(16.dp))
-        // ---- 其他登录方式 ----
         GlassSurface(
             modifier = Modifier
                 .padding(horizontal = 16.dp)
@@ -274,8 +259,6 @@ fun LoginScreen(
                     Row(
                         modifier = Modifier
                             .clickable {
-                                // FR-615/617：入口和图标保留，但 QQ 授权这一步还没接，
-                                // 只说结论；接口路径与 appid 不进界面。
                                 feedback = "QQ 登录暂未开放"
                                 success = false
                             }
@@ -299,8 +282,6 @@ fun LoginScreen(
             }
         }
 
-        // 令牌说明与「令牌设置」只在 debug 出现：release 没有构建期令牌，
-        // 让用户填一个注定无效的令牌只会换来一串看不懂的报错。
         if (isDebug) {
             Spacer(Modifier.height(14.dp))
             Text(

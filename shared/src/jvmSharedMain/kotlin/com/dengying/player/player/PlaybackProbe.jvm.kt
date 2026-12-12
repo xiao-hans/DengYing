@@ -5,14 +5,9 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 /**
- * [PlaybackProbe] 的 JVM / Android 共用实现。
+ * [PlaybackProbe] 的 JVM 与 Android 共用实现。
  *
- * 逐条沿用迁移前 `playback/PlayerFactory.kt` 里的 `object PlaybackProbe`：
- * 单线程 daemon executor 异步顺序追加、`runCatching` 包裹、未注入时不产生副作用。
- *
- * 放在 `jvmSharedMain` 而不是 `androidMain` 的理由：原实现只用 `java.io.File` +
- * `java.util.concurrent`，没有任何 Android API；放共用源集让 `:shared:jvmTest`
- * 也能验证它，而 `androidMain` 会把它挡在单测之外。
+ * 通过单线程守护线程池异步顺序追加日志，异常由 `runCatching` 吞吐静默处理，未初始化时不产生文件副作用。
  */
 actual object PlaybackProbe {
 
@@ -34,11 +29,6 @@ actual object PlaybackProbe {
 
     actual fun note(tag: String, detail: String) {
         val f = file ?: return
-        // 【必须异步写】真机实测：状态高频变化时（`BUFFERING ↔ READY` 各 992 次）
-        // 每次都同步 `appendText` 会做 992 次磁盘 IO，**本身就在加剧卡顿**。
-        // 改成投递到单线程 executor：写入不在调用线程（通常是主线程）执行。
-        //
-        // 单线程而非线程池：探针文件是顺序追加，多线程写会交错、顺序不可读。
         val task = Runnable {
             runCatching { f.appendText("[$tag] $detail\n", Charsets.UTF_8) }
         }
@@ -49,19 +39,10 @@ actual object PlaybackProbe {
         runCatching { file?.writeText("", Charsets.UTF_8) }
     }
 
-    /**
-     * 把分享页原始 HTML 落到 `files/sharepage.html`，供开发期分析地址书写形态。
-     *
-     * 用途：真机实测遇到"页面里明明有 m3u8，三级正则都提不到"的情形
-     * （探针 `htmlLen=1593 m3u8=true`）。要写出正确的正则，必须看到原始页面。
-     *
-     * **只在 debug 构建调用**（调用点有 `BuildConfig.DEBUG` 判断）：
-     * 页面内容属站点自有，不该进 release 产物，也不该长期留存。
-     */
+    /** 将分享页原始 HTML 写入同目录下的 `sharepage.html`，仅供调试期分析页面地址提取规则（仅限 debug 构建调用）。 */
     actual fun dumpSharePage(url: String) {
         val dir = file?.parentFile ?: return
         runCatching {
-            // 在 IO 线程抓，避免阻塞主线程
             Thread {
                 runCatching {
                     val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection

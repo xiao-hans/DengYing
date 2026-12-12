@@ -6,14 +6,9 @@ import kotlinx.serialization.json.JsonObject
 import kotlin.math.roundToInt
 
 /**
- * 豆瓣 frodo 首页响应解析。
+ * 豆瓣 frodo 首页响应解析器。
  *
- * 支持两类响应：
- * - `subject_collection` 集合端点：顶层数组字段 [COLLECTION_ITEMS]
- * - `{movie|tv}/recommend`：顶层数组字段 [ITEMS]
- *
- * 只做字段映射，不发请求、不做版块合成。`code 997/1062` 等错误体没有数组字段，
- * 统一返回空列表，由适配器决定是否回退。
+ * 支持解析集合端点的 [COLLECTION_ITEMS] 与推荐端点的 [ITEMS] 数组；缺乏数组字段的错误响应统一返回空列表。
  */
 object DoubanHomeParser {
 
@@ -69,7 +64,6 @@ object DoubanHomeParser {
             vod_badge = arrivalBadge(JsonX.str(o, "playable_date_info", "")),
             vod_remarks = when {
                 episodes.isNotBlank() -> episodes
-                // 有评分时角标显示评分；只有无评分条目才用榜位补位。
                 rank > 0 && ratingValue <= 0.0 -> "热播"
                 else -> null
             },

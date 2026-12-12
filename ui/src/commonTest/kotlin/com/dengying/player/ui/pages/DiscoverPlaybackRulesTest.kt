@@ -5,12 +5,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
-/**
- * 发现页播放门控的纯规则回归。
- *
- * 对应 2026-11-22 用户反馈的六个问题里的四个：误报看不了、海报残影、
- * 进详情断点、缓冲不转圈。这些规则在 [DiscoverPlaybackRules] 里，页面只消费。
- */
+/** 验证 [DiscoverPlaybackRules] 中发现页播放门控、状态切换与缓冲提示的纯规则逻辑。 */
 class DiscoverPlaybackRulesTest {
 
     @Test
@@ -40,8 +35,6 @@ class DiscoverPlaybackRulesTest {
         assertFalse(DiscoverPlaybackRules.shouldRetry(isCenter = true, failed = false, attempts = 0))
         assertFalse(DiscoverPlaybackRules.shouldRetry(isCenter = false, failed = true, attempts = 0))
 
-        // 重试期间不报错，用尽才报错——真机上「发现页报看不了、进详情又能播」
-        // 就是解析链临时失败被当成了终局。
         assertFalse(DiscoverPlaybackRules.showFailure(failed = true, attempts = 0))
         assertFalse(
             DiscoverPlaybackRules.showFailure(
@@ -62,7 +55,6 @@ class DiscoverPlaybackRulesTest {
 
     @Test
     fun 快照为空但全部源未跑完时不能报看不了() {
-        // DVP §10：重试用尽 + 解析为空，但跨源还只是 6s 快照 → 继续转圈
         assertFalse(
             DiscoverPlaybackRules.finalFailure(
                 emptyUrl = true,
@@ -70,7 +62,6 @@ class DiscoverPlaybackRulesTest {
                 allSourcesDone = false,
             ),
         )
-        // 全部源跑完仍为空才是真结论
         assertTrue(
             DiscoverPlaybackRules.finalFailure(
                 emptyUrl = true,
@@ -78,7 +69,6 @@ class DiscoverPlaybackRulesTest {
                 allSourcesDone = true,
             ),
         )
-        // 有地址就不报失败；没重试完也不报
         assertFalse(
             DiscoverPlaybackRules.finalFailure(
                 emptyUrl = false,

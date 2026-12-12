@@ -1,7 +1,6 @@
 import dengying from 'libentry.so';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 
-// hilog domain 只有 16 位（0x0000–0xFFFF）：0xA0000 会被静默丢弃，日志永不出现
 const DOMAIN = 0x0000;
 const TAG = 'DengYingUI';
 
@@ -142,8 +141,6 @@ struct Index {
     }
   }
 
-  // ---------------- 搜索（P6-7） ----------------
-
   private doSearch(raw: string): void {
     const kw = raw.trim();
     hilog.warn(0x0000, 'DengYingUI', 'doSearch enter kw=%{public}s', kw);
@@ -221,7 +218,6 @@ struct Index {
           }
           this.suggestWords = words;
         } catch (err) {
-          // 联想是尽力而为：解析失败静默（对齐 Android）
         }
       }, 400);
     }
@@ -290,7 +286,6 @@ struct Index {
 
   build() {
     Column() {
-      // 搜索栏（两态共用）
       Row({ space: 8 }) {
         if (this.mode === 'search') {
           Text('←')
@@ -370,7 +365,6 @@ struct Index {
         .width('100%')
         .padding({ left: 12, right: 12 })
       } else {
-        // 搜索态：历史 / 联想 / 结果
         if (!this.searching && this.keyword.trim().length === 0 && this.historyWords.length > 0) {
           Row() {
             Text('搜索历史')

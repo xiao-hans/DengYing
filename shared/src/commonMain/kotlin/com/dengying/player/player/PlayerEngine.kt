@@ -1,21 +1,9 @@
 package com.dengying.player.player
 
 /**
- * 播放失败的跨平台分类。
+ * 播放失败的跨平台错误分类，由平台引擎将底层错误码映射后供业务层决策。
  *
- * 【为什么需要这一层】迁移前 `PlayerViewModel` 直接引用
- * `androidx.media3.common.PlaybackException.ERROR_CODE_IO_*` 做「致命 / 非致命」判定
- * （见 docs/04 §14.0.3 缺口 2）。那是比 `PlayerView` 更隐蔽的 Media3 泄漏：
- * 它藏在 ViewModel 的业务分支里，iOS 侧没有任何对应常量。
- *
- * 现在分类上移到引擎实现，`commonMain` 只认这个枚举；`code` 仍原样透传供日志排障。
- *
- * | kind | Media3 错误码 | 含义 | 应用该做什么 |
- * |---|---|---|---|
- * | [Network] | `ERROR_CODE_IO_UNSPECIFIED` / `..._NETWORK_CONNECTION_TIMEOUT` / `..._NETWORK_CONNECTION_FAILED` | 网络抖动 | **不介入**：Media3 自己退避重试 3 次，界面只提示「正在重试」 |
- * | [SourceGone] | `ERROR_CODE_IO_BAD_HTTP_STATUS` / `..._FILE_NOT_FOUND` / `..._INVALID_HTTP_CONTENT_TYPE` | 源侧永久失效 | 换线路（FR-411，只做一轮） |
- * | [Decode] | 其余（解码/容器/DRM 等） | 解不了 | 换线路可能解决 |
- * | [Unknown] | 无法归类 | — | 按可致命处理 |
+ * [Network] 表示可由引擎自行退避重试的网络抖动；[SourceGone] 表示源侧永久失效需尝试切换线路；[Decode] 表示解码或容器等能力不支持；[Unknown] 表示无法归类的致命错误。
  */
 enum class PlaybackErrorKind {
     /** 网络抖动：交给播放器自己重试，应用层不介入 */
@@ -32,39 +20,18 @@ enum class PlaybackErrorKind {
 }
 
 /**
- * 播放引擎窄接口 —— **页面只依赖这些能力**。
+ * 跨平台播放引擎窄接口，隔离底层播放器实现类型。
  *
- * 存在的意义：把播放器实现（Android = Media3 ExoPlayer，iOS = AVPlayer）的类型挡在
- * 平台实现内。页面与 ViewModel 不认识 `Player`、`ExoPlayer`、`AVPlayer` 任何类型。
- *
- * ## 与 P1~P3 前身的关系
- *
- * 本接口是 `app/.../playback/PlayerFactory.kt` 里原 `interface Engine` 的跨平台版本。
- * 两处**刻意的形状变化**（其余逐条保留）：
- *
- * 1. **`setMedia` 去掉 `context: Context` 参数**。原签名带 `context` 是因为
- *    `PlayerFactory.mediaSource(context, ...)` 需要它建数据源；但 `Media3Engine`
- *    自己已有 `private val context: Context` 字段，参数与字段重名、纯属冗余。
- *    删掉后行为不变（同一个 `applicationContext`）。
- *
- * 2. **`onError` 从 `(code, message)` 改为 `(kind, code, message)`**。原因见
- *    [PlaybackErrorKind]：分类逻辑必须离开 ViewModel。`code` 保留原值供日志。
- *
- * ## 线程约束（实现方必须遵守）
- *
- * Android 侧 ExoPlayer **所有 API 必须主线程调用**（真机踩过
- * `IllegalStateException: Player is accessed on the wrong thread`）。
- * 本接口的方法因此**约定在主线程调用**，实现不得自行切线程。
+ * 所有接口方法均约定在主线程调用，实现方不得在内部擅自切换调用线程。
  */
 interface PlayerEngine {
 
     /**
      * 装载媒体并准备播放。
      *
-     * @param url 媒体地址
-     * @param headersJson 请求头 JSON（空串表示无自定义头）。解析失败应**不影响播放**——
-     *   原实现 `parseHeaders` 坏 JSON 时返回空表，本接口沿用该契约。
-     * @param startPositionMs 起播位置，>0 时 seek 后再 prepare
+     * @param url 媒体播放地址
+     * @param headersJson 请求头 JSON 字符串，空串表示无自定义头；解析失败时降级为空表且不阻断播放
+     * @param startPositionMs 起播位置（毫秒），大于 0 时在 prepare 前 seek 至该位置
      */
     fun setMedia(url: String, headersJson: String, startPositionMs: Long)
 
@@ -106,22 +73,17 @@ interface PlayerEngine {
     val isPlaying: Boolean
 
     /**
-     * 播放意图：开关是否处在「要播」。
+     * 播放意图状态，表示播放开关是否处于请求播放状态。
      *
-     * 与 [isPlaying] 的区别只在缓冲/停顿：`isPlaying` 在缓冲期是 false，
-     * 但用户并没有暂停。退后台记录「本来在播」必须用这个信号，否则卡在缓冲
-     * 的那一刻退后台，回前台会被误判成「用户暂停过」而不恢复（DVP §12）。
-     * 默认实现退化成 [isPlaying]，平台引擎可覆盖。
+     * 与 [isPlaying] 的区别在于缓冲或停顿期间本属性仍为 `true`，可用于准确识别非用户主动暂停的状态；默认退化为 [isPlaying]。
      */
     val playWhenReady: Boolean
         get() = isPlaying
 
     /**
-     * 当前装载的媒体地址；`null` = 未装载或已释放。
+     * 当前装载的媒体地址；未装载或已释放时为 `null`。
      *
-     * 供「无缝续播」判定：调用方（发现页内嵌位）回来时若 [currentUrl] 仍是
-     * 自己的媒体，`play()` 直接续即可（不重载不缓冲）；被别的页面借走换了
-     * 媒体才需要 `setMedia` 重设。
+     * 调用方可用于判断当前引擎是否仍持有自身媒体，从而决定直接续播还是重新调用 `setMedia`。
      */
     val currentUrl: String?
 
@@ -129,26 +91,16 @@ interface PlayerEngine {
     fun addListener(listener: PlayerListener)
 
     /**
-     * 注销状态回调。
+     * 注销状态回调监听器，避免进程级单例引擎长期持有已销毁页面的引用。
      *
-     * 【为什么接口必须有它】引擎是进程级单例（[PlayerEngineHost]），而播放页
-     * ViewModel 每次进入都会注册一个新的监听器。只增不减时，单例永久持有旧
-     * ViewModel：内存泄漏，且旧 VM 在用户离开后仍会收到 `onReady/onPlaying/
-     * onCompleted`，可能触发换集或历史落盘。VM 在 `onCleared` 与切换引擎时
-     * 必须按**同一实例**注销。
-     *
-     * 注销未注册过的实例应为无操作（幂等），不得抛异常。
+     * 注销未注册的实例须为幂等无操作，不得抛出异常。
      */
     fun removeListener(listener: PlayerListener)
 
     /**
-     * 供视图层绑定原生播放表面。
+     * 返回用于视图层绑定原生播放表面的底层播放器实例，具体类型由平台实现决定。
      *
-     * **这是刻意的窄口子**：视图层需要一个具体播放器实例（Android = `Player`，
-     * iOS = `AVPlayer`），而本接口刻意不暴露这些类型。折中做法是只给出这一个
-     * 绑定用的方法，视图层拿到的仍是 `Any`，只有平台实现知道它其实是什么。
-     *
-     * 返回 `null` 表示引擎尚未创建——视图应显示黑底等待，**不应抛异常**。
+     * 引擎尚未创建时返回 `null`，视图层应渲染空画面等待而不应抛出异常。
      */
     fun viewHandle(): Any?
 }
@@ -171,11 +123,11 @@ interface PlayerListener {
     fun onCompleted()
 
     /**
-     * 失败。
+     * 播放发生错误时触发的回调。
      *
-     * @param kind 跨平台分类（决定是否换线路，见 [PlaybackErrorKind]）
-     * @param code 实现方的原始错误码，仅供日志与排障，**业务逻辑不要依赖它**
-     * @param message 原始错误文本，仅供日志
+     * @param kind 跨平台错误分类，用于决定是否切换线路，见 [PlaybackErrorKind]
+     * @param code 底层引擎原始错误码，仅用于日志与排障，业务逻辑不应依赖
+     * @param message 原始错误描述文本，仅用于日志
      */
     fun onError(kind: PlaybackErrorKind, code: Int, message: String)
 
@@ -184,21 +136,9 @@ interface PlayerListener {
 }
 
 /**
- * 全局唯一播放引擎的宿主。
+ * 全局唯一播放引擎的宿主接口，由平台壳层装配注入。
  *
- * ## 为什么是 interface 而不是 expect/actual
- *
- * 与 P3 的 `KeyValueStore` 同一理由：它由平台壳（`:app` / `iosApp`）装配后注入，
- * 不是全局服务，用 `expect` 会让平台类型漏进 `commonMain` 的声明里。
- *
- * ## 实现必须满足的语义（Android 侧逐条沿用 `PlaybackEngineHolder`）
- *
- * - **单例**：全应用只有一个引擎实例。初版让 inline / 全屏各建一个，导致解码器抢占
- *   （google/ExoPlayer Issue #9556 维护者原话）。
- * - **计数只表示「有几个表面在显示」**，与谁持有无关。归零时**只暂停不释放**：
- *   频繁释放重建会让 codec 反复初始化，官方反对。
- * - 第二版曾用 acquire/release 配对计数，因 `toFullscreen()` 先置 `inlineEngine = null`
- *   导致归还取到 null 而泄漏（`engine=false refCount=2`），故不采用配对语义。
+ * 实现须保证全应用单例，且引用计数仅代表当前活跃的渲染表面数量；计数归零时仅暂停引擎而不释放实例，避免频繁重建解码器。
  */
 interface PlayerEngineHost {
 
@@ -220,11 +160,9 @@ interface PlayerEngineHost {
     fun previewEngineIfAny(): PlayerEngine? = null
 
     /**
-     * 偷看当前引擎，**不创建**。没有引擎时返回 null。
+     * 获取当前已存在的引擎实例；尚未创建时返回 `null`。
      *
-     * 与 [engine] 的区别是副作用：详情页的内嵌位要在「已有引擎」时挂载、
-     * 「尚无引擎」时保持空态，若调 [engine] 会凭空造一个从未播放过的实例。
-     * 迁移前这是 `PlaybackEngineHolder.peek()` 的语义，原样保留。
+     * 与 [engine] 不同，本方法无创建副作用，适用于仅在已有引擎时挂载内嵌播放位的场景。
      */
     fun peek(): PlayerEngine?
 
@@ -241,14 +179,9 @@ interface PlayerEngineHost {
     fun surfaceCount(): Int
 
     /**
-     * 发现页 → 详情页的**交接是否进行中**。
+     * 标识从发现页到详情页的播放表面交接是否正在进行。
      *
-     * 点击中心卡进详情时，发现页会先撤掉自己的表面、详情页稍后才挂上内嵌表面。
-     * 这段空窗里若按「表面归零就暂停」处理，预览引擎会被提前掐掉，详情页只能
-     * 重新 setMedia，表现为黑屏 + 重新缓冲。标记期间壳层应只停主引擎、保住预览引擎，
-     * 等详情页挂上表面或判定交接失败后由详情侧清除。
-     *
-     * 默认 false：没有独立预览实例的平台不存在这个空窗。
+     * 交接空窗期内壳层应保留预览引擎而非因表面归零直接暂停，待详情页挂载完成或判定交接失败后再清除；默认返回 `false`。
      */
     fun isHandoffInProgress(): Boolean = false
 
@@ -257,14 +190,9 @@ interface PlayerEngineHost {
 }
 
 /**
- * 空引擎：`engine()` 拿不到真引擎时的安全替代（2026-11-09，ohos 桩崩溃修复）。
+ * 空播放引擎实现，在平台尚未接入真引擎或引擎不可用时作为安全兜底。
  *
- * 发现页在**组合期** `remember { engineHost.engine() }`（IndexScreen 发现窗格），
- * 而 ohos 侧 `engine()` 是显式抛错桩（OH_AVPlayer 未接入）——组合期抛出即未捕获
- * 异常，进程 SIGABRT（faultlog cppcrash 实录：点开发现页闪退回桌面）。Android 侧
- * `engine()` 恒成功，行为不变；ohos 桩的抛错语义保留（全屏播放器路径有错误弹层
- * 接住）。发现页改用本对象兜底：**只浏览不自动播**，`viewHandle()` 返回 null →
- * `VideoSurface` 渲染空画面（expect 契约明文允许：null = 暂无画面，不得抛异常）。
+ * 所有控制方法均为空操作，[viewHandle] 恒返回 `null`，由视图层渲染空画面并保证不抛出异常。
  */
 object NullPlayerEngine : PlayerEngine {
     override fun setMedia(url: String, headersJson: String, startPositionMs: Long) {}

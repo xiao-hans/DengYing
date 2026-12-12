@@ -1,12 +1,9 @@
 package com.dengying.player.platform
 
 /**
- * [Log] 的 JVM 实现（仅用于 `:shared:jvmTest` 与未来的桌面端）
+ * [Log] 的 JVM 实现，基于 `java.util.logging.Logger` 输出带时间戳和级别的日志。
  *
- * 用 `java.util.logging` 而非 `System.err.println`：前者自动带上时间戳与级别，
- * 且可以被测试按需重定向（`Logger.addHandler`），后者只能全局拦截 stderr。
- *
- * 不做 tag 截断——23 字符是 Android 的约束，不是日志本身的约束。
+ * 支持在测试中通过 `Logger.addHandler` 重定向输出，且不对 tag 长度作截断。
  */
 actual object Log {
 

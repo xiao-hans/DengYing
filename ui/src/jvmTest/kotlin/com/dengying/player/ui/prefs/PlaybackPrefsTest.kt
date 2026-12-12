@@ -31,7 +31,6 @@ class PlaybackPrefsTest {
 
         assertEquals(3f, PlaybackPrefs.boostSpeed)
         assertTrue(PlaybackPrefs.cacheEnabled)
-        // JVM 的 MediaCacheHost 是桩：用户意图保留，但实际不启用。
         assertFalse(MediaCache.isEnabled)
     }
 

@@ -10,16 +10,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 
 /**
- * 应用内更新检查。
+ * 应用内更新检查器，复用全局唯一 [HttpClient] 请求编译期固定的仓库 `releases/latest` 接口。
  *
- * 只访问固定仓库的 `releases/latest`，复用项目唯一的 [HttpClient]。不引入
- * 更新 SDK，也不接受用户填写的检查地址：源固定为编译期常量，避免把任意 URL
- * 变成第二套下载/更新通道。
- *
- * Gitee 是境内主检查源；Gitee 不可用时回退到 GitHub。两者都只能指向本仓库的
- * Releases 页面，避免 API 返回值把用户带到任意站点。
- *
- * 解析与比较拆成纯函数，JVM 测试不需要打真实 GitHub。
+ * 境内优先检查 Gitee Releases，不可用时回退至 GitHub Releases；版本解析与比较均为纯函数，不引入外部更新 SDK 或动态检查地址。
  */
 object UpdateChecker {
 
@@ -40,13 +33,9 @@ object UpdateChecker {
     private val HTML_TAG_RE = Regex("<[^>]*>")
 
     /**
-     * GitHub Release 的 APK 直链。
+     * 生成 GitHub Release 的 APK 直链。
      *
-     * 【为什么 Gitee 版本要绕到 GitHub 下文件】Gitee 对 `.apk` 附件返回
-     * `Content-Type: application/zip`，手机浏览器据此把文件存成
-     * `app-release.apk.zip`；GitHub 返回 `application/vnd.android.package-archive`，
-     * 浏览器会保留 `.apk` 后缀。Gitee 的 MIME 映射在服务端，客户端改不了，
-     * 所以下载入口默认走 GitHub 直链，Gitee 页面只作为镜像/备用说明。
+     * 因 Gitee 对 `.apk` 附件返回 `application/zip` MIME 类型会导致浏览器重命名后缀，下载直链统一指向返回 `application/vnd.android.package-archive` 的 GitHub。
      */
     internal fun githubApkUrl(version: String): String? {
         if (!VERSION_RE.matches(version)) return null
@@ -69,7 +58,7 @@ object UpdateChecker {
         override fun toString(): String = "$major.$minor.$patch"
     }
 
-    /** 从 `v1.3.14` / `1.3.14-beta` 等文本中取三段版本号；取不到返回 null。 */
+    /** 从版本字符串（如 `v1.3.14` 或 `1.3.14-beta`）中解析三段式语义版本号，解析失败返回 null。 */
     internal fun parseVersion(raw: String): SemVer? {
         val match = VERSION_RE.find(raw.trim()) ?: return null
         val (major, minor, patch) = match.destructured
@@ -81,10 +70,9 @@ object UpdateChecker {
     }
 
     /**
-     * 可参与检查的当前版本。
+     * 解析可用于更新检查的当前版本号。
      *
-     * `0.0.0` 是「平台壳没有注入真实版本」的常见占位值；把它当作有效版本会让
-     * 任何 release 都显得更新，因此与空串一样禁用自动检查。
+     * `0.0.0` 与空串均视为未注入真实版本，返回 `null` 以禁用自动检查。
      */
     internal fun parseCheckableVersion(raw: String): SemVer? =
         parseVersion(raw)?.takeIf { it.major != 0 || it.minor != 0 || it.patch != 0 }
@@ -98,10 +86,9 @@ object UpdateChecker {
     }
 
     /**
-     * 把 release 正文压成最多三行纯文本。
+     * 将 release 正文格式化为最多三行的纯文本。
      *
-     * GitHub release body 是 Markdown；这里不渲染 HTML/Markdown，只保留可读文本。
-     * 超出的行用省略号提示，避免弹窗被长更新日志撑开。
+     * 去除 Markdown 格式仅保留可读文本，超出三行时以省略号截断。
      */
     internal fun formatNotes(body: String): String {
         val lines = body
@@ -135,10 +122,9 @@ object UpdateChecker {
     }
 
     /**
-     * 解析 GitHub JSON；纯函数，测试可直接喂字符串。
+     * 解析 release JSON 文本并计算更新检查结果。
      *
-     * 当前版本无法解析时返回 [UpdateCheckResult.Disabled]，避免在版本号缺失的
-     * 平台（尚未注入版本信息的壳）误报更新。
+     * 当前版本无法解析或无效时返回 [UpdateCheckResult.Disabled]，避免误报更新。
      */
     internal fun parseLatest(text: String, currentVersion: String): UpdateCheckResult {
         val current = parseCheckableVersion(currentVersion) ?: return UpdateCheckResult.Disabled
@@ -200,14 +186,9 @@ object UpdateChecker {
     }
 
     /**
-     * 同时请求 Gitee 与 GitHub，取两者中更新的版本。
+     * 并行请求 Gitee 与 GitHub 并返回两者中较新的版本检查结果。
      *
-     * 【为什么不按「Gitee 失败才回退」】任一源都可能发布滞后，只在请求失败时
-     * 回退会把落后源的旧 tag 当成最新版本，用户就永远看不到另一个源上的新版。
-     * 两个请求并行发起，任一成功即可给出结果，两个都失败才返回 Failed。
-     *
-     * 网络异常/非 200 都收敛成 [UpdateCheckResult.Failed]，由调用方决定是否
-     * 记录检查时间；这里不抛出，避免一次更新检查影响启动流程。
+     * 任一源成功即可返回，网络异常或非 200 状态均收敛为 [UpdateCheckResult.Failed] 而不抛出异常。
      */
     suspend fun fetchLatest(currentVersion: String): UpdateCheckResult {
         if (parseCheckableVersion(currentVersion) == null) return UpdateCheckResult.Disabled
@@ -227,10 +208,9 @@ object UpdateChecker {
     }
 
     /**
-     * 从两个源的结果里挑更新的一个。
+     * 从两个更新源的检查结果中选出较新的一个。
      *
-     * [UpdateCheckResult.Available] 一定高于当前版本（见 [releaseResult]），
-     * 所以两个 Available 只需比较版本号；只有一个成功时直接用它的结论。
+     * 两个结果均为 [UpdateCheckResult.Available] 时比较版本号取较大者，仅一个可用时直接返回该结果。
      */
     internal fun pickNewer(first: UpdateCheckResult, second: UpdateCheckResult): UpdateCheckResult {
         val firstVersion = (first as? UpdateCheckResult.Available)?.let { parseVersion(it.info.version) }

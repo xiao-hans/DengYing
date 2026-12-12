@@ -7,9 +7,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
-/**
- * 全套 6 组主题色 × 深浅双主题对比度（WCAG AA ≥ 4.5:1）与深色玻璃回归测试。
- */
+/** 验证全部 6 组主题配色在深浅双主题下的文本对比度（满足 WCAG AA ≥ 4.5:1）及深色玻璃材质参数。 */
 class ThemeContrastTest {
 
     private fun contrastRatio(fg: Color, bg: Color): Double {
@@ -58,13 +56,11 @@ class ThemeContrastTest {
         for (accent in ThemeAccent.entries) {
             val darkGlass = darkGlassFor(accent)
             val lightGlass = lightGlassFor(accent)
-            // 回归验证：旧版 DarkGlass.fillStrong = 0xC7FFFFFF 导致深色模式选集抽屉刺眼发白。
             assertTrue(darkGlass.fillStrong.luminance() < 0.15f, "${accent.key} dark fillStrong")
             assertTrue(darkGlass.thickSurface.luminance() < 0.15f, "${accent.key} dark thickSurface")
             assertTrue(darkGlass.regularSurface.luminance() < 0.15f, "${accent.key} dark regularSurface")
             assertEquals(accent.darkBrand, darkGlass.actionFill)
             assertEquals(accent.lightBrand, lightGlass.actionFill)
-            // 浅色边框不再使用旧版 43% 脏黑描边
             assertTrue(lightGlass.border.alpha < 0.20f, "${accent.key} light border")
         }
     }

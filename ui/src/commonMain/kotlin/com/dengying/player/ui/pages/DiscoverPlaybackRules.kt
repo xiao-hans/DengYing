@@ -1,52 +1,21 @@
 package com.dengying.player.ui.pages
 
-/**
- * 发现页播放规则的纯函数集合。
- *
- * 抽出来是为了给「误报看不了 / 海报残影 / 换集残帧 / 进详情交接 / 缓冲转圈」
- * 这些门控条件一个可单测的落点——它们都在 [IndexScreen] 的 Compose 组合里，
- * 组合本身不好在 JVM 单测里跑；规则本身必须可回归。
- *
- * 只放判断、不放状态：状态仍由页面/VM 持有。
- */
+/** 发现页中心卡播放、重试、失败提示及与详情页交接恢复的纯判定规则集合，不持有状态以支持 JVM 单元测试。 */
 internal object DiscoverPlaybackRules {
 
-    /**
-     * 中心卡媒体就绪后是否还画海报。
-     *
-     * FIT 缩放的 letterbox 是透明的，海报留在底层会从黑边露出（用户实测
-     * 「视频下半截还是旧海报」）。就绪后只留黑底 + VideoSurface。
-     */
+    /** 判断卡片是否应绘制海报占位；中心卡媒体就绪后返回 `false`，仅保留黑底与视频渲染面以防海报从透明黑边透出。 */
     fun showPoster(isCenter: Boolean, mediaReady: Boolean): Boolean =
         !isCenter || !mediaReady
 
-    /**
-     * 中心卡失败项是否值得再解析一次。
-     *
-     * 只对中心项、且确实解析失败（url 为空）时重试；[attempts] 限制总次数，
-     * 避免临时失败被永久缓存后无限重试，也避免一次网络抖动就让卡片
-     * 从此钉死在「看不了」上。
-     */
+    /** 判断中心卡解析失败时是否允许重试；仅在当前为中心卡、解析失败且重试次数 [attempts] 小于 `MAX_CENTER_RETRY` 时返回 `true`。 */
     fun shouldRetry(isCenter: Boolean, failed: Boolean, attempts: Int): Boolean =
         isCenter && failed && attempts < MAX_CENTER_RETRY
 
-    /**
-     * 是否该给用户看「这部暂时看不了」。
-     *
-     * 必须等重试全部用尽才认输：真机上出现过「发现页报看不了、
-     * 进详情等一下又能播」——那是解析链临时失败，不是片真的没源。
-     * 重试期间继续转圈，比先报错再自愈更不打扰人。
-     */
+    /** 判断是否向用户展示「暂时无法播放」提示；仅当失败且重试次数达到 `MAX_CENTER_RETRY` 时返回 `true`，重试期间保持加载态。 */
     fun showFailure(failed: Boolean, attempts: Int): Boolean =
         failed && attempts >= MAX_CENTER_RETRY
 
-    /**
-     * 中心卡能不能报「看不了」（DVP §10）。
-     *
-     * 三个条件缺一不可：解析确实没拿到地址、重试用尽、**全部源跑完仍无可播首集**。
-     * 最后一条是新增的：跨源搜索只有 6s 预算，快照里没有可播候选往往只是慢源还没
-     * 回来——拿快照当结论就会重演「发现页报看不了、进详情等一下又能播」。
-     */
+    /** 判断中心卡是否确认最终无法播放：须同时满足地址为空、全部源检索完成（[allSourcesDone]）且重试次数用尽。 */
     fun finalFailure(emptyUrl: Boolean, attempts: Int, allSourcesDone: Boolean): Boolean =
         showFailure(failed = emptyUrl && allSourcesDone, attempts = attempts)
 
@@ -70,12 +39,9 @@ internal object DiscoverPlaybackRules {
         if (mediaReady && positionMs >= 0L) positionMs else -1L
 
     /**
-     * 从详情返回发现页后是否要显式恢复预览引擎播放。
+     * 判断从详情页返回发现页后是否需显式恢复预览引擎播放。
      *
-     * 发现页 → 详情的平滑交接会把会话迁移到详情会话；详情销毁时会话必须结束，
-     * 但发现页原位那台预览引擎仍持有同一条流和位置。若只重建渲染面，
-     * 表面计数归零时的暂停不会自动撤销，用户看到的就是「画面回来了但不播」。
-     * 只有确实接手过发现页媒体、且仍有可播地址时才恢复，避免新详情误唤醒旧片。
+     * 仅当确实由发现页交接过媒体（[adoptedFromDiscovery]）且预览地址仍可用（[previewMediaAvailable]）时返回 `true`，避免误唤醒其他影片。
      */
     fun shouldResumeDiscoveryAfterDetail(
         adoptedFromDiscovery: Boolean,
@@ -92,11 +58,9 @@ internal object DiscoverPlaybackRules {
     fun isDiscoveryHandoffRoute(route: String): Boolean = routeStartAtMs(route) >= 0L
 
     /**
-     * 会话状态能否激活详情页内嵌位。
+     * 判断播放器会话状态是否可激活详情页内嵌位。
      *
-     * 普通详情入口建立本片会话前，内嵌位必须保持“选择下方剧集”空态；若会话
-     * 属于其它片，则更不能把本页拖进缓冲/控制栏形态。交接预览已挂到本页时，
-     * 即使会话尚未建立也保持显示，确保画面连续。
+     * 仅当会话归属于当前影片（[sessionBelongsToPage]）或已承接来自发现页的预览交接（[adoptedFromDiscovery]）时返回 `true`，否则保持选集空态。
      */
     fun shouldActivateInlineSession(
         sessionBelongsToPage: Boolean,
