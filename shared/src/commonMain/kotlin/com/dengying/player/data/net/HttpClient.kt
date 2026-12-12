@@ -109,8 +109,9 @@ object HttpClient {
     ): Any? {
         val t0 = Clock.elapsedMs()
         val isBg = currentCoroutineContext()[NetPriority]?.background == true
+        val reqGroup = currentCoroutineContext()[NetRequestGroup]?.group
         var waitedMs = 0L
-        val pair = ConcurrencyGate.outbound.run(background = isBg) {
+        val pair = ConcurrencyGate.outbound.run(background = isBg, group = reqGroup) {
             waitedMs = Clock.elapsedMs() - t0
             val raw = HttpTransport.send(method, url, body, headers, connectMs, readMs, binary)
             raw to (Clock.elapsedMs() - t0)
@@ -185,16 +186,20 @@ object HttpClient {
     ): HttpBinaryResult {
         streamingForTest?.let {
             val disposition = onResponse(200, emptyMap())
-            if (disposition == StreamDisposition.PROCEED) it(url, mergeHeaders(headers), connectMs, readMs, onChunk)
-            return HttpBinaryResult(200, ByteArray(0), 0)
+            return if (disposition == StreamDisposition.PROCEED) {
+                it(url, mergeHeaders(headers), connectMs, readMs, onChunk)
+            } else {
+                HttpBinaryResult(200, ByteArray(0), 0)
+            }
         }
         streamingWithHeadersForTest?.let {
             return it(url, mergeHeaders(headers), connectMs, readMs, onResponse, onChunk)
         }
         val t0 = Clock.elapsedMs()
         val isBg = currentCoroutineContext()[NetPriority]?.background == true
+        val reqGroup = currentCoroutineContext()[NetRequestGroup]?.group
         val merged = mergeHeaders(headers)
-        val pair = ConcurrencyGate.outbound.run(background = isBg) {
+        val pair = ConcurrencyGate.outbound.run(background = isBg, group = reqGroup) {
             val raw = HttpTransport.streamGet(url, merged, connectMs, readMs, onResponse, onChunk)
             raw to (Clock.elapsedMs() - t0)
         } ?: return HttpBinaryResult(0, ByteArray(0), 0)
@@ -203,7 +208,9 @@ object HttpClient {
             return HttpBinaryResult(raw.status, ByteArray(0), pair.second, contentLengthOf(raw.headers), raw.headers)
         }
         val bytes = HttpTransport.send("GET", url, null, merged, connectMs, readMs, true)
-        if (bytes.status in 200..299 && onResponse(bytes.status, bytes.headers) == StreamDisposition.PROCEED) {
+        val disposition =
+            if (bytes.status > 0) onResponse(bytes.status, bytes.headers) else StreamDisposition.ABORT
+        if (bytes.status in 200..299 && disposition == StreamDisposition.PROCEED) {
             onChunk(bytes.bytes)
         }
         return HttpBinaryResult(

@@ -150,7 +150,8 @@ actual object HttpTransport {
             } catch (e: Exception) {
                 emptyMap()
             }
-            val proceed = status in 200..299 && onResponse(status, respHeaders) == StreamDisposition.PROCEED
+            val disposition = onResponse(status, respHeaders)
+            val proceed = status in 200..299 && disposition == StreamDisposition.PROCEED
             if (proceed) {
                 val stream = conn.inputStream
                 val buffer = ByteArray(IO_BUFFER)

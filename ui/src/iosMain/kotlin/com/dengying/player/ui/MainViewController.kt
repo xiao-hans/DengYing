@@ -110,11 +110,11 @@ class IosAppDeps : UiDeps {
         com.dengying.player.ui.account.AhAuth.init(kv)
         com.dengying.player.ui.theme.ThemePrefs.init(kv)
         com.dengying.player.ui.prefs.PlaybackPrefs.init(kv)
-        com.dengying.player.data.download.DownloadCenter.init(kv)
         sources = SourceRepository()
         com.dengying.player.data.download.DownloadCenter.setUrlResolver(
             com.dengying.player.data.download.DownloadUrlResolver.create(sources),
         )
+        com.dengying.player.data.download.DownloadCenter.init(kv)
         pageCache = PageCache(kv)
 
         pageCache.pruneExpired()
