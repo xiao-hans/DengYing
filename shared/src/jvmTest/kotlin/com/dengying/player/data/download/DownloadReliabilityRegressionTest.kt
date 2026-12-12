@@ -656,4 +656,212 @@ class DownloadReliabilityRegressionTest {
         assertTrue(DownloadCenter.snapshot().isEmpty(), "KV 持久化失败时不能残留内存幽灵任务")
         assertEquals(0, requests.get(), "KV 持久化失败时绝不能发起下载请求")
     }
+
+    @Test
+    fun risk05_concurrentProgressObserversAndRemovalsStayConsistent() {
+        val chunk = sampleMp4(256)
+        val errors = CopyOnWriteArrayList<Throwable>()
+        HttpClient.streamingWithHeadersForTest = { _, _, _, _, onResponse, onChunk ->
+            onResponse(200, mapOf("content-length" to (chunk.size * 20).toString()))
+            repeat(20) {
+                onChunk(chunk)
+                delay(5)
+            }
+            HttpClient.HttpBinaryResult(200, ByteArray(0), 0, (chunk.size * 20).toLong())
+        }
+
+        DownloadCenter.init(kv)
+        val churnDone = AtomicBoolean(false)
+        val observerThread = thread(isDaemon = true) {
+            while (!churnDone.get()) {
+                val obs: (List<DownloadCenter.Item>) -> Unit = { list -> list.size }
+                try {
+                    DownloadCenter.addObserver(obs)
+                    DownloadCenter.snapshot()
+                    DownloadCenter.removeObserver(obs)
+                } catch (t: Throwable) {
+                    errors.add(t)
+                }
+            }
+        }
+
+        try {
+            repeat(6) { i ->
+                assertTrue(DownloadCenter.enqueue(req(i + 1, "https://e.test/stress-${i + 1}.mp4")))
+            }
+            Thread.sleep(30)
+            DownloadCenter.remove("v2_test_2")
+            DownloadCenter.remove("v5_test_5")
+            waitForIdle()
+        } finally {
+            churnDone.set(true)
+            observerThread.join(2000)
+        }
+
+        assertTrue(errors.isEmpty(), "并发进度更新、观察者增删与任务移除不得抛出异常: $errors")
+        val remainingIds = DownloadCenter.snapshot().map { it.id }.toSet()
+        assertFalse("v2_test_2" in remainingIds)
+        assertFalse("v5_test_5" in remainingIds)
+        assertEquals(setOf("v1_test_1", "v3_test_3", "v4_test_4", "v6_test_6"), remainingIds)
+        assertTrue(DownloadCenter.snapshot().all { it.status == DownloadCenter.Status.DONE })
+    }
+
+    @Test
+    fun imp02_http412And416RangeValidationMatrix() {
+        val fullPayload = sampleMp4(1024)
+        val calls = AtomicInteger(0)
+        val seenRanges = CopyOnWriteArrayList<String>()
+
+        LoopbackHttpServer { request, sock ->
+            val call = calls.incrementAndGet()
+            seenRanges.add(request.headers["range"] ?: "")
+            val out = sock.getOutputStream()
+            if (call == 1) {
+                // 首次携带旧 ETag 触发 412，要求清理旧 .part 并从头重下
+                out.write("HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
+                out.flush()
+            } else {
+                out.write(
+                    (
+                        "HTTP/1.1 200 OK\r\n" +
+                            "Content-Length: ${fullPayload.size}\r\n" +
+                            "ETag: \"v2\"\r\n" +
+                            "Content-Type: video/mp4\r\n\r\n"
+                        ).toByteArray(Charsets.ISO_8859_1),
+                )
+                out.write(fullPayload)
+                out.flush()
+            }
+        }.use { server ->
+            val url = "http://127.0.0.1:${server.port}/rotated.mp4"
+            val dir = "v1_test_1"
+            assertTrue(DownloadStorage.writeBytes("$dir/video.mp4.part", fullPayload.copyOfRange(0, 256)))
+            assertTrue(
+                DownloadResumeStore.writeResume(
+                    dir,
+                    DownloadResumeMeta(
+                        resolvedUrl = url,
+                        etag = "\"v1\"",
+                        expectedTotalBytes = fullPayload.size.toLong(),
+                    ),
+                ),
+            )
+            DownloadCenter.init(kv)
+            DownloadCenter.enqueue(req(1, url))
+            awaitStatus(dir, DownloadCenter.Status.DONE)
+
+            assertEquals(listOf("bytes=256-", ""), seenRanges, "412 后必须丢弃失效分片并不带 Range 从头重下")
+            assertEquals("\"v2\"", DownloadResumeStore.readResume(dir)?.etag)
+            assertEquals(fullPayload.size.toLong(), DownloadStorage.sizeOf("$dir/video.mp4"))
+        }
+
+        // 第二组：.part 已完整，服务端返回 416 时直接提交正式文件
+        DownloadCenter.clearAll()
+        DownloadStorage.deleteAll()
+        DownloadCenter.resetForTest()
+        val calls416 = AtomicInteger(0)
+        LoopbackHttpServer { _, sock ->
+            calls416.incrementAndGet()
+            val out = sock.getOutputStream()
+            out.write(
+                (
+                    "HTTP/1.1 416 Range Not Satisfiable\r\n" +
+                        "Content-Range: bytes */${fullPayload.size}\r\n" +
+                        "Content-Length: 0\r\n\r\n"
+                    ).toByteArray(Charsets.ISO_8859_1),
+            )
+            out.flush()
+        }.use { server ->
+            val url = "http://127.0.0.1:${server.port}/already-full.mp4"
+            val dir = "v2_test_2"
+            assertTrue(DownloadStorage.writeBytes("$dir/video.mp4.part", fullPayload))
+            assertTrue(
+                DownloadResumeStore.writeResume(
+                    dir,
+                    DownloadResumeMeta(
+                        resolvedUrl = url,
+                        etag = "\"v2\"",
+                        expectedTotalBytes = fullPayload.size.toLong(),
+                    ),
+                ),
+            )
+            DownloadCenter.init(kv)
+            DownloadCenter.enqueue(req(2, url))
+            awaitStatus(dir, DownloadCenter.Status.DONE)
+
+            assertEquals(1, calls416.get(), "416 且本地 .part 已达完整长度时应直接提交，不再重下")
+            assertEquals(fullPayload.size.toLong(), DownloadStorage.sizeOf("$dir/video.mp4"))
+            assertFalse(DownloadStorage.exists("$dir/video.mp4.part"))
+        }
+    }
+
+    @Test
+    fun clearAllMidHlsStreamLeavesZeroFilesOnDisk() {
+        val dir = "v1_test_1"
+        val segChunk1 = ByteArray(1024) { 0x47 }
+        val segChunk2 = ByteArray(1024) { 0x48 }
+        val firstChunkWritten = CountDownLatch(1)
+        val allowDelayedChunk = CountDownLatch(1)
+        val delayedWriteDone = CountDownLatch(1)
+        val playlist = buildString {
+            append("#EXTM3U\n#EXT-X-TARGETDURATION:10\n")
+            repeat(6) { i -> append("#EXTINF:5.0,\nseg$i.ts\n") }
+        }
+
+        LoopbackHttpServer { request, sock ->
+            val out = sock.getOutputStream()
+            if (request.path.endsWith(".m3u8")) {
+                val body = playlist.toByteArray()
+                out.write(
+                    "HTTP/1.1 200 OK\r\nContent-Length: ${body.size}\r\nContent-Type: application/vnd.apple.mpegurl\r\n\r\n"
+                        .toByteArray(Charsets.ISO_8859_1),
+                )
+                out.write(body)
+                out.flush()
+            } else {
+                val total = segChunk1.size + segChunk2.size
+                out.write(
+                    "HTTP/1.1 200 OK\r\nContent-Length: $total\r\nContent-Type: video/mp2t\r\n\r\n"
+                        .toByteArray(Charsets.ISO_8859_1),
+                )
+                out.write(segChunk1)
+                out.flush()
+                if (request.path.endsWith("seg0.ts")) {
+                    firstChunkWritten.countDown()
+                    allowDelayedChunk.await(5, TimeUnit.SECONDS)
+                    runCatching {
+                        out.write(segChunk2)
+                        out.flush()
+                    }
+                    delayedWriteDone.countDown()
+                } else {
+                    allowDelayedChunk.await(5, TimeUnit.SECONDS)
+                    runCatching {
+                        out.write(segChunk2)
+                        out.flush()
+                    }
+                }
+            }
+        }.use { server ->
+            DownloadCenter.init(kv)
+            assertTrue(DownloadCenter.enqueue(req(1, "http://127.0.0.1:${server.port}/live.m3u8")))
+            assertTrue(firstChunkWritten.await(5, TimeUnit.SECONDS), "首分片应开始写入")
+            Thread.sleep(60)
+
+            assertTrue(DownloadCenter.clearAll())
+            allowDelayedChunk.countDown()
+            delayedWriteDone.await(2, TimeUnit.SECONDS)
+            Thread.sleep(300)
+
+            assertTrue(DownloadCenter.snapshot().isEmpty())
+            assertFalse(
+                DownloadStorage.exists(dir),
+                "clearAll 后在途分片不得再写入或重建任务目录，残余=${DownloadStorage.listParts(dir)}",
+            )
+            assertTrue(
+                DownloadStorage.listParts(dir).isEmpty(),
+                "clearAll 后磁盘不得残留任何 .part 分片",
+            )
+        }
+    }
 }

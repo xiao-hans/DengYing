@@ -5,12 +5,15 @@ import com.dengying.player.platform.Clock
 import com.dengying.player.player.PlaybackProbe
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.URL
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * [HttpTransport] 的 JVM 与 Android 共用实现，基于 `HttpURLConnection` 执行请求。
@@ -129,11 +132,16 @@ actual object HttpTransport {
         onResponse: (status: Int, headers: Map<String, String>) -> StreamDisposition,
         onChunk: (ByteArray) -> Unit,
     ): RawResponse = withContext(Dispatchers.IO) {
-        var conn: HttpURLConnection? = null
+        val connRef = AtomicReference<HttpURLConnection?>(null)
+        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+            if (cause is CancellationException) {
+                runCatching { connRef.getAndSet(null)?.disconnect() }
+            }
+        }
         var status = 0
         var respHeaders: Map<String, String> = emptyMap()
         try {
-            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = connectMs
                 readTimeout = readMs
@@ -141,6 +149,8 @@ actual object HttpTransport {
                 useCaches = false
                 for ((k, v) in headers) setRequestProperty(k, v)
             }
+            connRef.set(conn)
+            coroutineContext.ensureActive()
             status = conn.responseCode
             respHeaders = try {
                 conn.headerFields.orEmpty()
@@ -157,8 +167,10 @@ actual object HttpTransport {
                 val buffer = ByteArray(IO_BUFFER)
                 stream.use { input ->
                     while (true) {
+                        coroutineContext.ensureActive()
                         val read = input.read(buffer)
                         if (read <= 0) break
+                        coroutineContext.ensureActive()
                         onChunk(buffer.copyOf(read))
                     }
                 }
@@ -168,11 +180,13 @@ actual object HttpTransport {
         } catch (e: StreamAbortException) {
             throw e
         } catch (e: Exception) {
+            coroutineContext.ensureActive()
             status = 0
             logNetFail("STREAM", url, e)
         } finally {
+            cancelHandle?.dispose()
             try {
-                conn?.disconnect()
+                connRef.getAndSet(null)?.disconnect()
             } catch (e: Exception) {
             }
         }

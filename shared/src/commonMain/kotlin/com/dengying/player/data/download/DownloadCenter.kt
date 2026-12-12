@@ -17,9 +17,11 @@ import com.dengying.player.player.PlaybackProbe
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -163,12 +165,17 @@ object DownloadCenter {
     private val observers = mutableListOf<(List<Item>) -> Unit>()
 
     fun addObserver(observer: (List<Item>) -> Unit) {
-        observers += observer
-        observer(snapshot())
+        val initial = lock.withLock {
+            observers += observer
+            items.toList()
+        }
+        runCatching { observer(initial) }
     }
 
     fun removeObserver(observer: (List<Item>) -> Unit) {
-        observers -= observer
+        lock.withLock {
+            observers -= observer
+        }
     }
 
     /** 仅测试注入：记录每次推送给 UI 的进度值，生产恒为 null。 */
@@ -185,7 +192,6 @@ object DownloadCenter {
     internal var onSegmentAttempt: ((Int) -> Unit)? = null
     /** 仅测试注入：每次网络退避前回调等待毫秒，生产恒为 null。 */
     internal var onRetryDelay: ((Long) -> Unit)? = null
-    private var segmentCalls = 0
 
     fun init(kv: KeyValueStore) {
         var shouldDrain = false
@@ -632,7 +638,6 @@ object DownloadCenter {
             lastProgress.remove(id)
             lastDiskWrite.remove(id)
         }
-        segmentCalls = 0
         if (!update(id, runToken, status = Status.RUNNING, sync = true) {
                 it.copy(status = Status.RUNNING, progress = 0f, error = "", retryAttempt = 0)
             } && !isRunActive(id, runToken)
@@ -703,11 +708,16 @@ object DownloadCenter {
             coroutineContext.ensureActive()
             throw e
         } finally {
-            lock.withLock {
-                if (taskRunTokens[id] == runToken) {
-                    lastProgress.remove(id)
-                    lastDiskWrite.remove(id)
+            val removedFromList =
+                lock.withLock {
+                    if (taskRunTokens[id] == runToken) {
+                        lastProgress.remove(id)
+                        lastDiskWrite.remove(id)
+                    }
+                    items.none { it.id == id }
                 }
+            if (removedFromList) {
+                DownloadStorage.deleteTree(safeDownloadDir(id))
             }
         }
     }
@@ -725,9 +735,9 @@ object DownloadCenter {
             if (!isRunActive(id, runToken)) throw CancellationException("stale run")
             val result =
                 if (isHls) {
-                    downloadHls(id, req, state)
+                    downloadHls(id, req, state, runToken)
                 } else {
-                    downloadFile(id, req, state)
+                    downloadFile(id, req, state, runToken)
                 }
             when (result) {
                 is DownloadOutcome.Success -> {
@@ -806,6 +816,7 @@ object DownloadCenter {
         id: String,
         req: Request,
         state: TaskState,
+        runToken: Long,
     ): DownloadOutcome {
         val ext = extensionOf(state.resolvedUrl, "mp4")
         val dir = safeDownloadDir(id)
@@ -858,6 +869,10 @@ object DownloadCenter {
                         connectMs = 12000,
                         readMs = 120000,
                         onResponse = { code, responseHeaders ->
+                            if (!isRunActive(id, runToken)) {
+                                captured.aborted = true
+                                return@sendStreamingWithHeaders StreamDisposition.ABORT
+                            }
                             captured.status = code
                             captured.headers = responseHeaders
                             when (code) {
@@ -933,6 +948,7 @@ object DownloadCenter {
                             }
                         },
                     ) { chunk ->
+                        if (!isRunActive(id, runToken)) throw CancellationException("removed")
                         if (captured.status !in 200..299 || captured.aborted) return@sendStreamingWithHeaders
                         if (chunk.isEmpty()) return@sendStreamingWithHeaders
                         if (!captured.headChecked) {
@@ -968,7 +984,8 @@ object DownloadCenter {
             if (captured.alreadyComplete) {
                 val actualDone = DownloadStorage.sizeOf(partRel)
                 if (actualDone == state.expectedTotal) {
-                    if (!DownloadStorage.rename(partRel, finalRel)) error("写入下载文件失败")
+                    if (!isRunActive(id, runToken)) throw CancellationException("removed")
+            if (!DownloadStorage.rename(partRel, finalRel)) error("写入下载文件失败")
                     DownloadProbe.note("file", "bytes=$actualDone status=${captured.status} ${outcome.elapsedMs}ms")
                     return DownloadOutcome.Success(finalRel, actualDone)
                 }
@@ -999,6 +1016,7 @@ object DownloadCenter {
                 if (actual > state.expectedTotal) DownloadStorage.delete(partRel)
                 return DownloadOutcome.Retryable(0, "文件不完整，正在重试")
             }
+            if (!isRunActive(id, runToken)) throw CancellationException("removed")
             if (!DownloadStorage.rename(partRel, finalRel)) error("写入下载文件失败")
             DownloadProbe.note(
                 "file",
@@ -1032,6 +1050,7 @@ object DownloadCenter {
         id: String,
         req: Request,
         state: TaskState,
+        runToken: Long,
     ): DownloadOutcome {
         val dir = safeDownloadDir(id)
         try {
@@ -1061,6 +1080,7 @@ object DownloadCenter {
                                 DownloadHlsResource(it.localName, it.url, durationOf(it.localName, built.localPlaylist))
                             },
                     )
+                if (!isRunActive(id, runToken)) throw CancellationException("removed")
                 DownloadResumeStore.writeHlsPlan(dir, plan)
             }
             var activePlan = plan
@@ -1093,7 +1113,7 @@ object DownloadCenter {
                                 }
                                 val segment =
                                     withPermit {
-                                        if (counter.withLock { fuseTripped }) {
+                                        if (!isRunActive(id, runToken) || counter.withLock { fuseTripped }) {
                                             return@withPermit null
                                         }
                                         DownloadStorage.delete("$dir/${resource.localName}.part")
@@ -1101,7 +1121,7 @@ object DownloadCenter {
                                         if (failSegmentsFrom > 0 && index + 1 >= failSegmentsFrom) {
                                             DownloadOutcome.Retryable(0, "分片下载注入失败")
                                         } else {
-                                            downloadSegment(id, req, state, resource, index, dir, counter)
+                                            downloadSegment(id, req, state, resource, index, dir, counter, runToken)
                                         }
                                     } ?: return@async null
                                 if (segment is DownloadOutcome.Success) {
@@ -1143,15 +1163,17 @@ object DownloadCenter {
                     try {
                         tasks.awaitAll()
                     } catch (e: CancellationException) {
-                        hlsScopeJob.cancel()
                         coroutineContext.ensureActive()
                     } finally {
-                        hlsScopeJob.cancel()
+                        withContext(NonCancellable) {
+                            hlsScopeJob.cancelAndJoin()
+                        }
                     }
                     counter.withLock { firstError } ?: DownloadOutcome.Success("", doneBytes)
                 }
             when (results) {
                 is DownloadOutcome.Success -> {
+                    if (!isRunActive(id, runToken)) throw CancellationException("removed")
                     if (!DownloadStorage.writeText("$dir/index.m3u8", activePlan.localPlaylist)) {
                         return DownloadOutcome.Failure("写入本地播放列表失败")
                     }
@@ -1193,6 +1215,7 @@ object DownloadCenter {
                                                 )
                                             },
                                     )
+                                if (!isRunActive(id, runToken)) throw CancellationException("removed")
                                 DownloadResumeStore.writeHlsPlan(dir, activePlan)
                                 return DownloadOutcome.Retryable(0, "地址已更新，正在重新下载")
                             }
@@ -1246,6 +1269,7 @@ object DownloadCenter {
         segmentIndex: Int,
         dir: String,
         counter: PlatformLock,
+        runToken: Long,
     ): DownloadOutcome {
         val partRel = "$dir/${resource.localName}.part"
         if (failSegmentAt == segmentIndex + 1) return DownloadOutcome.Retryable(0, "分片下载注入失败")
@@ -1264,11 +1288,15 @@ object DownloadCenter {
                 connectMs = 12000,
                 readMs = 60000,
                 onResponse = { code, responseHeaders ->
+                    if (!isRunActive(id, runToken)) {
+                        return@sendStreamingWithHeaders StreamDisposition.ABORT
+                    }
                     captured.status = code
                     captured.contentLength = contentLengthOf(responseHeaders)
                     if (code in 200..299) StreamDisposition.PROCEED else StreamDisposition.ABORT
                 },
             ) { chunk ->
+                if (!isRunActive(id, runToken)) throw CancellationException("removed")
                 if (!captured.headChecked) {
                     captured.headChecked = true
                     if (looksLikeHtmlPage(chunk.copyOf(minOf(1024, chunk.size)))) captured.html = true
@@ -1295,6 +1323,7 @@ object DownloadCenter {
             DownloadStorage.delete(partRel)
             return DownloadOutcome.Retryable(result.status, "分片不完整，正在重试")
         }
+        if (!isRunActive(id, runToken)) throw CancellationException("removed")
         if (!DownloadStorage.rename(partRel, "$dir/${resource.localName}")) {
             DownloadStorage.delete(partRel)
             return DownloadOutcome.Failure("写入分片失败")
