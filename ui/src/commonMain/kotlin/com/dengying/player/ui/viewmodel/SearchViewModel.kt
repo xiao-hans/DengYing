@@ -12,12 +12,15 @@ import com.dengying.player.core.CmsSources
 import com.dengying.player.core.DiscoverItem
 import com.dengying.player.core.VideoItem
 import com.dengying.player.core.capsOf
+import com.dengying.player.data.net.NetRequestGroup
 import com.dengying.player.data.source.discover.DiscoverAdapter
 import com.dengying.player.domain.page.ConcurrencyGate
+import com.dengying.player.domain.page.PageBudget
 import com.dengying.player.domain.search.SearchNotice
 import com.dengying.player.domain.search.DiscoverRules
 import com.dengying.player.domain.search.SearchSession
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 管理搜索页的多源聚合搜索与搜索历史状态。
@@ -27,6 +30,7 @@ import kotlinx.coroutines.launch
 class SearchViewModel(
     private val repo: SourceRepository,
     private val store: Store,
+    private val searchExecutor: (suspend (keyword: String, onPartial: (List<VideoItem>) -> Unit) -> PageBudget.Budgeted<VideoItem>)? = null,
 ) : ViewModel() {
 
     data class UiState(
@@ -49,6 +53,12 @@ class SearchViewModel(
     /** 搜索会话令牌，用于校验异步返回结果是否仍属于当前有效搜索。 */
     private val session = SearchSession()
 
+    /** 当前 [UiState.results] 实际对应的搜索词，避免旧词结果被误当成新词结果。 */
+    private var resultsKeyword: String = ""
+
+    /** 当前进行中搜索在并发闸门中的分组标识，仅取消本会话排队请求。 */
+    private var activeSearchGroup: String? = null
+
     private companion object {
         /** 联想防抖窗口：低于 250ms 挡不住连击，高于 400ms 用户会觉得「没反应」 */
         const val SUGGEST_DEBOUNCE_MS = 300L
@@ -66,7 +76,8 @@ class SearchViewModel(
 
     fun reloadHistory() {
         viewModelScope.launch {
-            state = state.copy(history = store.getSearchHistory())
+            val history = store.getSearchHistory()
+            state = state.copy(history = history)
         }
     }
 
@@ -107,12 +118,16 @@ class SearchViewModel(
 
     fun doSearch() {
         val kw = state.keyword.trim()
-        if (session.shouldSkip(kw, state.results.isNotEmpty())) {
+        val hasResultsForKeyword = state.results.isNotEmpty() && resultsKeyword == kw
+        if (session.shouldSkip(kw, hasResultsForKeyword)) {
             if (kw.isEmpty()) state = state.copy(tip = "请输入片名")
             return
         }
 
+        val prevGroup = activeSearchGroup
         val token = session.begin(kw)
+        val group = "search:$token"
+        activeSearchGroup = group
         val count = searchSourceCount()
         state = state.copy(
             searchId = token,
@@ -121,30 +136,41 @@ class SearchViewModel(
             tip = SearchNotice.searchingText(count),
         )
 
+        if (prevGroup != null) {
+            viewModelScope.launch { ConcurrencyGate.outbound.cancelQueued(group = prevGroup) }
+        }
         viewModelScope.launch { store.addSearchHistory(kw) }
         reloadHistory()
 
         viewModelScope.launch {
             try {
-                val r = repo.searchAllBudgeted(
-                    repo.allSources(), kw, com.dengying.player.platform.Clock.nowMs(),
-                ) { partial ->
-                    if (session.shouldAdopt(token, kw)) {
-                        state = state.copy(results = partial)
+                val r = withContext(NetRequestGroup(group)) {
+                    val onPartial: (List<VideoItem>) -> Unit = { partial ->
+                        if (session.shouldAdopt(token, kw)) {
+                            resultsKeyword = if (partial.isNotEmpty()) kw else ""
+                            state = state.copy(results = partial)
+                        }
                     }
+                    searchExecutor?.invoke(kw, onPartial)
+                        ?: repo.searchAllBudgeted(
+                            repo.allSources(), kw, com.dengying.player.platform.Clock.nowMs(), onPartial,
+                        )
                 }
 
                 if (!session.shouldAdopt(token, kw)) return@launch
 
+                resultsKeyword = if (r.items.isNotEmpty()) kw else ""
                 state = state.copy(
                     results = r.items,
                     tip = if (r.items.isEmpty()) SearchNotice.doneText(0, kw, count) else "",
                 )
             } catch (e: Exception) {
                 if (!session.shouldAdopt(token, kw)) return@launch
+                resultsKeyword = ""
                 state = state.copy(results = emptyList(), tip = "搜索失败，请检查网络")
             } finally {
                 if (session.finish(token)) {
+                    if (activeSearchGroup == group) activeSearchGroup = null
                     state = state.copy(searching = false)
                 }
             }
@@ -159,18 +185,22 @@ class SearchViewModel(
     /**
      * 取消当前进行中的搜索请求。
      *
-     * 推进 [SearchSession] 序号以作废在途结果，并丢弃并发闸门中排队等待的请求。
+     * 推进 [SearchSession] 序号以作废在途结果，并仅丢弃当前搜索分组在并发闸门中排队等待的请求。
      */
     fun cancelSearch() {
         if (!state.searching) return
-        val t = session.begin(state.keyword.trim())
-        session.finish(t)
+        val kw = state.keyword.trim()
+        val groupToCancel = activeSearchGroup
+        activeSearchGroup = null
+        session.cancel()
         viewModelScope.launch {
-            val dropped = ConcurrencyGate.outbound.cancelQueued()
+            val dropped =
+                if (groupToCancel != null) ConcurrencyGate.outbound.cancelQueued(group = groupToCancel) else 0
             val count = searchSourceCount()
+            val hasResultsForKeyword = state.results.isNotEmpty() && resultsKeyword == kw
             state = state.copy(
                 searching = false,
-                tip = if (state.results.isNotEmpty()) "" else SearchNotice.doneText(0, state.keyword.trim(), count),
+                tip = if (hasResultsForKeyword) "" else SearchNotice.doneText(0, kw, count),
             )
             com.dengying.player.platform.Log.w("DY/Search", "FR-207 cancelled, dropped=$dropped")
         }
@@ -179,7 +209,8 @@ class SearchViewModel(
     fun onDeleteHistory(kw: String) {
         viewModelScope.launch {
             if (store.removeSearchHistory(kw)) {
-                state = state.copy(history = store.getSearchHistory())
+                val history = store.getSearchHistory()
+                state = state.copy(history = history)
             } else {
                 state = state.copy(tip = "本地存储不可用，改动未保存；请重试")
             }
@@ -199,7 +230,8 @@ class SearchViewModel(
         state = state.copy(showClearConfirm = false)
         viewModelScope.launch {
             if (store.clearSearchHistory()) {
-                state = state.copy(history = store.getSearchHistory())
+                val history = store.getSearchHistory()
+                state = state.copy(history = history)
             } else {
                 state = state.copy(tip = "本地存储不可用，改动未保存；请重试")
             }

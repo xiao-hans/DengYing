@@ -9,6 +9,7 @@ class SearchSession {
 
     private var seq: Int = 0
     private var running: Boolean = false
+    private var cancelled: Boolean = false
     private var currentKeyword: String = ""
 
     /**
@@ -19,7 +20,16 @@ class SearchSession {
     fun begin(keyword: String): Int {
         seq++
         running = true
-        currentKeyword = keyword
+        cancelled = false
+        currentKeyword = keyword.trim()
+        return seq
+    }
+
+    /** 取消当前会话：递增序号以作废所有在途结果，结束运行状态，且允许同一关键词再次发起搜索。 */
+    fun cancel(): Int {
+        seq++
+        running = false
+        cancelled = true
         return seq
     }
 
@@ -42,10 +52,11 @@ class SearchSession {
     /** 当前会话的关键词 */
     fun keyword(): String = currentKeyword
 
-    /** 判断是否应跳过本次搜索；当关键词为空白，或与当前关键词相同且已有结果时返回 `true`（换词请求不因正在搜索而跳过）。 */
+    /** 判断是否应跳过本次搜索；当关键词为空白，或与当前未取消会话的关键词相同且已有对应结果时返回 `true`（换词与取消后重搜不跳过）。 */
     fun shouldSkip(keyword: String, hasResults: Boolean): Boolean {
         val kw = keyword.trim()
         if (kw.isEmpty()) return true
+        if (cancelled) return false
         if (kw == currentKeyword && hasResults) return true
         return false
     }

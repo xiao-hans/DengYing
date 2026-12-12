@@ -36,11 +36,17 @@ class ConcurrencyGate(limit: Int, reservedForForeground: Int = 0) {
 
     private var peakCount = 0
 
+    private class Waiter(
+        val deferred: CompletableDeferred<Boolean>,
+        val group: String?,
+        var granted: Boolean = false,
+    )
+
     /** 前台等待者队列 */
-    private val fgWaiters = ArrayDeque<CompletableDeferred<Boolean>>()
+    private val fgWaiters = ArrayDeque<Waiter>()
 
     /** 后台等待者队列。单独一条是为了让 `release` 能按档分配空位 */
-    private val bgWaiters = ArrayDeque<CompletableDeferred<Boolean>>()
+    private val bgWaiters = ArrayDeque<Waiter>()
 
     /** 当前上限 */
     fun getLimit(): Int = limit
@@ -74,15 +80,16 @@ class ConcurrencyGate(limit: Int, reservedForForeground: Int = 0) {
      * 返回 `false` 时调用方应跳过任务，通常优先使用 [run] 而非手动配对调用。
      *
      * @param background 是否以后台优先级申请；后台任务仅可使用非保留空位且唤醒优先级低于前台
+     * @param group 可选请求分组标识，供 [cancelQueued] 按会话或业务域隔离取消
      * @return 是否成功获得空位
      */
-    suspend fun acquire(background: Boolean = false): Boolean {
-        val waiter: CompletableDeferred<Boolean>? = mutex.withLock {
+    suspend fun acquire(background: Boolean = false, group: String? = null): Boolean {
+        val waiter: Waiter? = mutex.withLock {
             if (canTake(background)) {
                 take(background)
                 null
             } else {
-                CompletableDeferred<Boolean>().also {
+                Waiter(CompletableDeferred(), group).also {
                     if (background) bgWaiters.addLast(it) else fgWaiters.addLast(it)
                 }
             }
@@ -90,12 +97,16 @@ class ConcurrencyGate(limit: Int, reservedForForeground: Int = 0) {
         if (waiter == null) return true
 
         try {
-            return waiter.await()
+            return waiter.deferred.await()
         } catch (e: CancellationException) {
-            val stillQueued = withContext(NonCancellable) {
-                mutex.withLock { fgWaiters.remove(waiter) || bgWaiters.remove(waiter) }
+            val needRelease = withContext(NonCancellable) {
+                mutex.withLock {
+                    fgWaiters.remove(waiter)
+                    bgWaiters.remove(waiter)
+                    waiter.granted
+                }
             }
-            if (!stillQueued) {
+            if (needRelease) {
                 withContext(NonCancellable) { release(background) }
             }
             throw e
@@ -123,33 +134,56 @@ class ConcurrencyGate(limit: Int, reservedForForeground: Int = 0) {
             val fg = fgWaiters.removeFirstOrNull()
             if (fg != null) {
                 take(background = false)
-                fg.complete(true)
+                fg.granted = true
+                fg.deferred.complete(true)
                 return
             }
             val bg = bgWaiters.firstOrNull()
             if (bg != null && canTake(background = true)) {
                 bgWaiters.removeFirst()
                 take(background = true)
-                bg.complete(true)
+                bg.granted = true
+                bg.deferred.complete(true)
             }
         }
     }
 
     /**
-     * 取消所有尚在排队等待空位的任务，不影响已在执行中的请求。
+     * 取消尚在排队等待空位的任务，不影响已在执行中的请求。
      *
-     * 常用于搜索换词等场景，避免旧批次排队请求占用后续并发配额。
+     * 指定 [group] 时仅取消属于该分组的排队者，避免取消搜索误伤下载、首页或详情请求；为 `null` 时取消全部排队者。
      *
      * @return 被丢弃的排队任务数量
      */
-    suspend fun cancelQueued(): Int {
-        val pending: List<CompletableDeferred<Boolean>> = mutex.withLock {
-            val snapshot = fgWaiters.toList() + bgWaiters.toList()
-            fgWaiters.clear()
-            bgWaiters.clear()
-            snapshot
+    suspend fun cancelQueued(group: String? = null): Int {
+        val pending: List<Waiter> = mutex.withLock {
+            if (group == null) {
+                val snapshot = fgWaiters.toList() + bgWaiters.toList()
+                fgWaiters.clear()
+                bgWaiters.clear()
+                snapshot
+            } else {
+                val dropped = ArrayList<Waiter>()
+                val fgIter = fgWaiters.iterator()
+                while (fgIter.hasNext()) {
+                    val w = fgIter.next()
+                    if (w.group == group) {
+                        fgIter.remove()
+                        dropped.add(w)
+                    }
+                }
+                val bgIter = bgWaiters.iterator()
+                while (bgIter.hasNext()) {
+                    val w = bgIter.next()
+                    if (w.group == group) {
+                        bgIter.remove()
+                        dropped.add(w)
+                    }
+                }
+                dropped
+            }
         }
-        for (w in pending) w.complete(false)
+        for (w in pending) w.deferred.complete(false)
         return pending.size
     }
 
@@ -157,10 +191,11 @@ class ConcurrencyGate(limit: Int, reservedForForeground: Int = 0) {
      * 在并发闸门控制下执行挂起任务，并在结束或异常时自动归还空位。
      *
      * @param background 是否以后台优先级申请；后台任务仅可使用非保留空位且唤醒优先级低于前台
+     * @param group 可选请求分组标识，供 [cancelQueued] 按会话或业务域隔离取消
      * @return 任务执行结果；若在排队期间被 [cancelQueued] 丢弃则返回 `null`
      */
-    suspend fun <T> run(background: Boolean = false, fn: suspend () -> T): T? {
-        if (!acquire(background)) return null
+    suspend fun <T> run(background: Boolean = false, group: String? = null, fn: suspend () -> T): T? {
+        if (!acquire(background, group)) return null
         try {
             return fn()
         } finally {
