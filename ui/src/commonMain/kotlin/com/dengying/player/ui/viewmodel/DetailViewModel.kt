@@ -160,6 +160,9 @@ class DetailViewModel(
     /** 内嵌播放器当前是否处于全屏形态。 */
     val screenOnlyFullscreen: Boolean get() = screenFullscreen.active
 
+    /** 投屏升级跳转播放页时推迟退出全屏，待页面离屏后再收敛回内嵌态，避免导航前夕先切竖屏再切横屏。 */
+    private var pendingExitFullscreenOnLeave = false
+
     private var curSource = source
     private var curVodId = vodId
     private var curName = name
@@ -1683,6 +1686,7 @@ class DetailViewModel(
 
     /** 退出全屏形态（返回键或「退出全屏」键）。幂等；未进入时 no-op。 */
     fun exitScreenFullscreen() {
+        pendingExitFullscreenOnLeave = false
         val before = screenFullscreen.active
         screenFullscreen.exit()
         if (before) {
@@ -1694,6 +1698,13 @@ class DetailViewModel(
                 "exit pos=${s.curTime} status=${s.status}",
             )
         }
+    }
+
+    /** 在详情页已离屏或从播放页返回时收敛投屏升级推迟的全屏态；未挂起时为空操作。 */
+    fun consumeDeferredFullscreenExit() {
+        if (!pendingExitFullscreenOnLeave) return
+        pendingExitFullscreenOnLeave = false
+        exitScreenFullscreen()
     }
 
     /**
@@ -1758,12 +1769,14 @@ class DetailViewModel(
                 realIdx = inlineEpisodeIndex,
                 startAtMs = pos,
             )
-            CastOpenIntent.record(
-                vodId = curVodId,
-                source = curSource,
-                episodeIndex = inlineEpisodeIndex,
-            )
-            exitScreenFullscreen()
+            if (pendingPlayerRoute != null) {
+                CastOpenIntent.record(
+                    vodId = curVodId,
+                    source = curSource,
+                    episodeIndex = inlineEpisodeIndex,
+                )
+                pendingExitFullscreenOnLeave = true
+            }
             return
         }
         PlaybackProbe.note(
@@ -1776,16 +1789,19 @@ class DetailViewModel(
             overrideUrl = s.url,
             overrideHeaders = s.headers,
         )
-        CastOpenIntent.record(
-            vodId = curVodId,
-            source = curSource,
-            episodeIndex = s.episodeIndex,
-        )
-        exitScreenFullscreen()
+        if (pendingPlayerRoute != null) {
+            CastOpenIntent.record(
+                vodId = curVodId,
+                source = curSource,
+                episodeIndex = s.episodeIndex,
+            )
+            pendingExitFullscreenOnLeave = true
+        }
     }
 
     /** 在页面回到前台时恢复内嵌播放位显示，无论当前是否存在活跃会话都会无条件清除 `hidden` 隐藏状态，并按需恢复播放会话。 */
     fun resumeInlineIfPlaying() {
+        consumeDeferredFullscreenExit()
         if (inlineState.hidden) {
             inlineState = inlineState.copy(hidden = false)
             PlaybackProbe.note("inline-hidden-cleared")
@@ -1807,6 +1823,9 @@ class DetailViewModel(
                 "reason=session-not-for-page vod=${s.vodId} source=${s.source}",
             )
             return
+        }
+        if (s.vodId == curVodId && s.source == curSource) {
+            inlineEpisodeIndex = s.episodeIndex
         }
 
         val e = engineHost.peek()
@@ -1841,6 +1860,7 @@ class DetailViewModel(
 
     /** 同步重置内嵌播放器的 UI 显示状态而不立即释放底层引擎，避免页面退出转场期间渲染残留；资源释放由 [releaseInline] 负责。 */
     fun clearInlineUi() {
+        consumeDeferredFullscreenExit()
         inlineState = inlineState.copy(hidden = true)
     }
 

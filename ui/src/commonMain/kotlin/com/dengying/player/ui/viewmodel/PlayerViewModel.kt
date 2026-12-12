@@ -1585,7 +1585,7 @@ class PlayerViewModel(
                 if (!accepted) {
                     onCastFailure(CastUtil.Stage.Link, hasAddress = resolvedUrl.isNotEmpty())
                 } else {
-                    runCatching { engineHost.peek()?.pause() }
+                    runCatching { (engine ?: engineHost.peek())?.pause() }
                     state = state.copy(castMsg = "正在投屏…", castHandshaking = true, isPlaying = false)
                 }
             }
@@ -1639,10 +1639,10 @@ class PlayerViewModel(
         castBasePosMs = 0L
         castBaseAtMs = -1L
         castPausedAtMs = -1L
-        val engine = engineHost.peek()
+        val activeEngine = engine ?: engineHost.peek()
         runCatching {
-            engine?.seekTo(resumeAt)
-            engine?.play()
+            activeEngine?.seekTo(resumeAt)
+            activeEngine?.play()
         }
         state = state.copy(
             castConnected = false,
@@ -1761,11 +1761,37 @@ class PlayerViewModel(
                 state = state.copy(autoNext = store.getAutoNext())
 
                 val s = com.dengying.player.playback.PlaybackSession.currentState()
-                if (s.hasSession && s.url == params.url) {
+                val sameSessionUrl = s.url.isNotEmpty() &&
+                    (s.url == params.url || com.dengying.player.platform.percentDecode(s.url) == params.url)
+                val adoptableStatus =
+                    s.status != com.dengying.player.playback.PlaybackSession.Status.Resolving &&
+                        s.status != com.dengying.player.playback.PlaybackSession.Status.Error
+                if (s.hasSession && sameSessionUrl && adoptableStatus) {
                     PlaybackProbe.note(
                         "player-adopt-session",
                         "pos=${s.curTime} status=${s.status}",
                     )
+                    val sessionEngine = com.dengying.player.playback.PlaybackSession.engineOrNull()
+                    if (sessionEngine != null && sessionEngine !== engine) {
+                        bindEngine(sessionEngine)
+                    }
+                    val eng = engine
+                    val engineMatches = eng != null && eng.currentUrl == s.url
+                    val adoptedTotalTime =
+                        s.totalTime.takeIf { it > 0L }
+                            ?: eng?.takeIf { engineMatches }?.duration?.takeIf { it > 0L }
+                            ?: 0L
+                    val adoptedCurTime =
+                        eng?.takeIf { engineMatches }?.currentPosition?.takeIf { it > 0L }
+                            ?: s.curTime
+                    val adoptedPlaying =
+                        if (engineMatches) eng.isPlaying
+                        else s.status == com.dengying.player.playback.PlaybackSession.Status.Playing
+                    val adoptedPrepared =
+                        adoptedTotalTime > 0L ||
+                            adoptedPlaying ||
+                            s.status == com.dengying.player.playback.PlaybackSession.Status.Playing ||
+                            s.status == com.dengying.player.playback.PlaybackSession.Status.Paused
                     urlReady = true
                     startedUrl = s.url
                     startedHeaders = s.headers
@@ -1774,13 +1800,16 @@ class PlayerViewModel(
                     state = state.copy(
                         title = s.title,
                         curEpIndex = s.episodeIndex,
-                        curTime = s.curTime,
-                        totalTime = s.totalTime,
-                        prepared = true,
+                        curTime = adoptedCurTime,
+                        totalTime = adoptedTotalTime,
+                        prepared = adoptedPrepared,
+                        status = "",
+                        errMsg = "",
                         buffering = s.buffering,
                         isPreview = s.isPreview,
-                        isPlaying = s.status == com.dengying.player.playback.PlaybackSession.Status.Playing,
+                        isPlaying = adoptedPlaying,
                     )
+                    if (adoptedPlaying) progressLoop.start()
                     refreshCastability()
                     return@launch
                 }

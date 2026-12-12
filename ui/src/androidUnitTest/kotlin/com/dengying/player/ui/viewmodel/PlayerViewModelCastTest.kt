@@ -4,6 +4,7 @@ import com.dengying.player.data.net.HlsUtil
 import com.dengying.player.data.source.SourceRepository
 import com.dengying.player.data.store.Store
 import com.dengying.player.domain.playback.CastUtil
+import com.dengying.player.playback.PlaybackSession
 import com.dengying.player.platform.KeyValueStore
 import com.dengying.player.player.PlayerEngine
 import com.dengying.player.player.PlayerEngineHost
@@ -13,11 +14,15 @@ import com.dengying.player.playback.cast.CastDevice
 import com.dengying.player.playback.cast.CastEvent
 import com.dengying.player.playback.cast.CastMedia
 import com.dengying.player.playback.cast.DisconnectCause
+import com.dengying.player.ui.components.shouldShowLoadingOverlay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -45,6 +50,9 @@ class PlayerViewModelCastTest {
 
     @AfterTest
     fun tearDown() {
+        CastOpenIntent.clear()
+        PlaybackSession.stop()
+        PlaybackSession.cancelProgressTickerForTest()
         Dispatchers.resetMain()
     }
 
@@ -386,6 +394,249 @@ class PlayerViewModelCastTest {
         assertTrue(resumed < 3_000L, "基准必须是远端真实起播位置，不能沿用本机标题位置：$resumed")
     }
 
+    @Test
+    fun `接管播放会话进入投屏并取消面板后不残留正在准备加载态`() = runBlocking {
+        val cast = FakeCastController(available = true)
+        val engine = SessionEngine()
+        val host = FakeEngineHost(engine)
+        val repo = SourceRepository()
+        val store = Store(FakeKeyValueStore()).also { it.init() }
+        PlaybackSession.init(host)
+        PlaybackSession.cancelProgressTickerForTest()
+        PlaybackSession.play(
+            repo = repo,
+            rawUrl = URL,
+            title = "测试影片",
+            vodName = "测试影片",
+            vodId = 7L,
+            source = "test-src",
+            vodUri = "",
+            episodeIndex = 0,
+            episodeName = "第1集",
+            preResolved = URL,
+            startAtMs = 65_000L,
+        )
+        engine.emitReady(2_400_000L)
+        engine.emitPlaying()
+        CastOpenIntent.record(vodId = 7L, source = "test-src", episodeIndex = 0)
+
+        val vm = PlayerViewModel(
+            params = PlayerViewModel.PlayerParams(
+                url = URL,
+                title = "测试影片 第1集",
+                vodId = 7L,
+                source = "test-src",
+                vodName = "测试影片",
+                vodPic = "",
+                vodUri = "",
+                lineFrom = "",
+                episodeIndex = 0,
+                episodeName = "第1集",
+                altUrls = emptyList(),
+                epUrls = listOf(URL),
+                epNames = listOf("第1集"),
+                startAtMs = 65_000L,
+            ),
+            repo = repo,
+            store = store,
+            engineHost = host,
+            isDebug = false,
+            castController = cast,
+            probeReachability = { HlsUtil.ReachResult(true, 200, true, 200, "cdn.example") },
+            startOnInit = true,
+            startCastTicker = false,
+        )
+
+        try {
+            assertTrue(
+                withTimeoutOrNull(2_000L) {
+                    while (!vm.state.showCastSheet) delay(10)
+                    true
+                } == true,
+                "应自动弹出投屏设备选择面板",
+            )
+            assertTrue(vm.state.prepared)
+            assertEquals("", vm.state.status, "接管已就绪会话后不得残留默认「正在准备…」文案")
+            assertFalse(vm.state.buffering)
+            assertEquals(2_400_000L, vm.state.totalTime)
+            assertTrue(vm.state.isPlaying)
+
+            vm.dismissCastSheet()
+            assertFalse(vm.state.showCastSheet)
+            assertEquals("", vm.state.status)
+            assertFalse(
+                shouldShowLoadingOverlay(
+                    buffering = vm.state.buffering,
+                    totalTime = vm.state.totalTime,
+                    isPlaying = vm.state.isPlaying,
+                    live = false,
+                    status = vm.state.status,
+                ),
+                "取消投屏面板后不应再显示加载转圈或正在准备提示",
+            )
+        } finally {
+            vm.clearForTest()
+        }
+    }
+
+    @Test
+    fun `接管暂停态会话进入投屏并取消面板后也不显示加载态`() = runBlocking {
+        val cast = FakeCastController(available = true)
+        val engine = SessionEngine()
+        val host = FakeEngineHost(engine)
+        val repo = SourceRepository()
+        val store = Store(FakeKeyValueStore()).also { it.init() }
+        PlaybackSession.init(host)
+        PlaybackSession.cancelProgressTickerForTest()
+        PlaybackSession.play(
+            repo = repo,
+            rawUrl = URL,
+            title = "测试影片",
+            vodName = "测试影片",
+            vodId = 8L,
+            source = "test-src",
+            vodUri = "",
+            episodeIndex = 0,
+            episodeName = "第1集",
+            preResolved = URL,
+            startAtMs = 32_000L,
+        )
+        engine.emitReady(1_800_000L)
+        engine.emitPlaying()
+        PlaybackSession.pause()
+        engine.emitPaused()
+        CastOpenIntent.record(vodId = 8L, source = "test-src", episodeIndex = 0)
+
+        val vm = PlayerViewModel(
+            params = PlayerViewModel.PlayerParams(
+                url = URL,
+                title = "测试影片 第1集",
+                vodId = 8L,
+                source = "test-src",
+                vodName = "测试影片",
+                vodPic = "",
+                vodUri = "",
+                lineFrom = "",
+                episodeIndex = 0,
+                episodeName = "第1集",
+                altUrls = emptyList(),
+                epUrls = listOf(URL),
+                epNames = listOf("第1集"),
+                startAtMs = 32_000L,
+            ),
+            repo = repo,
+            store = store,
+            engineHost = host,
+            isDebug = false,
+            castController = cast,
+            probeReachability = { HlsUtil.ReachResult(true, 200, true, 200, "cdn.example") },
+            startOnInit = true,
+            startCastTicker = false,
+        )
+
+        try {
+            assertTrue(
+                withTimeoutOrNull(2_000L) {
+                    while (!vm.state.showCastSheet) delay(10)
+                    true
+                } == true,
+                "应自动弹出投屏设备选择面板",
+            )
+            assertTrue(vm.state.prepared)
+            assertFalse(vm.state.isPlaying)
+            assertEquals("", vm.state.status)
+
+            vm.dismissCastSheet()
+            assertFalse(vm.state.showCastSheet)
+            assertFalse(
+                shouldShowLoadingOverlay(
+                    buffering = vm.state.buffering,
+                    totalTime = vm.state.totalTime,
+                    isPlaying = vm.state.isPlaying,
+                    live = false,
+                    status = vm.state.status,
+                ),
+            )
+        } finally {
+            vm.clearForTest()
+        }
+    }
+
+    @Test
+    fun `带百分号编码的会话地址在路由二次解码后仍可接管且保留原始地址`() = runBlocking {
+        val rawEncodedUrl = "https://cdn.example.com/a%2Fb.m3u8?sig=1%3D2"
+        val doubleDecodedParamUrl = "https://cdn.example.com/a/b.m3u8?sig=1=2"
+        val cast = FakeCastController(available = true)
+        val engine = SessionEngine()
+        val host = FakeEngineHost(engine)
+        val repo = SourceRepository()
+        val store = Store(FakeKeyValueStore()).also { it.init() }
+        PlaybackSession.init(host)
+        PlaybackSession.cancelProgressTickerForTest()
+        PlaybackSession.play(
+            repo = repo,
+            rawUrl = rawEncodedUrl,
+            title = "测试影片",
+            vodName = "测试影片",
+            vodId = 9L,
+            source = "test-src",
+            vodUri = "",
+            episodeIndex = 0,
+            episodeName = "第1集",
+            preResolved = rawEncodedUrl,
+            startAtMs = 10_000L,
+        )
+        engine.emitReady(1_200_000L)
+        engine.emitPlaying()
+        CastOpenIntent.record(vodId = 9L, source = "test-src", episodeIndex = 0)
+
+        val vm = PlayerViewModel(
+            params = PlayerViewModel.PlayerParams(
+                url = doubleDecodedParamUrl,
+                title = "测试影片 第1集",
+                vodId = 9L,
+                source = "test-src",
+                vodName = "测试影片",
+                vodPic = "",
+                vodUri = "",
+                lineFrom = "",
+                episodeIndex = 0,
+                episodeName = "第1集",
+                altUrls = emptyList(),
+                epUrls = listOf(rawEncodedUrl),
+                epNames = listOf("第1集"),
+                startAtMs = 10_000L,
+            ),
+            repo = repo,
+            store = store,
+            engineHost = host,
+            isDebug = false,
+            castController = cast,
+            probeReachability = { HlsUtil.ReachResult(true, 200, true, 200, "cdn.example") },
+            startOnInit = true,
+            startCastTicker = false,
+        )
+
+        try {
+            assertTrue(
+                withTimeoutOrNull(2_000L) {
+                    while (!vm.state.showCastSheet) delay(10)
+                    true
+                } == true,
+                "应自动弹出投屏设备选择面板",
+            )
+            assertTrue(vm.state.prepared)
+            assertEquals("", vm.state.status)
+
+            cast.emitDevices(listOf(CastDevice(DEVICE_ID, "客厅电视")))
+            vm.onCastDeviceSelected(DEVICE_ID)
+            cast.emit(CastEvent.Connected())
+            assertEquals(rawEncodedUrl, cast.lastMedia?.url, "投屏下发必须保留原始会话地址而非被二次解码破坏的地址")
+        } finally {
+            vm.clearForTest()
+        }
+    }
+
     private fun newVm(cast: FakeCastController, engine: RecordingEngine = RecordingEngine()): PlayerViewModel {
         val vm = PlayerViewModel(
             params = PlayerViewModel.PlayerParams(
@@ -508,6 +759,48 @@ class PlayerViewModelCastTest {
         override fun addListener(listener: PlayerListener) {}
         override fun removeListener(listener: PlayerListener) {}
         override fun viewHandle(): Any? = null
+    }
+
+    /** 维护状态与监听器列表的假引擎，供会话接管测试使用。 */
+    private class SessionEngine : PlayerEngine {
+        private val listeners = mutableListOf<PlayerListener>()
+        override var currentUrl: String? = null
+            private set
+        override var currentPosition: Long = 0L
+            private set
+        override var duration: Long = 0L
+            private set
+        override var isPlaying: Boolean = false
+            private set
+
+        override fun setMedia(url: String, headersJson: String, startPositionMs: Long) {
+            currentUrl = url
+            currentPosition = startPositionMs
+        }
+        override fun play() { isPlaying = true }
+        override fun pause() { isPlaying = false }
+        override fun seekTo(positionMs: Long) { currentPosition = positionMs }
+        override fun setSpeed(speed: Float) {}
+        override fun release() {
+            listeners.clear()
+            currentUrl = null
+        }
+        override fun addListener(listener: PlayerListener) { listeners += listener }
+        override fun removeListener(listener: PlayerListener) { listeners -= listener }
+        override fun viewHandle(): Any? = null
+
+        fun emitReady(durationMs: Long) {
+            duration = durationMs
+            listeners.toList().forEach { it.onReady(durationMs) }
+        }
+        fun emitPlaying() {
+            isPlaying = true
+            listeners.toList().forEach { it.onPlaying() }
+        }
+        fun emitPaused() {
+            isPlaying = false
+            listeners.toList().forEach { it.onPaused() }
+        }
     }
 
     private class FakeEngineHost(private val engine: PlayerEngine) : PlayerEngineHost {
