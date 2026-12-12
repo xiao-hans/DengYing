@@ -1,6 +1,7 @@
 package com.dengying.player.ui.platform
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.remember
 import androidx.lifecycle.Lifecycle
@@ -12,6 +13,7 @@ import platform.AVFAudio.setActive
 import platform.CoreGraphics.CGRectMake
 import platform.MediaPlayer.MPVolumeView
 import platform.UIKit.UIApplication
+import platform.UIKit.UIDevice
 import platform.UIKit.UIInterfaceOrientation
 import platform.UIKit.UIInterfaceOrientationLandscapeLeft
 import platform.UIKit.UIInterfaceOrientationLandscapeRight
@@ -25,6 +27,7 @@ import platform.UIKit.UIView
 import platform.UIKit.UIWindow
 import platform.UIKit.UIWindowScene
 import platform.UIKit.UIWindowSceneGeometryPreferencesIOS
+import platform.UIKit.attemptRotationToDeviceOrientation
 
 /**
  * iOS 端的全屏状态与方向控制实现，通过 `UIWindowScene.requestGeometryUpdateWithPreferences` 配合 [IosOrientationLock.mask] 切换界面方向。
@@ -92,11 +95,13 @@ actual class BrightnessController internal constructor() {
 @Composable
 actual fun rememberBrightnessController(): BrightnessController? = null
 
-/** iOS 端音量控制器，通过驱动系统音量滑块调节音量并返回量化后的实际读回值。 */
+/** iOS 端音量控制器，通过托管隐藏的 [MPVolumeView] 驱动系统音量滑块并在退出组合时移除容器。 */
 @OptIn(ExperimentalForeignApi::class)
 actual class VolumeController internal constructor() {
 
-    private val slider: UISlider? = findSystemVolumeSlider()
+    private var attachment: VolumeSliderAttachment? = attachSystemVolumeSlider()
+
+    private val slider: UISlider? get() = attachment?.slider
 
     actual fun currentFraction(): Float = slider?.value ?: 0.5f
 
@@ -105,10 +110,21 @@ actual class VolumeController internal constructor() {
         s.setValue((base + fraction).coerceIn(0f, 1f), animated = false)
         return s.value
     }
+
+    internal fun dispose() {
+        attachment?.container?.removeFromSuperview()
+        attachment = null
+    }
 }
 
 @Composable
-actual fun rememberVolumeController(): VolumeController? = remember { VolumeController() }
+actual fun rememberVolumeController(): VolumeController? {
+    val controller = remember { VolumeController() }
+    DisposableEffect(controller) {
+        onDispose { controller.dispose() }
+    }
+    return controller
+}
 
 /** Swift 宿主控制器与 `:ui` 模块共享的方向掩码状态，初始锁定为竖屏（`UIInterfaceOrientationMaskPortrait`）。 */
 @OptIn(ExperimentalForeignApi::class)
@@ -123,12 +139,19 @@ object IosOrientationLock {
         applyToActiveScene(newMask)
     }
 
-    /** 通知顶层视图控制器刷新支持的方向掩码，并请求当前活跃 `UIWindowScene` 按 [newMask] 执行转屏；无可用窗口或场景时静默返回。 */
+    /** 通知顶层视图控制器刷新支持的方向掩码，iOS 16+ 请求场景几何更新，iOS 15 回退经典旋转通知。 */
     private fun applyToActiveScene(newMask: UIInterfaceOrientationMask) {
-        val scene = activeScene() ?: return
-        scene.requestGeometryUpdateWithPreferences(
-            UIWindowSceneGeometryPreferencesIOS(newMask),
-        ) { _ -> Unit }
+        val majorVersion = UIDevice.currentDevice.systemVersion
+            .substringBefore('.')
+            .toIntOrNull() ?: 0
+        if (majorVersion >= 16) {
+            val scene = activeScene() ?: return
+            scene.requestGeometryUpdateWithPreferences(
+                UIWindowSceneGeometryPreferencesIOS(newMask),
+            ) { _ -> Unit }
+        } else {
+            UIViewController.attemptRotationToDeviceOrientation()
+        }
     }
 
     /** 沿活跃窗口的 `rootViewController` 向下查找当前正在展示的最顶层 [UIViewController]。 */
@@ -155,9 +178,15 @@ object IosOrientationLock {
     }
 }
 
-/** 在应用窗口层级中查找或读取 [MPVolumeView]，返回其内部用于控制系统音量的 `UISlider`；未找到时返回 `null`。 */
 @OptIn(ExperimentalForeignApi::class)
-private fun findSystemVolumeSlider(): UISlider? {
+private class VolumeSliderAttachment(
+    val container: UIView,
+    val slider: UISlider,
+)
+
+/** 在应用窗口层级挂载托管的隐藏 [MPVolumeView]，返回容器与内部 `UISlider`；未找到滑块时立即移除容器。 */
+@OptIn(ExperimentalForeignApi::class)
+private fun attachSystemVolumeSlider(): VolumeSliderAttachment? {
     val window = UIApplication.sharedApplication.windows
         .filterIsInstance<UIWindow>()
         .firstOrNull { it.isKeyWindow() } ?: return null
@@ -167,7 +196,12 @@ private fun findSystemVolumeSlider(): UISlider? {
     val volumeView = MPVolumeView(frame = container.bounds)
     container.addSubview(volumeView)
     window.addSubview(container)
-    return volumeView.subviews.filterIsInstance<UISlider>().firstOrNull()
+    val slider = volumeView.subviews.filterIsInstance<UISlider>().firstOrNull()
+    if (slider == null) {
+        container.removeFromSuperview()
+        return null
+    }
+    return VolumeSliderAttachment(container = container, slider = slider)
 }
 
 /** 通过读取活跃 `UIWindowScene.interfaceOrientation` 判断当前是否处于横屏方向。 */
