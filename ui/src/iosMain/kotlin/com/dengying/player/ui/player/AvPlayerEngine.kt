@@ -87,7 +87,10 @@ class AvPlayerEngine : PlayerEngine {
             name = AVPlayerItemDidPlayToEndTimeNotification,
             `object` = null,
             queue = NSOperationQueue.mainQueue,
-        ) { _: NSNotification? ->
+        ) { note: NSNotification? ->
+            val current = player.currentItem
+            val finished = note?.`object`
+            if (current == null || finished != current) return@addObserverForName
             PlaybackProbe.note("engine-completed", "")
             listeners.toList().forEach { it.onCompleted() }
         }
@@ -185,6 +188,8 @@ class AvPlayerEngine : PlayerEngine {
 
     override var currentUrl: String? = null
         private set
+
+    override val supportsCustomHeaders: Boolean get() = false
 
     override fun addListener(listener: PlayerListener) {
         if (!listeners.contains(listener)) listeners.add(listener)

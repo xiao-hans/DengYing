@@ -394,6 +394,8 @@ class OhosPlayerEngine : PlayerEngine {
 
     override val currentUrl: String? get() = loadedUrl
 
+    override val supportsCustomHeaders: Boolean get() = false
+
     override fun addListener(listener: PlayerListener) {
         val current = listeners
         if (current.any { it === listener }) return

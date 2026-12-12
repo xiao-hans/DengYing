@@ -289,11 +289,17 @@ class PlayerViewModel(
                 return
             }
 
+            val headerUnsupported =
+                com.dengying.player.playback.PlaybackHeaderPolicy.headersUnsupported(startedHeaders, engine)
             state = state.copy(
                 status = "",
-                errMsg = "播放失败（解码错误或地址失效）",
+                errMsg = if (headerUnsupported) {
+                    com.dengying.player.playback.PlaybackHeaderPolicy.UNSUPPORTED_ERROR
+                } else {
+                    "播放失败（解码错误或地址失效）"
+                },
             )
-            switchLineOnPlaybackError()
+            switchLineOnPlaybackError(headerUnsupported)
         }
 
         override fun onVideoSize(width: Int, height: Int) {
@@ -438,55 +444,6 @@ class PlayerViewModel(
     /** 缓存的变体清单判据（`shouldShowPicker` 每次重组都算一遍没必要） */
     var showQualityEntry: Boolean = false
         private set
-
-    init {
-        state = state.copy(
-            title = params.title,
-            curEpIndex = params.episodeIndex,
-        )
-        val castIntent = CastOpenIntent.take()
-        if (castIntent != null &&
-            castIntent.vodId == params.vodId &&
-            castIntent.source == params.source &&
-            castIntent.episodeIndex == params.episodeIndex
-        ) {
-            pendingAutoCastSheet = true
-        }
-        if (startOnInit) {
-            attachEngine()
-            engineHost.surfaceActive()
-            viewModelScope.launch {
-                state = state.copy(autoNext = store.getAutoNext())
-
-                val s = com.dengying.player.playback.PlaybackSession.currentState()
-                if (s.hasSession && s.url == params.url) {
-                    PlaybackProbe.note(
-                        "player-adopt-session",
-                        "pos=${s.curTime} status=${s.status}",
-                    )
-                    urlReady = true
-                    startedUrl = s.url
-                    startedHeaders = s.headers
-                    resolvedUrl = s.url
-                    resolvedHeaders = s.headers
-                    state = state.copy(
-                        title = s.title,
-                        curEpIndex = s.episodeIndex,
-                        curTime = s.curTime,
-                        totalTime = s.totalTime,
-                        prepared = true,
-                        buffering = s.buffering,
-                        isPreview = s.isPreview,
-                        isPlaying = s.status == com.dengying.player.playback.PlaybackSession.Status.Playing,
-                    )
-                    refreshCastability()
-                    return@launch
-                }
-
-                resolveUrl()
-            }
-        }
-    }
 
     /** 已知主机集合从源清单现算（清单是编译期常量且规模小，缓存反而要处理失效） */
     private fun guardUrl(url: String): UrlGuard.Result =
@@ -743,7 +700,7 @@ class PlayerViewModel(
      * 播放器发生不可恢复错误时触发自动换线。
      * 单次播放会话内最多执行一轮自动换线，换线后仍失败则展示错误提示；手动换集、换档或重试时会重置该限制。
      */
-    private fun switchLineOnPlaybackError() {
+    private fun switchLineOnPlaybackError(headerUnsupported: Boolean = false) {
         if (switchTried) {
             PlaybackProbe.note("switch-already-tried")
             return
@@ -755,7 +712,11 @@ class PlayerViewModel(
             if (!ok) {
                 state = state.copy(
                     status = "",
-                    errMsg = "该线路不可播，候选线路均不可用",
+                    errMsg = if (headerUnsupported) {
+                        com.dengying.player.playback.PlaybackHeaderPolicy.UNSUPPORTED_ERROR
+                    } else {
+                        "该线路不可播，候选线路均不可用"
+                    },
                 )
             }
         }
@@ -783,7 +744,11 @@ class PlayerViewModel(
             if (u.isEmpty() || u == currentUrl) continue
             if (sameSrcToken && cur != null) {
                 val r = repo.resolveSourcePlay(cur, params.vodId, u, params.lineFrom)
-                if (r.url.isNotEmpty()) candidates += r.url
+                if (r.url.isNotEmpty() &&
+                    !com.dengying.player.playback.PlaybackHeaderPolicy.headersUnsupported(r.headers, engine)
+                ) {
+                    candidates += r.url
+                }
             } else {
                 candidates += u
             }
@@ -883,6 +848,11 @@ class PlayerViewModel(
                 if (cleared || resolvedUrl != targetUrl) {
                     PlaybackProbe.note("startEngine-aborted-url-changed", "len=${targetUrl.length}")
                     return@launch
+                }
+                if (com.dengying.player.playback.PlaybackHeaderPolicy.headersUnsupported(targetHeaders, eng)) {
+                    PlaybackProbe.note("player-headers-unsupported", "len=${targetHeaders.length}")
+                    state = state.copy(noticeMsg = com.dengying.player.playback.PlaybackHeaderPolicy.UNSUPPORTED_NOTICE)
+                    clearNoticeLater()
                 }
                 eng.setMedia(targetUrl, targetHeaders, resume)
                 eng.setSpeed(state.speed)
@@ -1713,8 +1683,9 @@ class PlayerViewModel(
     }
 
     /** 仅供 `:ui:jvmTest`：走一次真实的 startEngine 路径（解析链依赖网络，测试不可用）。 */
-    internal fun primeEngineForTest(url: String) {
+    internal fun primeEngineForTest(url: String, headersJson: String = "") {
         resolvedUrl = url
+        resolvedHeaders = headersJson
         urlReady = true
         startEngine()
     }
@@ -1767,5 +1738,55 @@ class PlayerViewModel(
         }
         engineHost.surfaceInactive()
         bindEngine(null)
+    }
+
+    // 置于全部成员属性声明之后：确保 Dispatchers.Main.immediate 下 init 内启动的协程访问不到未初始化字段。
+    init {
+        state = state.copy(
+            title = params.title,
+            curEpIndex = params.episodeIndex,
+        )
+        val castIntent = CastOpenIntent.take()
+        if (castIntent != null &&
+            castIntent.vodId == params.vodId &&
+            castIntent.source == params.source &&
+            castIntent.episodeIndex == params.episodeIndex
+        ) {
+            pendingAutoCastSheet = true
+        }
+        if (startOnInit) {
+            attachEngine()
+            engineHost.surfaceActive()
+            viewModelScope.launch {
+                state = state.copy(autoNext = store.getAutoNext())
+
+                val s = com.dengying.player.playback.PlaybackSession.currentState()
+                if (s.hasSession && s.url == params.url) {
+                    PlaybackProbe.note(
+                        "player-adopt-session",
+                        "pos=${s.curTime} status=${s.status}",
+                    )
+                    urlReady = true
+                    startedUrl = s.url
+                    startedHeaders = s.headers
+                    resolvedUrl = s.url
+                    resolvedHeaders = s.headers
+                    state = state.copy(
+                        title = s.title,
+                        curEpIndex = s.episodeIndex,
+                        curTime = s.curTime,
+                        totalTime = s.totalTime,
+                        prepared = true,
+                        buffering = s.buffering,
+                        isPreview = s.isPreview,
+                        isPlaying = s.status == com.dengying.player.playback.PlaybackSession.Status.Playing,
+                    )
+                    refreshCastability()
+                    return@launch
+                }
+
+                resolveUrl()
+            }
+        }
     }
 }

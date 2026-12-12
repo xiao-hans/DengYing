@@ -195,83 +195,6 @@ class DetailViewModel(
 
     private var homeBridgeRequest: Long? = null
 
-    init {
-        if (live) {
-            com.dengying.player.playback.PlaybackSession.play(
-                repo = repo,
-                rawUrl = liveUrl,
-                title = name,
-                vodName = name,
-                vodId = vodId,
-                source = source,
-                vodUri = "",
-                episodeIndex = 0,
-                episodeName = "",
-                preHeaders = liveHeaders,
-                live = true,
-            )
-            enterScreenFullscreen()
-        } else if (source == DoubanHomeParser.SOURCE_KEY) {
-            loadHomeBridge()
-        } else {
-            loadDetail()
-        }
-        viewModelScope.launch {
-            while (true) {
-                refreshDownloadsNow()
-                delay(1000)
-            }
-        }
-        viewModelScope.launch {
-            com.dengying.player.playback.PlaybackSession.state.collect { s ->
-                if (!s.hasSession) {
-                    if (state.playingEp != -1) state = state.copy(playingEp = -1)
-                    return@collect
-                }
-                com.dengying.player.playback.PlaybackSession.engineOrNull()?.let { live ->
-                    if (inlineSurfaceAttached && live !== inlineEngine) {
-                        bindInlineEngine(live)
-                        PlaybackProbe.note("inline-rebind", "eng=${live.hashCode()}")
-                    }
-                }
-                val playingEp = if (s.vodId == curVodId && s.source == curSource) s.episodeIndex else -1
-                if (state.playingEp != playingEp) state = state.copy(playingEp = playingEp)
-                if (!DiscoverPlaybackRules.shouldActivateInlineSession(
-                        sessionBelongsToPage = playingEp >= 0,
-                        adoptedFromDiscovery = adoptedFromDiscovery,
-                        displayEngineActive = displayEngineActive,
-                    )
-                ) {
-                    return@collect
-                }
-                inlineState =
-                    inlineState.copy(
-                        active = true,
-                        title = if (playingEp >= 0) s.title else inlineState.title,
-                        episodeName = if (playingEp >= 0) s.episodeName else inlineState.episodeName,
-                        episodeIndex = if (playingEp >= 0) s.episodeIndex else inlineState.episodeIndex,
-                        live = if (playingEp >= 0) s.live else inlineState.live,
-                        resolving = playingEp >= 0 && s.status == com.dengying.player.playback.PlaybackSession.Status.Resolving,
-                        isPlaying = playingEp >= 0 && s.status == com.dengying.player.playback.PlaybackSession.Status.Playing,
-                        curTime = if (playingEp >= 0) s.curTime else inlineState.curTime,
-                        totalTime = if (playingEp >= 0) s.totalTime else inlineState.totalTime,
-                        buffering = playingEp >= 0 && s.buffering,
-                        status =
-                            if (playingEp >= 0) {
-                                when (s.status) {
-                                    com.dengying.player.playback.PlaybackSession.Status.Resolving -> "正在解析播放地址…"
-                                    com.dengying.player.playback.PlaybackSession.Status.Buffering -> "正在缓冲…"
-                                    else -> ""
-                                }
-                            } else {
-                                ""
-                            },
-                        errMsg = if (playingEp >= 0) s.errMsg else "",
-                    )
-            }
-        }
-    }
-
     /** 为仅有元信息的首页条目跨源匹配同名可播片源，命中后原地切源并加载详情。 */
     private fun loadHomeBridge() {
         PlaybackProbe.note("detail-home-bridge", "start")
@@ -1240,6 +1163,9 @@ class DetailViewModel(
      *
      * 不使用 [resolveForInline] 的跨源兜底策略，确保下载记录的源、视频 ID 与集号与当前详情页严格一致。
      */
+    /** 仅测试注入：替换下载链接解析逻辑，验证下载解析期间换源不串味。 */
+    internal var resolveDownloadForTest: (suspend (source: String, vodId: Long, raw: String) -> Pair<String, String>?)? = null
+
     fun downloadEpisode(realIdx: Int) {
         val item = state.item ?: return
         val eps = currentEps()
@@ -1248,7 +1174,9 @@ class DetailViewModel(
             state = state.copy(downloadMsg = "当前平台暂不支持离线下载")
             return
         }
-        val existing = DownloadCenter.itemFor(curSource, curVodId, realIdx)
+        val targetSource = curSource
+        val targetVodId = curVodId
+        val existing = DownloadCenter.itemFor(targetSource, targetVodId, realIdx)
         if (existing?.status == DownloadCenter.Status.DONE) {
             state = state.copy(downloadMsg = "该集已下载，可在「我的下载」离线播放")
             return
@@ -1275,22 +1203,28 @@ class DetailViewModel(
         val vodPic = item.vod_pic
         PlaybackProbe.note(
             "download-resolve",
-            "src=$curSource idx=$realIdx urlLen=${ep.url.length} " +
+            "src=$targetSource idx=$realIdx urlLen=${ep.url.length} " +
                 "hasScheme=${ep.url.contains("://")}",
         )
         state = state.copy(downloadMsg = "正在解析下载地址…")
         viewModelScope.launch {
-            val resolved = runCatching { resolveDownloadUrl(ep.url) }.getOrNull()
+            val resolved =
+                runCatching {
+                    resolveDownloadForTest?.invoke(targetSource, targetVodId, ep.url)
+                        ?: resolveDownloadUrl(targetSource, targetVodId, ep.url)
+                }.getOrNull()
             PlaybackProbe.note("download-resolve-out", "ok=${resolved != null}")
             if (resolved == null) {
-                state = state.copy(downloadMsg = "地址解析失败，换源或稍后再试")
+                if (curSource == targetSource && curVodId == targetVodId) {
+                    state = state.copy(downloadMsg = "地址解析失败，换源或稍后再试")
+                }
                 return@launch
             }
             val ok =
                 DownloadCenter.enqueue(
                     DownloadCenter.Request(
-                        vodId = curVodId,
-                        source = curSource,
+                        vodId = targetVodId,
+                        source = targetSource,
                         vodName = vodName,
                         vodPic = vodPic,
                         episodeIndex = realIdx,
@@ -1300,16 +1234,22 @@ class DetailViewModel(
                         rawEpisodeUrl = ep.url,
                     ),
                 )
-            state =
-                state.copy(
-                    downloadMsg = if (ok) "已加入下载，可在「我的下载」查看" else "加入下载失败，请重试",
-                )
+            if (curSource == targetSource && curVodId == targetVodId) {
+                state =
+                    state.copy(
+                        downloadMsg = if (ok) "已加入下载，可在「我的下载」查看" else "加入下载失败，请重试",
+                    )
+            }
             refreshDownloadsNow()
         }
     }
 
-    private suspend fun resolveDownloadUrl(raw: String): Pair<String, String>? {
-        val src = CmsSources.byKey(curSource) ?: return null
+    private suspend fun resolveDownloadUrl(
+        targetSource: String,
+        targetVodId: Long,
+        raw: String,
+    ): Pair<String, String>? {
+        val src = CmsSources.byKey(targetSource) ?: return null
         PlaybackProbe.note(
             "download-resolve-step",
             "token=${capsOf(src).token} rawLen=${raw.length} hasScheme=${raw.contains("://")}",
@@ -1317,7 +1257,7 @@ class DetailViewModel(
         var url = raw
         var headers = ""
         if (capsOf(src).token) {
-            val r = repo.resolveSourcePlay(src, curVodId, raw, "")
+            val r = repo.resolveSourcePlay(src, targetVodId, raw, "")
             if (r.url.isNotEmpty()) {
                 url = r.url
                 headers = r.headers
@@ -2098,6 +2038,85 @@ class DetailViewModel(
                 "history-save",
                 "vod=$vodId source=$source ep=$epIndex pos=$pos result=${if (ok) "ok" else "fail"} via=detail-onCleared",
             )
+        }
+    }
+
+    // 置于全部成员属性声明之后：Android Main.immediate 下 init 会同步触发协程到 maybeAutoPickBestSource 等方法，
+    // 防止在类其余字段尚未初始化时访问到 null 引用。
+    init {
+        if (live) {
+            com.dengying.player.playback.PlaybackSession.play(
+                repo = repo,
+                rawUrl = liveUrl,
+                title = name,
+                vodName = name,
+                vodId = vodId,
+                source = source,
+                vodUri = "",
+                episodeIndex = 0,
+                episodeName = "",
+                preHeaders = liveHeaders,
+                live = true,
+            )
+            enterScreenFullscreen()
+        } else if (source == DoubanHomeParser.SOURCE_KEY) {
+            loadHomeBridge()
+        } else {
+            loadDetail()
+        }
+        viewModelScope.launch {
+            while (true) {
+                refreshDownloadsNow()
+                delay(1000)
+            }
+        }
+        viewModelScope.launch {
+            com.dengying.player.playback.PlaybackSession.state.collect { s ->
+                if (!s.hasSession) {
+                    if (state.playingEp != -1) state = state.copy(playingEp = -1)
+                    return@collect
+                }
+                com.dengying.player.playback.PlaybackSession.engineOrNull()?.let { live ->
+                    if (inlineSurfaceAttached && live !== inlineEngine) {
+                        bindInlineEngine(live)
+                        PlaybackProbe.note("inline-rebind", "eng=${live.hashCode()}")
+                    }
+                }
+                val playingEp = if (s.vodId == curVodId && s.source == curSource) s.episodeIndex else -1
+                if (state.playingEp != playingEp) state = state.copy(playingEp = playingEp)
+                if (!DiscoverPlaybackRules.shouldActivateInlineSession(
+                        sessionBelongsToPage = playingEp >= 0,
+                        adoptedFromDiscovery = adoptedFromDiscovery,
+                        displayEngineActive = displayEngineActive,
+                    )
+                ) {
+                    return@collect
+                }
+                inlineState =
+                    inlineState.copy(
+                        active = true,
+                        title = if (playingEp >= 0) s.title else inlineState.title,
+                        episodeName = if (playingEp >= 0) s.episodeName else inlineState.episodeName,
+                        episodeIndex = if (playingEp >= 0) s.episodeIndex else inlineState.episodeIndex,
+                        live = if (playingEp >= 0) s.live else inlineState.live,
+                        resolving = playingEp >= 0 && s.status == com.dengying.player.playback.PlaybackSession.Status.Resolving,
+                        isPlaying = playingEp >= 0 && s.status == com.dengying.player.playback.PlaybackSession.Status.Playing,
+                        curTime = if (playingEp >= 0) s.curTime else inlineState.curTime,
+                        totalTime = if (playingEp >= 0) s.totalTime else inlineState.totalTime,
+                        buffering = playingEp >= 0 && s.buffering,
+                        status =
+                            if (playingEp >= 0) {
+                                when (s.status) {
+                                    com.dengying.player.playback.PlaybackSession.Status.Resolving -> "正在解析播放地址…"
+                                    com.dengying.player.playback.PlaybackSession.Status.Buffering -> "正在缓冲…"
+                                    else -> ""
+                                }
+                            } else {
+                                ""
+                            },
+                        errMsg = if (playingEp >= 0) s.errMsg else "",
+                    )
+            }
         }
     }
 }

@@ -87,6 +87,15 @@ interface PlayerEngine {
      */
     val currentUrl: String?
 
+    /**
+     * 当前播放引擎是否支持在媒体请求中注入自定义 HTTP 请求头。
+     *
+     * Android（Media3）支持；鸿蒙 `OH_AVPlayer`（API 17-20 无 `SetMediaSource`）与 iOS `AVPlayer`（无公开自定义头 API）覆写为 `false`，
+     * 供会话与界面层对依赖请求头的线路做显式降级与换源提示（RISK-04）。
+     */
+    val supportsCustomHeaders: Boolean
+        get() = true
+
     /** 注册状态回调；`release` 会一并清空 */
     fun addListener(listener: PlayerListener)
 

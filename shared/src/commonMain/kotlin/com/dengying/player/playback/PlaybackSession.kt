@@ -337,6 +337,9 @@ object PlaybackSession {
                         )
                     lastSetUrl = url
                     failedUrl = ""
+                    if (PlaybackHeaderPolicy.headersUnsupported(headers, eng)) {
+                        PlaybackProbe.note("session-headers-unsupported", "len=${headers.length}")
+                    }
                     eng.setMedia(url, headers, safeStartAtMs, live)
                 } else {
                     PlaybackProbe.note(
@@ -690,10 +693,16 @@ object PlaybackSession {
                     if (ignoreStaleCallback()) return
                     PlaybackProbe.note("session-error", "kind=$kind code=$code")
                     failedUrl = _state.value.url
+                    val headerUnsupported = PlaybackHeaderPolicy.headersUnsupported(_state.value.headers, engine)
                     _state.value =
                         _state.value.copy(
                             status = Status.Error,
-                            errMsg = "播放失败（解码错误或地址失效）",
+                            errMsg =
+                                if (headerUnsupported) {
+                                    PlaybackHeaderPolicy.UNSUPPORTED_ERROR
+                                } else {
+                                    "播放失败（解码错误或地址失效）"
+                                },
                             buffering = false,
                         )
                 }
@@ -724,6 +733,26 @@ class PlayChainResult(
     val headers: String,
     val previewOnly: Boolean,
 )
+
+/**
+ * 跨平台播放请求头支持策略与降级文案（RISK-04）。
+ *
+ * 统一识别非空有效自定义请求头，并在不支持自定义请求头的引擎（鸿蒙 API 17-20 / iOS 公开 API）上给出明确换源提示。
+ */
+object PlaybackHeaderPolicy {
+    const val UNSUPPORTED_NOTICE = "当前平台暂不支持自定义请求头，若无法播放请换源"
+    const val UNSUPPORTED_ERROR = "当前平台暂不支持带自定义请求头的线路，请换源重试"
+
+    fun hasCustomHeaders(headersJson: String): Boolean {
+        val trimmed = headersJson.trim()
+        if (trimmed.isEmpty() || trimmed == "{}") return false
+        val obj = com.dengying.player.data.json.JsonX.parseObject(trimmed) ?: return false
+        return com.dengying.player.data.json.JsonX.keys(obj).isNotEmpty()
+    }
+
+    fun headersUnsupported(headersJson: String, engine: PlayerEngine?): Boolean =
+        engine != null && !engine.supportsCustomHeaders && hasCustomHeaders(headersJson)
+}
 
 /**
  * 并发探测跨源同名候选资源以获取全片直链，返回最先成功的有效结果。
