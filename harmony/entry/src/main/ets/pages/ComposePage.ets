@@ -9,19 +9,51 @@ const TAG = 'DY/Compose';
 @Component
 struct ComposePage {
   private controller: ArkUIViewController | undefined = undefined;
+  @StorageLink('dy_app_init_ok') appInitOk: boolean = false;
+  @StorageProp('dy_files_dir') filesDir: string = '';
+  @State controllerReady: boolean = false;
   @State errorMessage: string = '';
   private surfaceController: XComponentController = new XComponentController();
   private surfaceId: string = '';
 
-  aboutToAppear(): void {
+  private initController(): void {
+    if (!this.appInitOk) {
+      this.controller = undefined;
+      this.controllerReady = false;
+      this.errorMessage = '应用核心模块初始化失败，请重试';
+      hilog.error(DOMAIN, TAG, '%{public}s', 'skip MainArkUIViewController: appInit failed');
+      return;
+    }
     try {
       this.controller = dengying.MainArkUIViewController();
+      this.controllerReady = this.controller !== undefined;
+      this.errorMessage = this.controllerReady ? '' : '渲染控制器创建失败，请重试';
       hilog.warn(DOMAIN, TAG, 'controller created %{public}s',
-        this.controller === undefined ? 'null' : 'ok');
+        this.controllerReady ? 'ok' : 'null');
     } catch (e) {
+      this.controller = undefined;
+      this.controllerReady = false;
       this.errorMessage = JSON.stringify(e);
       hilog.error(DOMAIN, TAG, 'controller create failed: %{public}s', this.errorMessage);
     }
+  }
+
+  private retryInit(): void {
+    try {
+      const code = dengying.appInit(this.filesDir);
+      this.appInitOk = code === 1;
+      hilog.warn(DOMAIN, TAG, 'retry appInit code=%{public}d', code);
+    } catch (e) {
+      this.appInitOk = false;
+      this.errorMessage = JSON.stringify(e);
+      hilog.error(DOMAIN, TAG, 'retry appInit failed: %{public}s', this.errorMessage);
+      return;
+    }
+    this.initController();
+  }
+
+  aboutToAppear(): void {
+    this.initController();
   }
 
   build(): void {
@@ -54,7 +86,7 @@ struct ComposePage {
         .height('100%')
 
       Column() {
-        if (this.controller !== undefined) {
+        if (this.appInitOk && this.controllerReady && this.controller !== undefined) {
           Compose({
             pageId: 'Compose_0',
             controller: this.controller,
@@ -71,9 +103,22 @@ struct ComposePage {
             }
           })
         } else {
-          Text(this.errorMessage === '' ? 'controller pending' : this.errorMessage)
-            .fontSize(16)
-            .fontColor(Color.Red)
+          Column({ space: 16 }) {
+            Text(this.errorMessage === '' ? '正在初始化…' : this.errorMessage)
+              .fontSize(16)
+              .fontColor(Color.White)
+              .textAlign(TextAlign.Center)
+            Button('重试初始化')
+              .onClick(() => {
+                this.retryInit();
+              })
+          }
+          .width('100%')
+          .height('100%')
+          .padding(24)
+          .justifyContent(FlexAlign.Center)
+          .alignItems(HorizontalAlign.Center)
+          .backgroundColor('#121212')
         }
       }
       .width('100%')

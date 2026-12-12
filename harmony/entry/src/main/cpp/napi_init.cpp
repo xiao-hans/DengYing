@@ -460,6 +460,8 @@ napi_value RegisterHttpExecutor(napi_env env, napi_callback_info info) {
 }
 
 using HttpCompleteFn = void (*)(int64_t, int32_t, int32_t, char*, int32_t, char*, int32_t);
+using HttpStreamChunkFn = int32_t (*)(int64_t, char*, int32_t);
+using HttpStreamEndFn = void (*)(int64_t, int32_t, char*, int32_t);
 
 HttpCompleteFn ResolveHttpComplete() {
   static HttpCompleteFn cached = [] {
@@ -468,6 +470,66 @@ HttpCompleteFn ResolveHttpComplete() {
         handle ? dlsym(handle, "dengy_http_complete") : nullptr);
   }();
   return cached;
+}
+
+HttpStreamChunkFn ResolveHttpStreamChunk() {
+  static HttpStreamChunkFn cached = [] {
+    void* handle = dlopen("libdengyui.so", RTLD_NOW | RTLD_GLOBAL);
+    return reinterpret_cast<HttpStreamChunkFn>(
+        handle ? dlsym(handle, "dengy_http_stream_chunk") : nullptr);
+  }();
+  return cached;
+}
+
+HttpStreamEndFn ResolveHttpStreamEnd() {
+  static HttpStreamEndFn cached = [] {
+    void* handle = dlopen("libdengyui.so", RTLD_NOW | RTLD_GLOBAL);
+    return reinterpret_cast<HttpStreamEndFn>(
+        handle ? dlsym(handle, "dengy_http_stream_end") : nullptr);
+  }();
+  return cached;
+}
+
+napi_value SubmitHttpStreamChunk(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value args[2] = {nullptr, nullptr};
+  napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+
+  double id_num = 0;
+  napi_get_value_double(env, args[0], &id_num);
+  void* data = nullptr;
+  size_t len = 0;
+  int32_t cont = 0;
+  if (argc >= 2 && args[1] != nullptr &&
+      napi_get_arraybuffer_info(env, args[1], &data, &len) == napi_ok) {
+    auto fn = ResolveHttpStreamChunk();
+    if (fn != nullptr) {
+      cont = fn(static_cast<int64_t>(id_num), static_cast<char*>(data),
+                static_cast<int32_t>(len));
+    }
+  }
+  napi_value out = nullptr;
+  napi_create_int32(env, cont, &out);
+  return out;
+}
+
+napi_value SubmitHttpStreamEnd(napi_env env, napi_callback_info info) {
+  size_t argc = 3;
+  napi_value args[3] = {nullptr, nullptr, nullptr};
+  napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+
+  double id_num = 0;
+  int32_t status = 0;
+  napi_get_value_double(env, args[0], &id_num);
+  napi_get_value_int32(env, args[1], &status);
+  std::string headers = (argc >= 3 && args[2] != nullptr) ? ReadString(env, args[2]) : std::string();
+
+  auto fn = ResolveHttpStreamEnd();
+  if (fn != nullptr) {
+    fn(static_cast<int64_t>(id_num), status, headers.data(),
+       static_cast<int32_t>(headers.size()));
+  }
+  return nullptr;
 }
 
 napi_value SubmitHttpResult(napi_env env, napi_callback_info info) {
@@ -877,6 +939,10 @@ napi_value Init(napi_env env, napi_value exports) {
        nullptr, napi_default, nullptr},
       {"submitHttpResult", nullptr, SubmitHttpResult, nullptr, nullptr, nullptr,
        napi_default, nullptr},
+      {"submitHttpStreamChunk", nullptr, SubmitHttpStreamChunk, nullptr, nullptr,
+       nullptr, napi_default, nullptr},
+      {"submitHttpStreamEnd", nullptr, SubmitHttpStreamEnd, nullptr, nullptr,
+       nullptr, napi_default, nullptr},
       {"startHttpTest", nullptr, StartHttpTest, nullptr, nullptr, nullptr,
        napi_default, nullptr},
       {"httpTestRunning", nullptr, HttpTestRunning, nullptr, nullptr, nullptr,

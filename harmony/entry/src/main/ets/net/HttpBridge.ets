@@ -53,14 +53,74 @@ function encodeResponseHeaders(header: Object | undefined | null): string {
   return lines.join('\n');
 }
 
+const STREAM_BINARY_FALLBACK_MAX_LIMIT = 20 * 1024 * 1024;
+
+async function runStreamRequest(
+  id: number,
+  method: http.RequestMethod,
+  url: string,
+  headers: Record<string, string>,
+  connectMs: number,
+  readMs: number,
+  bodyB64: string
+): Promise<void> {
+  const options: http.HttpRequestOptions = {
+    method: method,
+    header: headers,
+    connectTimeout: connectMs,
+    readTimeout: readMs,
+  };
+  if (bodyB64.length > 0) {
+    options.extraData = decodeBase64(bodyB64);
+  }
+
+  const client = http.createHttp();
+  let responseHeaders = '';
+  let aborted = false;
+  let finalStatus = 0;
+  try {
+    client.on('headersReceive', (header: Object) => {
+      responseHeaders = encodeResponseHeaders(header);
+    });
+    client.on('dataReceive', (chunk: ArrayBuffer) => {
+      if (aborted) {
+        return;
+      }
+      const cont = dengying.submitHttpStreamChunk(id, chunk);
+      if (cont === 0) {
+        aborted = true;
+        client.destroy();
+      }
+    });
+    finalStatus = await client.requestInStream(url, options);
+  } catch (err) {
+    hilog.error(DOMAIN, TAG, 'stream request failed: %{public}s', JSON.stringify(err));
+    finalStatus = 0;
+  } finally {
+    try {
+      client.off('headersReceive');
+      client.off('dataReceive');
+    } catch (_ignored) {
+    }
+    client.destroy();
+    try {
+      dengying.submitHttpStreamEnd(id, aborted ? 0 : finalStatus, responseHeaders);
+    } catch (inner) {
+      hilog.error(DOMAIN, TAG, 'submitHttpStreamEnd failed: %{public}s', JSON.stringify(inner));
+    }
+  }
+}
+
 async function runRequest(jsonText: string): Promise<void> {
   hilog.info(DOMAIN, TAG, 'runRequest: %{public}s', jsonText.substring(0, 120));
   let id = 0;
   let binary = false;
+  let stream = false;
   try {
     const req = JSON.parse(jsonText) as Record<string, Object>;
     id = Number(req['id']);
     binary = Boolean(req['binary']);
+    stream = Boolean(req['stream']);
     const method = String(req['method']) as http.RequestMethod;
     const url = String(req['url']);
     const connectMs = Number(req['connectMs']);
@@ -68,12 +128,18 @@ async function runRequest(jsonText: string): Promise<void> {
     const headers = req['headers'] as Record<string, string>;
     const bodyB64 = req['body'] ? String(req['body']) : '';
 
+    if (stream) {
+      await runStreamRequest(id, method, url, headers, connectMs, readMs, bodyB64);
+      return;
+    }
+
     const options: http.HttpRequestOptions = {
       method: method,
       header: headers,
       connectTimeout: connectMs,
       readTimeout: readMs,
       expectDataType: binary ? http.HttpDataType.ARRAY_BUFFER : http.HttpDataType.STRING,
+      maxLimit: binary ? STREAM_BINARY_FALLBACK_MAX_LIMIT : undefined,
     };
     if (bodyB64.length > 0) {
       options.extraData = decodeBase64(bodyB64);
@@ -91,7 +157,11 @@ async function runRequest(jsonText: string): Promise<void> {
   } catch (err) {
     hilog.error(DOMAIN, TAG, 'request failed: %{public}s', JSON.stringify(err));
     try {
-      dengying.submitHttpResult(id, 0, binary ? 1 : 0, '', '');
+      if (stream) {
+        dengying.submitHttpStreamEnd(id, 0, '');
+      } else {
+        dengying.submitHttpResult(id, 0, binary ? 1 : 0, '', '');
+      }
     } catch (inner) {
       hilog.error(DOMAIN, TAG, 'submitHttpResult failed: %{public}s', JSON.stringify(inner));
     }

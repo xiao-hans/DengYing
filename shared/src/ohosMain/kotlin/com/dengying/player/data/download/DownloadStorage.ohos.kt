@@ -49,6 +49,13 @@ actual object DownloadStorage {
 
     actual fun isReady(): Boolean = !root.isNullOrEmpty()
 
+    /** 返回沙盒内流式下载临时文件路径，供 `HttpTransport.ohos` 落盘中转分块数据。 */
+    internal fun tempStreamPath(id: Long): String? {
+        val base = root ?: return null
+        ensureDir(base)
+        return "$base/.stream_$id.tmp"
+    }
+
     private fun pathOf(relPath: String): String? {
         val base = root ?: return null
         val rel = relPath.replace('\\', '/')
