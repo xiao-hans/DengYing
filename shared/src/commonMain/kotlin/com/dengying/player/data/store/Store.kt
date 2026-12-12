@@ -84,6 +84,9 @@ class Store(private val store: KeyValueStore) {
     /** 串行化播放历史的读写与清空事务，保证异步 [saveHistory]、同步 [saveHistoryBlocking] 与 [clearHistory] 共享同一临界区。 */
     private val historyLock = PlatformLock()
 
+    /** 串行化收藏列表的读写与 [toggleFavorite] 检查-写入原子事务。 */
+    private val favoriteLock = PlatformLock()
+
     private fun markNewer(key: String) {
         newerLock.withLock { newerKeys.add(key) }
     }
@@ -161,22 +164,25 @@ class Store(private val store: KeyValueStore) {
     suspend fun getFavorites(): List<FavoriteItem> {
         if (!ensure()) return emptyList()
         return withContext(ioDispatcher) {
-            readList(KEY_FAV) { arr ->
-                (0 until JsonX.len(arr)).mapNotNull { i ->
-                    JsonX.optObjectAt(arr, i)?.let { o ->
-                        FavoriteItem(
-                            vod_id = JsonX.long(o, "vod_id", 0L),
-                            vod_name = JsonX.str(o, "vod_name", ""),
-                            vod_pic = JsonX.str(o, "vod_pic", ""),
-                            source = JsonX.str(o, "source", ""),
-                            addTime = JsonX.long(o, "addTime", 0L),
-                            vod_uri = JsonX.str(o, "vod_uri", ""),
-                        )
-                    }
+            favoriteLock.withLock { readFavoritesLocked() }
+        }
+    }
+
+    private fun readFavoritesLocked(): List<FavoriteItem> =
+        readList(KEY_FAV) { arr ->
+            (0 until JsonX.len(arr)).mapNotNull { i ->
+                JsonX.optObjectAt(arr, i)?.let { o ->
+                    FavoriteItem(
+                        vod_id = JsonX.long(o, "vod_id", 0L),
+                        vod_name = JsonX.str(o, "vod_name", ""),
+                        vod_pic = JsonX.str(o, "vod_pic", ""),
+                        source = JsonX.str(o, "source", ""),
+                        addTime = JsonX.long(o, "addTime", 0L),
+                        vod_uri = JsonX.str(o, "vod_uri", ""),
+                    )
                 }
             }
         }
-    }
 
     suspend fun isFavorite(vodId: Long, source: String): Boolean =
         getFavorites().any { it.vod_id == vodId && it.source == source }
@@ -192,19 +198,23 @@ class Store(private val store: KeyValueStore) {
             return false
         }
         return withContext(ioDispatcher) {
-            try {
-                val list = getFavorites().toMutableList()
-                if (list.any { it.vod_id == item.vod_id && it.source == item.source }) return@withContext true
-                list.add(0, item)
-                val pruned = FavoritePrune.pruneFavorites(
-                    list.map { FavoritePruneEntry(it.vod_id, it.source, it.addTime, it) }
-                )
-                lastFavoriteDrop = pruned.dropped
-                writeList(KEY_FAV, favoritesJson(pruned.kept.map { it.item }), "addFavorite")
-            } catch (e: Exception) {
-                warnWrite("addFavorite", e)
-                false
-            }
+            favoriteLock.withLock { addFavoriteLocked(item) }
+        }
+    }
+
+    private fun addFavoriteLocked(item: FavoriteItem): Boolean {
+        return try {
+            val list = readFavoritesLocked().toMutableList()
+            if (list.any { it.vod_id == item.vod_id && it.source == item.source }) return true
+            list.add(0, item)
+            val pruned = FavoritePrune.pruneFavorites(
+                list.map { FavoritePruneEntry(it.vod_id, it.source, it.addTime, it) }
+            )
+            lastFavoriteDrop = pruned.dropped
+            writeList(KEY_FAV, favoritesJson(pruned.kept.map { it.item }), "addFavorite")
+        } catch (e: Exception) {
+            warnWrite("addFavorite", e)
+            false
         }
     }
 
@@ -219,13 +229,17 @@ class Store(private val store: KeyValueStore) {
             return false
         }
         return withContext(ioDispatcher) {
-            try {
-                val next = getFavorites().filterNot { it.vod_id == vodId && it.source == source }
-                writeList(KEY_FAV, favoritesJson(next), "removeFavorite")
-            } catch (e: Exception) {
-                warnWrite("removeFavorite", e)
-                false
-            }
+            favoriteLock.withLock { removeFavoriteLocked(vodId, source) }
+        }
+    }
+
+    private fun removeFavoriteLocked(vodId: Long, source: String): Boolean {
+        return try {
+            val next = readFavoritesLocked().filterNot { it.vod_id == vodId && it.source == source }
+            writeList(KEY_FAV, favoritesJson(next), "removeFavorite")
+        } catch (e: Exception) {
+            warnWrite("removeFavorite", e)
+            false
         }
     }
 
@@ -237,10 +251,19 @@ class Store(private val store: KeyValueStore) {
      * @return 是否已成功落盘
      */
     suspend fun toggleFavorite(item: FavoriteItem): Boolean {
-        return if (isFavorite(item.vod_id, item.source)) {
-            removeFavorite(item.vod_id, item.source)
-        } else {
-            addFavorite(item)
+        if (!ensure()) {
+            warnWrite("toggleFavorite")
+            return false
+        }
+        return withContext(ioDispatcher) {
+            favoriteLock.withLock {
+                val exists = readFavoritesLocked().any { it.vod_id == item.vod_id && it.source == item.source }
+                if (exists) {
+                    removeFavoriteLocked(item.vod_id, item.source)
+                } else {
+                    addFavoriteLocked(item)
+                }
+            }
         }
     }
 
