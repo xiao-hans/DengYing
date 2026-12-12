@@ -12,6 +12,8 @@ export default class EntryAbility extends UIAbility {
     this.context.getApplicationContext().setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
     registerHttpExecutor();
     const code = dengying.appInit(this.context.filesDir);
+    AppStorage.setOrCreate<boolean>('dy_app_init_ok', code === 1);
+    AppStorage.setOrCreate<string>('dy_files_dir', this.context.filesDir);
     hilog.info(DOMAIN, 'DengYing', 'appInit code=%{public}d dir=%{public}s', code, this.context.filesDir);
     try {
       const info = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_APPLICATION);

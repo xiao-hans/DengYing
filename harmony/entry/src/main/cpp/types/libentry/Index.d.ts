@@ -13,6 +13,8 @@ declare const dengying: {
   ofRaw(title: string, yearText: string): string;
   registerHttpExecutor(executor: (json: string) => void): void;
   submitHttpResult(id: number, status: number, binary: number, payloadBase64: string, headersText?: string): void;
+  submitHttpStreamChunk(id: number, chunk: ArrayBuffer): number;
+  submitHttpStreamEnd(id: number, status: number, headersText?: string): void;
   startHttpTest(url: string): number;
   httpTestRunning(): number;
   httpTestResult(): string | null;

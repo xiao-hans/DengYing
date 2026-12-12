@@ -1,5 +1,6 @@
 package com.dengying.player.data.net
 
+import com.dengying.player.data.download.DownloadStorage
 import com.dengying.player.platform.PlatformLock
 import kotlin.experimental.ExperimentalNativeApi
 import kotlin.io.encoding.Base64
@@ -8,16 +9,34 @@ import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.CFunction
 import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.ExperimentalForeignApi
+import kotlinx.cinterop.allocArray
+import kotlinx.cinterop.convert
 import kotlinx.cinterop.cstr
+import kotlinx.cinterop.get
 import kotlinx.cinterop.invoke
 import kotlinx.cinterop.memScoped
+import kotlinx.cinterop.plus
 import kotlinx.cinterop.ptr
 import kotlinx.cinterop.toKString
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
+import platform.posix.EINTR
+import platform.posix.O_CREAT
+import platform.posix.O_RDONLY
+import platform.posix.O_TRUNC
+import platform.posix.O_WRONLY
 import platform.posix.RTLD_NOLOAD
+import platform.posix.close
 import platform.posix.dlopen
 import platform.posix.dlsym
+import platform.posix.errno
+import platform.posix.open
+import platform.posix.read
+import platform.posix.remove
+import platform.posix.write
+import kotlin.coroutines.coroutineContext
 import kotlin.coroutines.resume
 
 /**
@@ -34,7 +53,22 @@ actual object HttpTransport {
         val binary: Boolean,
     )
 
+    private class StreamResult(
+        val status: Int,
+        val headers: Map<String, String>,
+        val writeFailed: Boolean,
+    )
+
+    private class StreamSlot(
+        val tmpPath: String,
+        var fd: Int,
+        val resumeWith: (StreamResult) -> Unit,
+        var aborted: Boolean = false,
+        var writeFailed: Boolean = false,
+    )
+
     private val pending = HashMap<Long, Slot>()
+    private val streamPending = HashMap<Long, StreamSlot>()
     private val pendingLock = PlatformLock()
     private var nextId = 1L
 
@@ -176,6 +210,7 @@ actual object HttpTransport {
         connectMs: Int,
         readMs: Int,
         binary: Boolean,
+        stream: Boolean = false,
     ): String = buildString {
         append("{\"id\":").append(id)
         append(",\"method\":\"").append(jsonEscape(method)).append('"')
@@ -192,6 +227,7 @@ actual object HttpTransport {
         append(",\"connectMs\":").append(connectMs)
         append(",\"readMs\":").append(readMs)
         append(",\"binary\":").append(if (binary) "true" else "false")
+        if (stream) append(",\"stream\":true")
         append('}')
     }
 
@@ -216,8 +252,9 @@ actual object HttpTransport {
     }
 
     /**
-     * 本期 iOS/OHOS 不做流式下载，显式返回 -1 让 HttpClient 回退到整段下载。
-     * 回退仍走原平台传输与统一闸门，行为与提速前一致。
+     * 鸿蒙流式 GET：经 ArkTS `http.HttpRequest.requestInStream` 分块接收响应体并落至沙盒临时文件，绕开 `request()` 的 5 MiB 默认上限与整包 Base64 内存峰值。
+     *
+     * 请求完成后按真实 HTTP 状态码与响应头触发 [onResponse]，仅 2xx 且返回 [StreamDisposition.PROCEED] 时逐块回调 [onChunk]；异常或取消立即清理临时文件。
      */
     actual suspend fun streamGet(
         url: String,
@@ -225,7 +262,7 @@ actual object HttpTransport {
         connectMs: Int,
         readMs: Int,
         onChunk: (ByteArray) -> Unit,
-    ): RawResponse = RawResponse(-1, "", ByteArray(0))
+    ): RawResponse = streamGet(url, headers, connectMs, readMs, { _, _ -> StreamDisposition.PROCEED }, onChunk)
 
     actual suspend fun streamGet(
         url: String,
@@ -234,7 +271,156 @@ actual object HttpTransport {
         readMs: Int,
         onResponse: (status: Int, headers: Map<String, String>) -> StreamDisposition,
         onChunk: (ByteArray) -> Unit,
-    ): RawResponse = RawResponse(-1, "", ByteArray(0))
+    ): RawResponse {
+        val bridge = resolveSubmitSymbol() ?: return RawResponse(-1, "", ByteArray(0))
+        val requestId = pendingLock.withLock { nextId++ }
+        val tmpPath = DownloadStorage.tempStreamPath(requestId) ?: return RawResponse(-1, "", ByteArray(0))
+        val writeFd = open(tmpPath, O_WRONLY or O_CREAT or O_TRUNC, 420.convert<UInt>())
+        if (writeFd < 0) return RawResponse(-1, "", ByteArray(0))
+
+        val requestJson = buildRequestJson(
+            requestId, "GET", url, null, headers, connectMs, readMs, binary = true, stream = true,
+        )
+        val timeoutMs = connectMs.toLong() + readMs.toLong() + 3000L
+        var completed: StreamResult? = null
+        try {
+            completed = withTimeoutOrNull(timeoutMs) {
+                suspendCancellableCoroutine { cont ->
+                    val slot = StreamSlot(tmpPath, writeFd, { r -> if (cont.isActive) cont.resume(r) })
+                    pendingLock.withLock { streamPending[requestId] = slot }
+                    cont.invokeOnCancellation {
+                        pendingLock.withLock {
+                            streamPending.remove(requestId)?.let { removed ->
+                                removed.aborted = true
+                                closeStreamFdLocked(removed)
+                            }
+                        }
+                    }
+
+                    val accepted = memScoped {
+                        val cstr = requestJson.cstr
+                        bridge.invoke(cstr.ptr)
+                    }
+                    if (accepted != 0) {
+                        val orphan = pendingLock.withLock {
+                            streamPending.remove(requestId)?.also { closeStreamFdLocked(it) }
+                        }
+                        orphan?.resumeWith(StreamResult(0, emptyMap(), writeFailed = false))
+                    }
+                }
+            }
+            if (completed == null) {
+                pendingLock.withLock {
+                    streamPending.remove(requestId)?.let { removed ->
+                        removed.aborted = true
+                        closeStreamFdLocked(removed)
+                    }
+                }
+                return RawResponse(0, "", ByteArray(0))
+            }
+            if (completed.writeFailed || completed.status <= 0) {
+                return RawResponse(0, "", ByteArray(0), completed.headers)
+            }
+            val disposition = onResponse(completed.status, completed.headers)
+            if (completed.status in 200..299 && disposition == StreamDisposition.PROCEED) {
+                val readOk = streamTempFile(tmpPath, onChunk)
+                if (!readOk) return RawResponse(0, "", ByteArray(0), completed.headers)
+            }
+            return RawResponse(completed.status, "", ByteArray(0), completed.headers)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: StreamAbortException) {
+            throw e
+        } catch (_: Exception) {
+            return RawResponse(0, "", ByteArray(0), completed?.headers.orEmpty())
+        } finally {
+            pendingLock.withLock {
+                streamPending.remove(requestId)?.let { closeStreamFdLocked(it) }
+            }
+            remove(tmpPath)
+        }
+    }
+
+    internal fun onStreamChunk(id: Long, data: CPointer<ByteVar>?, len: Int): Int {
+        if (data == null || len <= 0) return 1
+        return pendingLock.withLock {
+            val slot = streamPending[id] ?: return@withLock 0
+            if (slot.aborted || slot.fd < 0) return@withLock 0
+            var off = 0
+            while (off < len) {
+                val written = write(slot.fd, data.plus(off), (len - off).convert<ULong>()).convert<Int>()
+                if (written < 0 && errno == EINTR) continue
+                if (written <= 0) {
+                    slot.writeFailed = true
+                    slot.aborted = true
+                    closeStreamFdLocked(slot)
+                    return@withLock 0
+                }
+                off += written
+            }
+            1
+        }
+    }
+
+    internal fun onStreamEnd(id: Long, status: Int, headerText: CPointer<ByteVar>?, headerLen: Int) {
+        val slot = pendingLock.withLock {
+            streamPending.remove(id)?.also { closeStreamFdLocked(it) }
+        } ?: return
+        val headers = decodeHeaderText(headerText, headerLen)
+        val effectiveStatus = if (slot.writeFailed || slot.aborted) 0 else status
+        slot.resumeWith(StreamResult(effectiveStatus, headers, slot.writeFailed))
+    }
+
+    private fun closeStreamFdLocked(slot: StreamSlot) {
+        if (slot.fd >= 0) {
+            close(slot.fd)
+            slot.fd = -1
+        }
+    }
+
+    private suspend fun streamTempFile(path: String, onChunk: (ByteArray) -> Unit): Boolean {
+        val inFd = open(path, O_RDONLY)
+        if (inFd < 0) return false
+        return try {
+            memScoped {
+                val buf = allocArray<ByteVar>(32768)
+                while (true) {
+                    coroutineContext.ensureActive()
+                    val n = read(inFd, buf, 32768.convert<ULong>()).convert<Int>()
+                    if (n == 0) break
+                    if (n < 0) {
+                        if (errno == EINTR) continue
+                        return@memScoped false
+                    }
+                    onChunk(ByteArray(n) { buf[it] })
+                }
+                true
+            }
+        } finally {
+            close(inFd)
+        }
+    }
+}
+
+/** 流式下载分块回注入口（C 侧 `dlsym` 取址调用）；返回 1=继续接收，0=中止当前连接。 */
+@OptIn(ExperimentalForeignApi::class, ExperimentalNativeApi::class)
+@CName("dengy_http_stream_chunk")
+fun httpStreamChunk(
+    id: Long,
+    data: CPointer<ByteVar>?,
+    len: Int,
+): Int = HttpTransport.onStreamChunk(id, data, len)
+
+/** 流式下载结束回注入口（C 侧 `dlsym` 取址调用）。 */
+@OptIn(ExperimentalForeignApi::class, ExperimentalNativeApi::class)
+@CName("dengy_http_stream_end")
+fun httpStreamEnd(
+    id: Long,
+    status: Int,
+    headerText: CPointer<ByteVar>?,
+    headerLen: Int,
+) {
+    HttpTransport.onStreamEnd(id, status, headerText, headerLen)
 }
 
 /**
