@@ -484,18 +484,98 @@ object CmsSources {
     val DIRECT: List<DirectSource> = listOf(
         DirectSource(
             key = "live_hulu_cctv1", name = "CCTV-1 综合",
-            url = "http://107.150.60.122/live/cctv1hd.m3u8",
+            url = "http://58.54.146.106:85/tsfile/live/0001_1.m3u8?key=txiptv&playlive=1&authid=0",
+            group = "央视",
+        ),
+        DirectSource(
+            key = "live_hulu_cctv2", name = "CCTV-2 财经",
+            url = "http://58.54.146.106:85/tsfile/live/0002_1.m3u8?key=txiptv&playlive=1&authid=0",
+            group = "央视",
+        ),
+        DirectSource(
+            key = "live_hulu_cctv3", name = "CCTV-3 综艺",
+            url = "http://39.165.39.49:19901/tsfile/live/1003_1.m3u8",
+            group = "央视",
+        ),
+        DirectSource(
+            key = "live_hulu_cctv4", name = "CCTV-4 中文国际",
+            url = "http://58.54.146.106:85/tsfile/live/0004_1.m3u8?key=txiptv&playlive=1&authid=0",
+            group = "央视",
+        ),
+        DirectSource(
+            key = "live_hulu_cctv5", name = "CCTV-5 体育",
+            url = "http://39.165.39.49:19901/tsfile/live/1005_1.m3u8",
+            group = "央视",
+        ),
+        DirectSource(
+            key = "live_hulu_cctv5p", name = "CCTV-5+ 体育赛事",
+            url = "http://39.165.39.49:85/tsfile/live/1089_1.m3u8?key=txiptv&playlive=1&authid=0",
+            group = "央视",
+        ),
+        DirectSource(
+            key = "live_hulu_cctv6", name = "CCTV-6 电影",
+            url = "http://58.54.146.106:85/tsfile/live/0006_1.m3u8?key=txiptv&playlive=1&authid=0",
+            group = "央视",
+        ),
+        DirectSource(
+            key = "live_hulu_cctv7", name = "CCTV-7 国防军事",
+            url = "http://gaoyitv.6600.org:9901/tsfile/live/faacts/0007_1.m3u8",
+            group = "央视",
+        ),
+        DirectSource(
+            key = "live_hulu_cctv8", name = "CCTV-8 电视剧",
+            url = "http://58.54.146.106:85/tsfile/live/0008_1.m3u8?key=txiptv&playlive=1&authid=0",
+            group = "央视",
+        ),
+        DirectSource(
+            key = "live_hulu_cctv9", name = "CCTV-9 纪录",
+            url = "http://39.165.39.49:85/tsfile/live/1009_1.m3u8?key=txiptv&playlive=1&authid=0",
+            group = "央视",
+        ),
+        DirectSource(
+            key = "live_hulu_cctv10", name = "CCTV-10 科教",
+            url = "http://39.165.39.49:85/tsfile/live/1010_1.m3u8?key=txiptv&playlive=1&authid=0",
+            group = "央视",
+        ),
+        DirectSource(
+            key = "live_hulu_cctv12", name = "CCTV-12 社会与法",
+            url = "http://39.165.39.49:85/tsfile/live/1000_1.m3u8?key=txiptv&playlive=1&authid=0",
             group = "央视",
         ),
         DirectSource(
             key = "live_hulu_cctv13", name = "CCTV-13 新闻",
-            url = "http://120.76.248.139/live/bfgd/4200000067.m3u8",
+            url = "http://39.165.39.49:85/tsfile/live/1084_1.m3u8?key=txiptv&playlive=1&authid=0",
+            group = "央视",
+        ),
+        DirectSource(
+            key = "live_hulu_cctv14", name = "CCTV-14 少儿",
+            url = "http://gaoyitv.6600.org:9901/tsfile/live/faacts/0014_1.m3u8",
+            group = "央视",
+        ),
+        DirectSource(
+            key = "live_hulu_cctv15", name = "CCTV-15 音乐",
+            url = "http://39.165.39.49:85/tsfile/live/1086_1.m3u8?key=txiptv&playlive=1&authid=0",
             group = "央视",
         ),
         DirectSource(
             key = "live_hulu_cgtn", name = "CGTN 英语",
             url = "https://english-livebkali.cgtn.com/live/encgtn_0.m3u8",
             group = "国际",
+        ),
+        DirectSource(
+            key = "live_hulu_hunan", name = "湖南卫视",
+            url = "http://222.223.41.27:8888/hls/27/index.m3u8",
+            group = "卫视",
+        ),
+        DirectSource(
+            key = "live_hulu_zhejiang", name = "浙江卫视",
+            url = "https://ali-m-l.cztv.com/channels/lantian/channel001/1080p.m3u8",
+            group = "卫视",
+        ),
+        DirectSource(
+            key = "live_hulu_jiangsu", name = "江苏卫视",
+            url = "http://39.165.39.49:19901/tsfile/live/1129_1.m3u8",
+            group = "卫视",
         ),
         DirectSource(
             key = "live_hulu_dongfang", name = "东方卫视",
@@ -505,6 +585,21 @@ object CmsSources {
         DirectSource(
             key = "live_hulu_beijing", name = "北京卫视",
             url = "http://39.165.39.49:19901/tsfile/live/1130_1.m3u8",
+            group = "卫视",
+        ),
+        DirectSource(
+            key = "live_hulu_shenzhen", name = "深圳卫视",
+            url = "http://39.165.39.49:85/tsfile/live/1141_1.m3u8?key=txiptv&playlive=1&authid=0",
+            group = "卫视",
+        ),
+        DirectSource(
+            key = "live_hulu_guangdong", name = "广东卫视",
+            url = "https://h5cul1yar48um3t.wcetv.com/hls/gdsatellite.m3u8",
+            group = "卫视",
+        ),
+        DirectSource(
+            key = "live_hulu_anhui", name = "安徽卫视",
+            url = "http://222.223.41.27:8888/hls/30/index.m3u8",
             group = "卫视",
         ),
     )
