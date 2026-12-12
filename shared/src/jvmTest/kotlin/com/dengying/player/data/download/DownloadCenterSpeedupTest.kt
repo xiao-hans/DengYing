@@ -8,6 +8,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -110,44 +114,47 @@ class DownloadCenterSpeedupTest {
 
     @Test
     fun hlsSegmentsNeverExceedThreeConcurrent() {
-        var inFlight = 0
-        var peak = 0
+        val inFlight = AtomicInteger(0)
+        val peak = AtomicInteger(0)
         HttpClient.textForTest = { _, _, _, _ -> HttpClient.HttpResult(200, M3U8, 0) }
         DownloadCenter.segmentDelayMs = 80
         HttpClient.streamingForTest = { _, _, _, _, onChunk ->
-            val now = ++inFlight
-            synchronized(this) { peak = maxOf(peak, now) }
-            delay(80)
-            synchronized(this) { inFlight-- }
-            onChunk(MP4)
-            HttpClient.HttpBinaryResult(200, ByteArray(0), 0, MP4.size.toLong())
+            val now = inFlight.incrementAndGet()
+            peak.updateAndGet { maxOf(it, now) }
+            try {
+                delay(80)
+                onChunk(MP4)
+                HttpClient.HttpBinaryResult(200, ByteArray(0), 0, MP4.size.toLong())
+            } finally {
+                inFlight.decrementAndGet()
+            }
         }
         waitForIdle()
         DownloadCenter.enqueue(req(1, "https://e.test/a.m3u8"))
         awaitStatus(idOfReq(1), DownloadCenter.Status.DONE)
-        assertTrue(peak <= 3, "peak=$peak must be <=3")
-        assertTrue(peak >= 2, "expected parallel segments, peak=$peak")
+        assertTrue(peak.get() <= 3, "peak=${peak.get()} must be <=3")
+        assertTrue(peak.get() >= 2, "expected parallel segments, peak=${peak.get()}")
     }
 
     @Test
     fun fourthJobStaysQueued() {
-        var releaseFirst = false
+        val releaseFirst = AtomicBoolean(false)
+        val firstThreeActive = CountDownLatch(3)
         HttpClient.textForTest = { _, _, _, _ -> HttpClient.HttpResult(200, M3U8, 0) }
         HttpClient.streamingForTest = { _, _, _, _, onChunk ->
-            while (!releaseFirst) delay(10)
+            firstThreeActive.countDown()
+            while (!releaseFirst.get()) delay(10)
             onChunk(MP4)
             HttpClient.HttpBinaryResult(200, ByteArray(0), 0, MP4.size.toLong())
         }
         DownloadCenter.enqueue(req(1, "https://e.test/a.m3u8"))
-        kotlinx.coroutines.runBlocking { delay(100) }
         DownloadCenter.enqueue(req(2, "https://e.test/b.m3u8"))
-        kotlinx.coroutines.runBlocking { delay(100) }
         DownloadCenter.enqueue(req(3, "https://e.test/c.m3u8"))
+        assertTrue(firstThreeActive.await(5, TimeUnit.SECONDS), "前 3 个任务应进入并发执行")
         DownloadCenter.enqueue(req(4, "https://e.test/d.m3u8"))
-        kotlinx.coroutines.runBlocking { delay(100) }
         val states = DownloadCenter.snapshot().map { it.status }
         assertEquals(DownloadCenter.Status.QUEUED, states[3], "fourth job must stay QUEUED: $states")
-        releaseFirst = true
+        releaseFirst.set(true)
         awaitStatus(idOfReq(4), DownloadCenter.Status.DONE)
     }
 
@@ -158,9 +165,12 @@ class DownloadCenterSpeedupTest {
         fakeStreaming()
         DownloadCenter.enqueue(req(1, "https://e.test/a.m3u8"))
         awaitStatus(idOfReq(1), DownloadCenter.Status.FAILED)
+        val dir = idOfReq(1)
         val item = DownloadCenter.snapshot().first()
         assertEquals(DownloadCenter.Status.FAILED, item.status)
-        assertFalse(DownloadStorage.exists("1/index.m3u8"))
+        assertFalse(DownloadStorage.exists("$dir/index.m3u8"), "分片失败后不得生成本地 index.m3u8")
+        assertFalse(DownloadStorage.exists("$dir/seg0.ts"), "失败分片不得提交为正式分片")
+        assertFalse(DownloadStorage.exists("$dir/seg0.ts.part"), "失败分片的临时 .part 必须清理")
     }
 
     @Test

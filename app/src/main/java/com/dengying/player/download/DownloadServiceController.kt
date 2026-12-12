@@ -19,10 +19,13 @@ import kotlinx.coroutines.launch
 internal object DownloadServiceController {
     private var appContext: Context? = null
     private var observer: ((List<DownloadCenter.Item>) -> Unit)? = null
+    @Volatile
+    private var serviceActive = false
 
     fun init(context: Context) {
         appContext = context.applicationContext
         val ctx = appContext ?: return
+        observer?.let { DownloadCenter.removeObserver(it) }
         observer = { items -> sync(ctx, items) }
         DownloadCenter.addObserver(requireNotNull(observer))
     }
@@ -31,18 +34,53 @@ internal object DownloadServiceController {
         sync(context.applicationContext, DownloadCenter.snapshot())
     }
 
-    private fun sync(context: Context, items: List<DownloadCenter.Item>) {
+    internal fun onServiceStopped() {
+        synchronized(this) {
+            serviceActive = false
+        }
+    }
+
+    internal fun resetForTest() {
+        synchronized(this) {
+            serviceActive = false
+        }
+    }
+
+    internal fun syncWithStarter(items: List<DownloadCenter.Item>, start: () -> Unit): Boolean {
         val active = items.any {
             it.status == DownloadCenter.Status.RUNNING ||
                 it.status == DownloadCenter.Status.QUEUED
         }
-        if (!active) return
-        val intent = Intent(context, DownloadService::class.java)
-        runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                ContextCompat.startForegroundService(context, intent)
+        val shouldStart = synchronized(this) {
+            if (!active) {
+                serviceActive = false
+                false
+            } else if (serviceActive) {
+                false
             } else {
-                context.startService(intent)
+                serviceActive = true
+                true
+            }
+        }
+        if (!shouldStart) return false
+        return try {
+            start()
+            true
+        } catch (t: Throwable) {
+            synchronized(this) { serviceActive = false }
+            throw t
+        }
+    }
+
+    private fun sync(context: Context, items: List<DownloadCenter.Item>) {
+        runCatching {
+            syncWithStarter(items) {
+                val intent = Intent(context, DownloadService::class.java)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    ContextCompat.startForegroundService(context, intent)
+                } else {
+                    context.startService(intent)
+                }
             }
         }.onFailure { error ->
             val denied = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
@@ -83,6 +121,7 @@ internal class DownloadService : Service() {
 
     override fun onDestroy() {
         observer?.let { DownloadCenter.removeObserver(it) }
+        DownloadServiceController.onServiceStopped()
         scope.cancel()
         super.onDestroy()
     }
@@ -130,6 +169,7 @@ internal class DownloadService : Service() {
     private fun finish() {
         if (notifiedEmpty) return
         notifiedEmpty = true
+        DownloadServiceController.onServiceStopped()
         AndroidDownloadNotifier.notifyResult(this, DownloadCenter.snapshot())
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
