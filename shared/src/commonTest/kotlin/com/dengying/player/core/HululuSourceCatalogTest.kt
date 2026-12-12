@@ -1,5 +1,6 @@
 package com.dengying.player.core
 
+import com.dengying.player.domain.ui.UrlGuard
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -36,9 +37,30 @@ class HululuLiveCatalogTest {
     @Test
     fun `直播频道清单非空且 key 唯一`() {
         val live = CmsSources.DIRECT
-        assertTrue(live.size >= 5)
+        assertEquals(24, live.size)
         assertEquals(live.size, live.map { it.key }.toSet().size)
         assertTrue(live.all { it.key.startsWith("live_hulu_") })
         assertTrue(live.all { it.url.startsWith("http") && ".m3u8" in it.url })
+        listOf(
+            "live_hulu_cctv1",
+            "live_hulu_cctv13",
+            "live_hulu_cgtn",
+            "live_hulu_dongfang",
+            "live_hulu_beijing",
+        ).forEach { key -> assertTrue(live.any { it.key == key }, "$key 应存在") }
+        assertEquals(live.size, live.map { it.url }.toSet().size)
+        assertTrue(live.all { it.name.isNotBlank() })
+        assertTrue(live.all { it.group.isNotBlank() })
+        assertTrue(live.all { UrlGuard.checkPlayUrl(it.url, emptyList()).allowed })
+        assertTrue(live.none { "_audio.m3u8" in it.url })
+        assertTrue(live.none { "cdrm" in it.url.lowercase() })
+        listOf(
+            "live_hulu_cgtn",
+            "live_hulu_zhejiang",
+            "live_hulu_guangdong",
+        ).forEach { key ->
+            val entry = live.first { it.key == key }
+            assertTrue(entry.url.startsWith("https://"), "$key 应使用 HTTPS")
+        }
     }
 }
