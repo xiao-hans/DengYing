@@ -10,6 +10,7 @@ import com.dengying.player.data.net.StreamDisposition
 import com.dengying.player.domain.playback.HlsVariants
 import com.dengying.player.platform.Clock
 import com.dengying.player.platform.KeyValueStore
+import com.dengying.player.platform.Log
 import com.dengying.player.platform.PlatformLock
 import com.dengying.player.platform.ioDispatcher
 import com.dengying.player.player.PlaybackProbe
@@ -28,6 +29,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import kotlinx.serialization.json.JsonObject
 import kotlin.coroutines.coroutineContext
 import kotlin.random.Random
@@ -98,6 +100,12 @@ object DownloadCenter {
     private data class Pending(
         val id: String,
         val req: Request,
+        val runToken: Long,
+    )
+
+    private data class RunningJob(
+        val token: Long,
+        val job: Job,
     )
 
     private data class TaskState(
@@ -136,9 +144,11 @@ object DownloadCenter {
     private val lock = PlatformLock()
     internal var scope: CoroutineScope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val items = ArrayList<Item>()
-    private val jobs = HashMap<String, Job>()
+    private val jobs = HashMap<String, RunningJob>()
     private val pending = ArrayDeque<Pending>()
-    private var activeJobs = 0
+    private val taskRunTokens = HashMap<String, Long>()
+    private val activeTokens = HashSet<Long>()
+    private var nextRunToken: Long = 0L
     private var store: KeyValueStore? = null
     private var loaded = false
     private val connectionBudget = Semaphore(DOWNLOAD_CONNECTION_BUDGET)
@@ -178,13 +188,13 @@ object DownloadCenter {
     private var segmentCalls = 0
 
     fun init(kv: KeyValueStore) {
+        var shouldDrain = false
         lock.withLock {
             store = kv
             if (loaded) return@withLock
             loaded = true
             items.clear()
             items.addAll(loadLocked(kv))
-            val recovered = ArrayDeque<Pending>()
             var changed = false
             for (index in items.indices) {
                 val item = items[index]
@@ -213,17 +223,24 @@ object DownloadCenter {
                                 bytes = knownBytes,
                             )
                         val resume = DownloadResumeStore.readResume(dir)
-                        val rawUrl = item.rawEpisodeUrl.ifEmpty { resume?.resolvedUrl.orEmpty() }
+                        val hlsPlan = DownloadResumeStore.readHlsPlan(dir)
+                        val resolvedUrl =
+                            resume?.resolvedUrl?.ifEmpty { null }
+                                ?: hlsPlan?.variantUrl?.ifEmpty { null }
+                                ?: ""
+                        val rawUrl = item.rawEpisodeUrl.ifEmpty { resolvedUrl }
+                        val token = ++nextRunToken
+                        taskRunTokens[item.id] = token
                         taskStates[item.id] =
                             TaskState(
-                                resolvedUrl = resume?.resolvedUrl.orEmpty(),
+                                resolvedUrl = resolvedUrl,
                                 headers = resume?.headers.orEmpty(),
                                 rawEpisodeUrl = rawUrl,
                                 expectedTotal = resume?.expectedTotalBytes ?: -1L,
                                 etag = resume?.etag.orEmpty(),
                                 lastModified = resume?.lastModified.orEmpty(),
                             )
-                        recovered.addLast(
+                        pending.addLast(
                             Pending(
                                 item.id,
                                 Request(
@@ -233,33 +250,40 @@ object DownloadCenter {
                                     vodPic = item.vodPic,
                                     episodeIndex = item.episodeIndex,
                                     episodeName = item.episodeName,
-                                    url = resume?.resolvedUrl.orEmpty(),
+                                    url = resolvedUrl,
                                     headers = resume?.headers.orEmpty(),
                                     rawEpisodeUrl = rawUrl,
                                 ),
+                                token,
                             ),
                         )
+                        shouldDrain = true
                         changed = true
                     }
                 }
             }
             if (changed) persistLocked(sync = true)
             publishLocked()
-            if (recovered.isNotEmpty()) {
-                scope.launch { drain(recovered) }
+            if (shouldDrain) {
+                scope.launch {
+                    yield()
+                    drain()
+                }
             }
         }
     }
+
     internal fun resetForTest() {
         lock.withLock {
-            for (job in jobs.values) job.cancel()
+            for (running in jobs.values) running.job.cancel()
             jobs.clear()
             pending.clear()
+            taskRunTokens.clear()
+            activeTokens.clear()
             items.clear()
             taskStates.clear()
             lastProgress.clear()
             lastDiskWrite.clear()
-            activeJobs = 0
             loaded = false
             store = null
             publishLocked()
@@ -314,26 +338,34 @@ object DownloadCenter {
             )
         var accepted = false
         lock.withLock {
-            val old = items.firstOrNull { it.id == id }
+            val oldIndex = items.indexOfFirst { it.id == id }
+            val old = if (oldIndex >= 0) items[oldIndex] else null
             if (old != null) {
                 if (old.status == Status.QUEUED || old.status == Status.RUNNING ||
                     old.status == Status.DONE
                 ) {
                     return@withLock
                 }
-                items.removeAll { it.id == id }
-                jobs.remove(id)?.cancel()
+                items.removeAt(oldIndex)
             }
+            items.add(fresh)
+            if (!persistLocked(sync = true)) {
+                items.removeAt(items.lastIndex)
+                if (old != null) items.add(oldIndex, old)
+                return@withLock
+            }
+            jobs.remove(id)?.job?.cancel()
+            pending.removeAll { it.id == id }
+            val token = ++nextRunToken
+            taskRunTokens[id] = token
             taskStates[id] =
                 TaskState(
                     resolvedUrl = req.url,
                     headers = req.headers,
                     rawEpisodeUrl = fresh.rawEpisodeUrl,
                 )
-            items.add(fresh)
-            persistLocked(sync = true)
+            pending.addLast(Pending(id, req.copy(rawEpisodeUrl = fresh.rawEpisodeUrl), token))
             publishLocked()
-            pending.addLast(Pending(id, req.copy(rawEpisodeUrl = fresh.rawEpisodeUrl)))
             accepted = true
         }
         if (!accepted) return false
@@ -344,21 +376,39 @@ object DownloadCenter {
 
     /** 用户主动重试：状态改回 QUEUED，保留 .part 和清单，走续传路径。 */
     fun retry(id: String): Boolean {
+        if (!isAvailable()) return false
         var accepted = false
         lock.withLock {
             val index = items.indexOfFirst { it.id == id }
             if (index < 0 || items[index].status != Status.FAILED) return@withLock
             val item = items[index]
             val state = taskStates[id]
-            val resume = DownloadResumeStore.readResume(safeDownloadDir(id))
-            val url = state?.resolvedUrl?.ifEmpty { resume?.resolvedUrl }.orEmpty()
-            if (url.isEmpty()) return@withLock
+            val dir = safeDownloadDir(id)
+            val resume = DownloadResumeStore.readResume(dir)
+            val hlsPlan = DownloadResumeStore.readHlsPlan(dir)
+            val resolvedUrl =
+                state?.resolvedUrl?.ifEmpty { null }
+                    ?: resume?.resolvedUrl?.ifEmpty { null }
+                    ?: hlsPlan?.variantUrl?.ifEmpty { null }
+                    ?: ""
+            val rawUrl = item.rawEpisodeUrl.ifEmpty { state?.rawEpisodeUrl.orEmpty() }.ifEmpty { resolvedUrl }
+            val canResolve = resolvedUrl.isNotEmpty() || rawUrl.contains("://") || urlResolver != null
+            if (!canResolve) return@withLock
             items[index] = item.copy(status = Status.QUEUED, error = "", progress = 0f)
+            if (!persistLocked(sync = true)) {
+                items[index] = item
+                return@withLock
+            }
+            jobs.remove(id)?.job?.cancel()
+            pending.removeAll { it.id == id }
+            val token = ++nextRunToken
+            taskRunTokens[id] = token
+            val nextHeaders = state?.headers?.ifEmpty { resume?.headers }.orEmpty()
             taskStates[id] =
                 TaskState(
-                    resolvedUrl = url,
-                    headers = state?.headers?.ifEmpty { resume?.headers }.orEmpty(),
-                    rawEpisodeUrl = item.rawEpisodeUrl.ifEmpty { url },
+                    resolvedUrl = resolvedUrl,
+                    headers = nextHeaders,
+                    rawEpisodeUrl = rawUrl,
                     expectedTotal = resume?.expectedTotalBytes ?: state?.expectedTotal ?: -1L,
                     etag = resume?.etag ?: state?.etag.orEmpty(),
                     lastModified = resume?.lastModified ?: state?.lastModified.orEmpty(),
@@ -373,13 +423,13 @@ object DownloadCenter {
                         vodPic = item.vodPic,
                         episodeIndex = item.episodeIndex,
                         episodeName = item.episodeName,
-                        url = url,
-                        headers = taskStates[id]?.headers.orEmpty(),
-                        rawEpisodeUrl = item.rawEpisodeUrl.ifEmpty { url },
+                        url = resolvedUrl,
+                        headers = nextHeaders,
+                        rawEpisodeUrl = rawUrl,
                     ),
+                    token,
                 ),
             )
-            persistLocked(sync = true)
             publishLocked()
             accepted = true
         }
@@ -390,13 +440,19 @@ object DownloadCenter {
     fun remove(id: String): Boolean {
         val removed =
             lock.withLock {
-                jobs.remove(id)?.cancel()
+                val idx = items.indexOfFirst { it.id == id }
+                if (idx < 0) return@withLock false
+                val removedItem = items.removeAt(idx)
+                if (!persistLocked(sync = true)) {
+                    items.add(idx, removedItem)
+                    return@withLock false
+                }
+                taskRunTokens.remove(id)
+                pending.removeAll { it.id == id }
+                jobs.remove(id)?.job?.cancel()
                 taskStates.remove(id)
                 lastProgress.remove(id)
                 lastDiskWrite.remove(id)
-                val ok = items.removeAll { it.id == id }
-                if (!ok) return@withLock false
-                persistLocked(sync = true)
                 publishLocked()
                 true
             }
@@ -420,16 +476,25 @@ object DownloadCenter {
     }
 
     fun clearAll(): Boolean {
-        lock.withLock {
-            for (job in jobs.values) job.cancel()
-            jobs.clear()
-            taskStates.clear()
-            lastProgress.clear()
-            lastDiskWrite.clear()
-            items.clear()
-            persistLocked(sync = true)
-            publishLocked()
-        }
+        val persisted =
+            lock.withLock {
+                val backup = items.toList()
+                items.clear()
+                if (!persistLocked(sync = true)) {
+                    items.addAll(backup)
+                    return@withLock false
+                }
+                taskRunTokens.clear()
+                pending.clear()
+                for (running in jobs.values) running.job.cancel()
+                jobs.clear()
+                taskStates.clear()
+                lastProgress.clear()
+                lastDiskWrite.clear()
+                publishLocked()
+                true
+            }
+        if (!persisted) return false
         val ok = DownloadStorage.deleteAll()
         PlaybackProbe.note("download-clear", "ok=$ok")
         return ok
@@ -438,15 +503,15 @@ object DownloadCenter {
     /** 系统前台服务配额耗尽：取消在途任务，保留 .part，置为可续传的 FAILED。 */
     fun pauseOnSystemQuota(message: String) {
         lock.withLock {
-            for (job in jobs.values) job.cancel()
-            jobs.clear()
+            taskRunTokens.clear()
             pending.clear()
+            for (running in jobs.values) running.job.cancel()
+            jobs.clear()
             for (index in items.indices) {
                 if (items[index].status == Status.RUNNING || items[index].status == Status.QUEUED) {
                     items[index] = items[index].copy(status = Status.FAILED, error = message)
                 }
             }
-            activeJobs = 0
             persistLocked(sync = true)
             publishLocked()
         }
@@ -465,21 +530,24 @@ object DownloadCenter {
     }
 
     /** 队列调度：同时最多 MAX_ACTIVE_JOBS 个任务在跑。 */
-    private fun drain(initial: ArrayDeque<Pending>? = null) {
+    private fun drain() {
         while (true) {
             val next =
                 lock.withLock {
-                    if (activeJobs >= MAX_ACTIVE_JOBS) return@withLock null
-                    val job =
-                        if (initial != null && initial.isNotEmpty()) {
-                            initial.removeFirst()
-                        } else if (pending.isNotEmpty()) {
-                            pending.removeFirst()
-                        } else {
-                            return@withLock null
+                    if (activeTokens.size >= MAX_ACTIVE_JOBS) return@withLock null
+                    var chosen: Pending? = null
+                    while (pending.isNotEmpty()) {
+                        val head = pending.removeFirst()
+                        if (taskRunTokens[head.id] == head.runToken &&
+                            items.any { it.id == head.id && it.status == Status.QUEUED }
+                        ) {
+                            chosen = head
+                            break
                         }
-                    activeJobs++
-                    job
+                    }
+                    val target = chosen ?: return@withLock null
+                    activeTokens.add(target.runToken)
+                    target
                 } ?: return
             launchJob(next)
         }
@@ -489,57 +557,142 @@ object DownloadCenter {
         val job =
             scope.launch {
                 try {
-                    withContext(NetPriority.Background) { runJob(next.id, next.req) }
+                    withContext(NetPriority.Background) { runJob(next.id, next.req, next.runToken) }
                 } finally {
-                    lock.withLock {
-                        activeJobs--
-                        jobs.remove(next.id)
-                    }
-                    drain()
+                    finishRun(next.id, next.runToken)
                 }
             }
-        lock.withLock { jobs[next.id] = job }
+        val stale =
+            lock.withLock {
+                if (taskRunTokens[next.id] == next.runToken) {
+                    jobs[next.id] = RunningJob(next.runToken, job)
+                    false
+                } else {
+                    true
+                }
+            }
+        if (stale) job.cancel()
+        job.invokeOnCompletion { finishRun(next.id, next.runToken) }
+    }
+
+    private fun finishRun(
+        id: String,
+        runToken: Long,
+    ) {
+        val released =
+            lock.withLock {
+                val wasActive = activeTokens.remove(runToken)
+                if (jobs[id]?.token == runToken) jobs.remove(id)
+                wasActive
+            }
+        if (released) drain()
+    }
+
+    private fun isRunActive(
+        id: String,
+        runToken: Long,
+    ): Boolean = lock.withLock { taskRunTokens[id] == runToken }
+
+    private suspend fun resolveInitialUrl(
+        id: String,
+        req: Request,
+        state: TaskState,
+    ): Boolean {
+        val raw = state.rawEpisodeUrl.ifEmpty { req.rawEpisodeUrl }
+        val resolver = lock.withLock { urlResolver }
+        if (resolver != null) {
+            val target =
+                runCatching {
+                    resolver.invoke(req.source, req.vodId, req.episodeIndex, raw)
+                }.getOrNull()
+            if (target != null && target.url.contains("://")) {
+                state.resolvedUrl = target.url
+                if (target.headers.isNotEmpty()) state.headers = target.headers
+                DownloadProbe.note("url-resolve", "id=$id result=ok")
+                return true
+            }
+            DownloadProbe.note("url-resolve", "id=$id result=failed")
+            return false
+        }
+        if (raw.contains("://")) {
+            state.resolvedUrl = raw
+            return true
+        }
+        return false
     }
 
     private suspend fun runJob(
         id: String,
         req: Request,
+        runToken: Long,
     ) {
+        if (!isRunActive(id, runToken)) return
         val t0 = Clock.elapsedMs()
-        lastProgress.remove(id)
-        lastDiskWrite.remove(id)
+        lock.withLock {
+            lastProgress.remove(id)
+            lastDiskWrite.remove(id)
+        }
         segmentCalls = 0
-        update(id, status = Status.RUNNING, sync = true) {
-            it.copy(status = Status.RUNNING, progress = 0f, error = "", retryAttempt = 0)
+        if (!update(id, runToken, status = Status.RUNNING, sync = true) {
+                it.copy(status = Status.RUNNING, progress = 0f, error = "", retryAttempt = 0)
+            } && !isRunActive(id, runToken)
+        ) {
+            return
         }
         try {
             val state = lock.withLock { taskStates[id] ?: TaskState(req.url, req.headers, req.rawEpisodeUrl) }
             state.consecutiveFailures = 0
-            val isHls = HlsUtil.isM3u8(state.resolvedUrl) || state.resolvedUrl.contains(".m3u8", ignoreCase = true)
-            val outcome = executeWithRetry(id, req, state, isHls)
+            val dir = safeDownloadDir(id)
+            val hasHlsPlan = DownloadResumeStore.readHlsPlan(dir) != null
+            if (state.resolvedUrl.isEmpty() && !hasHlsPlan) {
+                val resolved = resolveInitialUrl(id, req, state)
+                if (!isRunActive(id, runToken)) return
+                if (!resolved) {
+                    update(id, runToken, status = Status.FAILED, sync = true) {
+                        it.copy(status = Status.FAILED, error = "下载地址已失效，请重新下载")
+                    }
+                    DownloadProbe.note("failed", "id=$id reason=unresolved")
+                    return
+                }
+            }
+            if (!isRunActive(id, runToken)) return
+            val isHls =
+                hasHlsPlan ||
+                    HlsUtil.isM3u8(state.resolvedUrl) ||
+                    state.resolvedUrl.contains(".m3u8", ignoreCase = true)
+            val outcome = executeWithRetry(id, req, state, isHls, runToken)
+            if (!isRunActive(id, runToken)) return
             when (outcome) {
                 is DownloadOutcome.Success -> {
-                    update(id, status = Status.DONE, sync = true) {
-                        it.copy(
-                            status = Status.DONE,
-                            progress = 1f,
-                            bytes = outcome.bytes,
-                            localPath = outcome.relPath,
-                            error = "",
-                        )
+                    val persisted =
+                        update(id, runToken, status = Status.DONE, sync = true) {
+                            it.copy(
+                                status = Status.DONE,
+                                progress = 1f,
+                                bytes = outcome.bytes,
+                                localPath = outcome.relPath,
+                                error = "",
+                            )
+                        }
+                    if (!persisted) {
+                        update(id, runToken, status = null, sync = false) {
+                            it.copy(status = Status.FAILED, error = "保存下载记录失败，请重试")
+                        }
+                        DownloadProbe.note("failed", "id=$id reason=persist-failed")
+                    } else {
+                        DownloadProbe.note("done", "id=$id bytes=${outcome.bytes} ${Clock.elapsedMs() - t0}ms")
                     }
-                    DownloadProbe.note("done", "id=$id bytes=${outcome.bytes} ${Clock.elapsedMs() - t0}ms")
                 }
 
                 is DownloadOutcome.Retryable -> {
-                    update(id, status = Status.FAILED, sync = true) {
+                    update(id, runToken, status = Status.FAILED, sync = true) {
                         it.copy(status = Status.FAILED, error = outcome.message)
                     }
                     DownloadProbe.note("failed", "id=$id reason=${outcome.message}")
                 }
 
                 is DownloadOutcome.Failure -> {
-                    update(id, status = Status.FAILED, sync = true) {
+                    update(id, runToken, status = Status.FAILED, sync = true) {
                         it.copy(status = Status.FAILED, error = outcome.message)
                     }
                     DownloadProbe.note("failed", "id=$id reason=${outcome.message}")
@@ -551,8 +704,10 @@ object DownloadCenter {
             throw e
         } finally {
             lock.withLock {
-                lastProgress.remove(id)
-                lastDiskWrite.remove(id)
+                if (taskRunTokens[id] == runToken) {
+                    lastProgress.remove(id)
+                    lastDiskWrite.remove(id)
+                }
             }
         }
     }
@@ -562,10 +717,12 @@ object DownloadCenter {
         req: Request,
         state: TaskState,
         isHls: Boolean,
+        runToken: Long,
     ): DownloadOutcome {
         var attempt = 0
         while (attempt <= MAX_RETRY) {
             coroutineContext.ensureActive()
+            if (!isRunActive(id, runToken)) throw CancellationException("stale run")
             val result =
                 if (isHls) {
                     downloadHls(id, req, state)
@@ -596,7 +753,7 @@ object DownloadCenter {
                         }
                     val jitter = (delayMs * 0.2).toLong()
                     val wait = delayMs + Random.nextLong(-jitter, jitter + 1)
-                    update(id, status = null, sync = true) {
+                    update(id, runToken, status = null, sync = true) {
                         it.copy(retryAttempt = attempt, error = "重试中 $attempt/$MAX_RETRY")
                     }
                     onRetryDelay?.invoke(wait)
@@ -690,6 +847,8 @@ object DownloadCenter {
                     var headChecked = partSize > 0
                     var aborted = false
                     var html = false
+                    var alreadyComplete = false
+                    var rangeReset = false
                 }
             val outcome =
                 withPermit {
@@ -716,6 +875,18 @@ object DownloadCenter {
                                         } else {
                                             captured.written = rangeStart
                                             state.expectedTotal = parsed.second
+                                            responseHeaders["etag"]?.takeIf { it.isNotEmpty() }?.let { state.etag = it }
+                                            responseHeaders["last-modified"]?.takeIf { it.isNotEmpty() }?.let { state.lastModified = it }
+                                            DownloadResumeStore.writeResume(
+                                                dir,
+                                                DownloadResumeMeta(
+                                                    resolvedUrl = requestUrl,
+                                                    headers = state.headers,
+                                                    etag = state.etag,
+                                                    lastModified = state.lastModified,
+                                                    expectedTotalBytes = state.expectedTotal,
+                                                ),
+                                            )
                                             StreamDisposition.PROCEED
                                         }
                                     } else {
@@ -724,6 +895,16 @@ object DownloadCenter {
                                         state.expectedTotal = total
                                         state.etag = responseHeaders["etag"].orEmpty()
                                         state.lastModified = responseHeaders["last-modified"].orEmpty()
+                                        DownloadResumeStore.writeResume(
+                                            dir,
+                                            DownloadResumeMeta(
+                                                resolvedUrl = requestUrl,
+                                                headers = state.headers,
+                                                etag = state.etag,
+                                                lastModified = state.lastModified,
+                                                expectedTotalBytes = state.expectedTotal,
+                                            ),
+                                        )
                                         StreamDisposition.PROCEED
                                     }
                                 }
@@ -731,10 +912,12 @@ object DownloadCenter {
                                 412, 416 -> {
                                     if (rangeStart > 0 && state.expectedTotal > 0 && rangeStart == state.expectedTotal) {
                                         captured.written = rangeStart
+                                        captured.alreadyComplete = true
                                         StreamDisposition.ABORT
                                     } else {
                                         DownloadStorage.delete(partRel)
                                         captured.written = 0L
+                                        captured.rangeReset = true
                                         StreamDisposition.ABORT
                                     }
                                 }
@@ -771,11 +954,29 @@ object DownloadCenter {
                 }
                 return DownloadOutcome.Failure("下载地址已失效，请换源重试")
             }
-            if (captured.status in 401..403 || captured.status == 410) {
+            val finalStatus = if (outcome.status in 200..299) captured.status else outcome.status
+            if (finalStatus in 401..403 || finalStatus == 410 || captured.status in 401..403 || captured.status == 410) {
+                val errCode = if (captured.status in 401..403 || captured.status == 410) captured.status else finalStatus
                 if (refreshUrl(id, req, state, "http")) {
-                    return DownloadOutcome.Retryable(captured.status, "下载地址已更新，正在重新下载")
+                    return DownloadOutcome.Retryable(errCode, "下载地址已更新，正在重新下载")
                 }
                 return DownloadOutcome.Failure("下载地址已失效，请换源重试")
+            }
+            if (captured.rangeReset) {
+                return DownloadOutcome.Retryable(captured.status, "断点已失效，正在重新下载")
+            }
+            if (captured.alreadyComplete) {
+                val actualDone = DownloadStorage.sizeOf(partRel)
+                if (actualDone == state.expectedTotal) {
+                    if (!DownloadStorage.rename(partRel, finalRel)) error("写入下载文件失败")
+                    DownloadProbe.note("file", "bytes=$actualDone status=${captured.status} ${outcome.elapsedMs}ms")
+                    return DownloadOutcome.Success(finalRel, actualDone)
+                }
+                DownloadStorage.delete(partRel)
+                return DownloadOutcome.Retryable(captured.status, "断点已失效，正在重新下载")
+            }
+            if (outcome.status !in 200..299) {
+                return retryableStatus(outcome.status)
             }
             if (captured.status !in 200..299) {
                 return retryableStatus(captured.status)
@@ -795,7 +996,7 @@ object DownloadCenter {
                 return DownloadOutcome.Failure("下载失败，请稍后重试")
             }
             if (state.expectedTotal > 0 && actual != state.expectedTotal) {
-                DownloadStorage.delete(partRel)
+                if (actual > state.expectedTotal) DownloadStorage.delete(partRel)
                 return DownloadOutcome.Retryable(0, "文件不完整，正在重试")
             }
             if (!DownloadStorage.rename(partRel, finalRel)) error("写入下载文件失败")
@@ -871,11 +1072,13 @@ object DownloadCenter {
                     var fuseTripped = false
                     var doneBytes = 0L
                     var doneUnits = 0
+                    val hlsScopeJob = SupervisorJob(coroutineContext[Job])
+                    val segScope = CoroutineScope(coroutineContext + hlsScopeJob)
                     val tasks =
                         activePlan.resources.mapIndexed { index, resource ->
-                            async {
+                            segScope.async {
                                 if (counter.withLock { fuseTripped }) {
-                                    return@async DownloadOutcome.Failure("连续分片失败，已停止下载")
+                                    return@async null
                                 }
                                 val size = DownloadStorage.sizeOf("$dir/${resource.localName}")
                                 if (size > 0) {
@@ -888,20 +1091,25 @@ object DownloadCenter {
                                     reportProgress(id, pair.first, null, pair.second, currentPlan.resources.size)
                                     return@async DownloadOutcome.Success("", size)
                                 }
-                                DownloadStorage.delete("$dir/${resource.localName}.part")
                                 val segment =
                                     withPermit {
+                                        if (counter.withLock { fuseTripped }) {
+                                            return@withPermit null
+                                        }
+                                        DownloadStorage.delete("$dir/${resource.localName}.part")
+                                        onSegmentAttempt?.invoke(index + 1)
                                         if (failSegmentsFrom > 0 && index + 1 >= failSegmentsFrom) {
                                             DownloadOutcome.Retryable(0, "分片下载注入失败")
                                         } else {
                                             downloadSegment(id, req, state, resource, index, dir, counter)
                                         }
-                                    }
+                                    } ?: return@async null
                                 if (segment is DownloadOutcome.Success) {
                                     val pair =
                                         counter.withLock {
                                             doneBytes += segment.bytes
                                             doneUnits++
+                                            state.consecutiveFailures = 0
                                             doneBytes to doneUnits
                                         }
                                     reportProgress(
@@ -911,27 +1119,34 @@ object DownloadCenter {
                                         pair.second,
                                         currentPlan.resources.size,
                                     )
-                                    state.consecutiveFailures = 0
                                 } else {
-                                    counter.withLock {
-                                        val failures = ++state.consecutiveFailures
-                                        if (failures >= HLS_FAILURE_FUSE) {
-                                            fuseTripped = true
-                                            firstError = DownloadOutcome.Failure("连续分片失败，已停止下载")
-                                        } else if (firstError == null) {
-                                            firstError = segment
+                                    val shouldCancelSiblings =
+                                        counter.withLock {
+                                            if (fuseTripped) return@withLock false
+                                            val failures = ++state.consecutiveFailures
+                                            if (failures >= HLS_FAILURE_FUSE) {
+                                                fuseTripped = true
+                                                firstError = DownloadOutcome.Failure("连续分片失败，已停止下载")
+                                                true
+                                            } else {
+                                                if (firstError == null) firstError = segment
+                                                false
+                                            }
                                         }
+                                    if (shouldCancelSiblings) {
+                                        hlsScopeJob.cancel()
                                     }
                                 }
-                                onSegmentAttempt?.invoke(index + 1)
                                 segment
                             }
                         }
                     try {
                         tasks.awaitAll()
                     } catch (e: CancellationException) {
-                        tasks.forEach { it.cancel() }
-                        throw e
+                        hlsScopeJob.cancel()
+                        coroutineContext.ensureActive()
+                    } finally {
+                        hlsScopeJob.cancel()
                     }
                     counter.withLock { firstError } ?: DownloadOutcome.Success("", doneBytes)
                 }
@@ -1170,34 +1385,45 @@ object DownloadCenter {
             } else {
                 0f
             }
-        val (lastAt, lastP) = lastProgress[id] ?: (0L to -1f)
-        if (progress >= lastP &&
-            (progress - lastP >= PROGRESS_MIN_DELTA || now - lastAt >= PROGRESS_INTERVAL_MS)
-        ) {
-            lastProgress[id] = now to progress
-            onProgress?.invoke(id, progress)
-            update(id, status = null, sync = false) { it.copy(progress = progress, bytes = bytes) }
+        var notifyProgress: Float? = null
+        lock.withLock {
+            val (lastAt, lastP) = lastProgress[id] ?: (0L to -1f)
+            if (progress >= lastP &&
+                (progress - lastP >= PROGRESS_MIN_DELTA || now - lastAt >= PROGRESS_INTERVAL_MS)
+            ) {
+                lastProgress[id] = now to progress
+                notifyProgress = progress
+                val idx = items.indexOfFirst { it.id == id }
+                if (idx >= 0) {
+                    items[idx] = items[idx].copy(progress = progress, bytes = bytes)
+                    publishLocked()
+                }
+            }
+            val (diskAt, diskBytes) = lastDiskWrite[id] ?: (0L to 0L)
+            if (bytes - diskBytes >= DISK_MIN_DELTA_BYTES || now - diskAt >= DISK_INTERVAL_MS) {
+                lastDiskWrite[id] = now to bytes
+                persistLocked(sync = false)
+            }
         }
-        val (diskAt, diskBytes) = lastDiskWrite[id] ?: (0L to 0L)
-        if (bytes - diskBytes >= DISK_MIN_DELTA_BYTES || now - diskAt >= DISK_INTERVAL_MS) {
-            lastDiskWrite[id] = now to bytes
-            persistLocked(sync = false)
-        }
+        notifyProgress?.let { onProgress?.invoke(id, it) }
     }
 
     private fun update(
         id: String,
+        runToken: Long? = null,
         status: Status?,
         sync: Boolean,
         block: (Item) -> Item,
-    ) {
+    ): Boolean =
         lock.withLock {
+            if (runToken != null && taskRunTokens[id] != runToken) return@withLock false
             val idx = items.indexOfFirst { it.id == id }
-            if (idx < 0) return@withLock
+            if (idx < 0) return@withLock false
             items[idx] = block(items[idx])
-            if (status != null) persistLocked(sync = true) else publishLocked()
+            val ok = if (status != null) persistLocked(sync = sync) else true
+            publishLocked()
+            ok
         }
-    }
 
     private fun friendlyError(e: Exception): String {
         val raw = e.message ?: ""
@@ -1213,11 +1439,14 @@ object DownloadCenter {
 
     private fun idOf(req: Request): String = "v${req.vodId}_${safeDownloadDir(req.source)}_${req.episodeIndex}"
 
-    private fun persistLocked(sync: Boolean) {
-        val kv = store ?: return
+    private fun persistLocked(sync: Boolean): Boolean {
+        val kv = store ?: return true
         val arr = JsonX.buildArray(items.map { it.toJson() })
-        kv.putString(KEY_ITEMS, arr.toString(), sync = sync)
-        publishLocked()
+        val ok = runCatching { kv.putString(KEY_ITEMS, arr.toString(), sync = sync) }.getOrDefault(false)
+        if (!ok) {
+            Log.w("DY/Download", "persist downloads failed: putString returned false")
+        }
+        return ok
     }
 
     private fun publishLocked() {

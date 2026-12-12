@@ -1263,11 +1263,11 @@ class DetailViewModel(
             return
         }
         if (existing?.status == DownloadCenter.Status.FAILED) {
-            val retried = DownloadCenter.retry(existing.id)
-            state = state.copy(
-                downloadMsg = if (retried) "已重新加入下载，可在「我的下载」查看" else "重试失败，请稍后再试",
-            )
-            return
+            if (DownloadCenter.retry(existing.id)) {
+                state = state.copy(downloadMsg = "已重新加入下载，可在「我的下载」查看")
+                refreshDownloadsNow()
+                return
+            }
         }
 
         val ep = eps[realIdx]

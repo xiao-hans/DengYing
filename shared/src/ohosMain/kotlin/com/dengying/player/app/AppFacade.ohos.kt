@@ -9,6 +9,7 @@ import com.dengying.player.data.cache.PageCache
 import com.dengying.player.data.download.DownloadCenter
 import com.dengying.player.data.download.DownloadUrlResolver
 import com.dengying.player.data.download.DownloadStorage
+import com.dengying.player.data.net.NetRequestGroup
 import com.dengying.player.data.source.SourceRepository
 import com.dengying.player.data.source.adapters.BttwoAuth
 import com.dengying.player.data.source.discover.DiscoverAdapter
@@ -39,6 +40,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlin.concurrent.Volatile
 import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.AtomicLong
@@ -92,10 +94,10 @@ object OhosApp {
             kvRef = kvStore
             store = Store(kvStore)
             DownloadStorage.init("$dataDir/downloads")
-            DownloadCenter.init(kvStore)
             BttwoAuth.init(kvStore)
             sources = SourceRepository()
             DownloadCenter.setUrlResolver(DownloadUrlResolver.create(sources))
+            DownloadCenter.init(kvStore)
             pageCache = PageCache(kvStore)
             pageCache.pruneExpired()
             sources.classCacheReader = {
@@ -305,19 +307,21 @@ fun searchAll(keyword: String?): Int {
     val t0 = Clock.nowMs()
     val count = searchSourceCount()
     val r = startTask("search:$kw") { emitPartial ->
-        val res = OhosApp.sources.searchAllBudgeted(
-            OhosApp.sources.allSources(), kw, t0,
-            onPartial = { snapshot ->
-                if (searchSession.shouldAdopt(token, kw)) {
-                    emitPartial(
-                        mergedJson(
-                            snapshot.take(120), "search:$kw", true, Clock.nowMs() - t0,
-                            tip = SearchNotice.partialText(snapshot.size, count),
-                        ),
-                    )
-                }
-            },
-        )
+        val res = withContext(NetRequestGroup("ohos-search:$token")) {
+            OhosApp.sources.searchAllBudgeted(
+                OhosApp.sources.allSources(), kw, t0,
+                onPartial = { snapshot ->
+                    if (searchSession.shouldAdopt(token, kw)) {
+                        emitPartial(
+                            mergedJson(
+                                snapshot.take(120), "search:$kw", true, Clock.nowMs() - t0,
+                                tip = SearchNotice.partialText(snapshot.size, count),
+                            ),
+                        )
+                    }
+                },
+            )
+        }
         val tip = when {
             res.items.isEmpty() -> SearchNotice.doneText(0, kw, count)
             res.outcome == PageBudget.Outcome.Expired -> PageBudget.outcomeNotice(res.outcome)
@@ -335,8 +339,9 @@ fun cancelSearch(): Int {
     Log.w("DY/Facade", "cancelSearch called running=${slotRunning.load()}")
     if (slotRunning.load() != 1) return 0
     slotSeq.addAndFetch(1)
-    searchSession.finish(searchSession.current())
-    OhosApp.appScope.launch { ConcurrencyGate.outbound.cancelQueued() }
+    val group = "ohos-search:${searchSession.current()}"
+    searchSession.cancel()
+    OhosApp.appScope.launch { ConcurrencyGate.outbound.cancelQueued(group = group) }
     val kw = searchSession.keyword()
     val tip = SearchNotice.doneText(0, kw, searchSourceCount())
     publishSlot("{\"tag\":${jsonQuote("search:$kw")},\"partial\":false,\"elapsedMs\":0,\"n\":0,\"items\":[],\"cancelled\":true,\"tip\":${jsonQuote(tip)}}")
