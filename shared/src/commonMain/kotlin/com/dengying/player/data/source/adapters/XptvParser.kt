@@ -12,11 +12,9 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
 /**
- * XPTV csp 脚本型站点的纯解析层（当前落地：橙果短剧）。
+ * XPTV 脚本型站点的纯解析层。
  *
- * 这类站点把数据以 Nuxt 扁平数组内嵌在 HTML 的 `<script id="__NUXT_DATA__">` 里：
- * 数组元素既可能是值，也可能是**整数下标**，取字段时必须按 JS 脚本的 `nuxtVal`
- * 规则解引用一次。解析逻辑单独放这里，便于用真实页面样本离线钉住，不发请求。
+ * 从页面内嵌 `<script id="__NUXT_DATA__">` 的 Nuxt 扁平数组中按整数下标解引用并提取业务字段。
  */
 internal object XptvParser {
 

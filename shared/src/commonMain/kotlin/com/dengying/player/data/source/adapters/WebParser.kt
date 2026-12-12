@@ -13,20 +13,9 @@ import com.dengying.player.data.json.JsonX
 import com.dengying.player.data.source.crypto.Digest
 
 /**
- * 网站型源（HTML 正则抓取）的**纯解析层**。
+ * 网站型数据源纯解析层，基于多平台 `Regex` 与 [JsonX] 将 HTML 页面文本映射为业务模型，不包含网络请求。
  *
- * 分界线与 `CmsParser` / `MinoParser` 一致：本文件只做「页面文本 → 结果对象」，
- * 不发请求、不看状态码。控制流（先抓播放页，再决定要不要抓播放器页）留在
- * `:app` 的 `WebAdapter` 里，因为那需要 `HttpClient`。
- *
- * KMP P3：原实现在 `parseDetailHtml` / `resolvePlay` 里用 `org.json` 拼请求头 JSON
- * （`JSONObject().put(...)` → `toString()`）。这里改用 [JsonX.buildObject]，
- * 输出仍是「紧凑、无空格、保持插入顺序」的同一形状——`PlayerFactory.parseHeaders`
- * 只按 key 取值，不依赖顺序，但顺序稳定便于断言。
- *
- * 【为什么正则留在本文件】规则以正则承载，`Regex` 是 kotlin stdlib 的多平台 API，
- * 不需要 expect/actual；只有 lookbehind 在 JS 后端不可用，本文件与原实现一样
- * 不用 lookbehind（`trailingNumber` 用的是 lookahead `(?!.*\d)`，三端都支持）。
+ * 请求头 JSON 统一通过 [JsonX.buildObject] 按插入顺序紧凑序列化，供播放组件读取。
  */
 object WebParser {
 
@@ -48,10 +37,9 @@ object WebParser {
     }
 
     /**
-     * 从详情链接尾段取数字 id（`/view/13691.html` → 13691；无数字则为 0）。
+     * 从链接尾部提取最后一段连续数字作为 ID（如 `/view/13691.html` 返回 `13691`），无数字时返回 `0L`。
      *
-     * `(?!.*\d)` 是**负向先行断言**：只取最后一段连续数字。不能用
-     * `(\d+)$`，因为链接普遍以 `.html` 结尾。
+     * 使用负向先行断言 `(?!.*\d)` 适配带 `.html` 等后缀的链接。
      */
     fun trailingNumber(href: String): Long {
         val m = Regex("(\\d+)(?!.*\\d)").find(href) ?: return 0L
@@ -59,10 +47,9 @@ object WebParser {
     }
 
     /**
-     * 按规则抓搜索页并映射为条目。
+     * 按 [WebRule] 规则解析搜索页 HTML 并映射为 [FetchResult]。
      *
-     * 【FR-108】空列表是 `SuccessNoData`，不是失败——网站型源抓不到条目常见于
-     * 「该站没有这部片」，与「站点挂了」性质不同。
+     * 未匹配到任何条目时返回 `SuccessNoData` 而非失败状态。
      */
     fun parseSearchHtml(source: CmsSource, html: String, rule: WebRule): FetchResult {
         val items = ArrayList<VideoItem>()
@@ -94,15 +81,9 @@ object WebParser {
     }
 
     /**
-     * 解析详情页 → 线路与剧集。
+     * 解析详情页 HTML 为线路与剧集列表，并将所有剧集链接补全为绝对地址。
      *
-     * 面板型（`anchorGroup > 0`）：按锚点切段（本锚点到下一锚点），段内剧集归属对应线路——
-     * **不切段会把导航区的 `<li><a>` 当成剧集、把多条线路混成一条**
-     * （奇优实测：裸跑 45 条 vs 分段 13 条/面板）。
-     *
-     * 无面板型：全页抽取，按线路号分组（正则无线索时统一 1）。
-     *
-     * 剧集链接一律补成绝对地址（相对路径会被 `parseEpisodes` 的 http 校验丢弃）。
+     * 面板型规则（`anchorGroup > 0`）按锚点切分 HTML 区间归属各线路；非面板型全页抽取并按线路号分组（无线索时统一归为 `1`）。
      */
     fun parseDetailHtml(
         source: CmsSource,
@@ -126,8 +107,6 @@ object WebParser {
         val groups = LinkedHashMap<Int, MutableList<String>>()
 
         if (rule.seasonListPattern.isNotEmpty()) {
-            // 容器型：每个匹配项是一「季 / 列表」容器，各自成为一条线路。
-            // 捕获组 1 取容器正文；无捕获组时退化为整个匹配。
             val sre = Regex(rule.seasonListPattern)
             for ((a, m) in sre.findAll(html).withIndex()) {
                 val g = m.groupValues
@@ -196,18 +175,11 @@ object WebParser {
                 out += "$label\$${absolutize(base, href)}"
             }
         }
-        // 「逆转选集 = true」的源把第 1 集放在页面末尾：倒的是**顺序**，
-        // 集名仍跟着自己的链接走（标签与地址不能错配）。
         if (rule.reverseEpisodes) out.reverse()
         return out
     }
 
-    /**
-     * 无面板型：剧集所属线路号。
-     *
-     * 规则里没有可用的线路号捕获组时统一归到 1——这是刻意的降级：
-     * 猜错线路号会把剧集分到不存在的线路下，比「只有一条线」更糟。
-     */
+    /** 返回无面板型规则下的默认线路号 `1`，避免无线路捕获组时误分到不存在的线路。 */
     fun lineNoOf(rule: WebRule): Int = 1
 
     /** 取 URL 的 scheme://host:port */
@@ -215,14 +187,9 @@ object WebParser {
         Regex("^(https?://[^/]+)").find(url)?.groupValues?.getOrNull(1) ?: ""
 
     /**
-     * 播放器页 → 媒体地址。
+     * 从播放器页面正文中提取 `Url`、`Sign`、`From` 常量并按 `mediaUrlTemplate` 拼接最终媒体地址。
      *
-     * 从播放器页正文里取 `const Url` / `const Sign` / `const From` 三个常量，
-     * 按 `mediaUrlTemplate` 拼出最终地址，并把 `headers` 里的 `{page}` 占位
-     * 换成**播放器页地址**（不是播放页地址——防盗链校验的是 iframe 那一层）。
-     *
-     * 缺 `Url` 或 `Sign` 时返回 `null`：原实现在这里是 `if (u != null && s != null)`，
-     * 条件不成立就落到嗅探兜底，不能返回一个「url 为空」的结果。
+     * 同时将请求头模板中的 `{page}` 替换为播放器 `iframeUrl`（用于防盗链校验）；缺少 `Url` 或 `Sign` 时返回 `null`。
      */
     fun playFromPlayerPage(
         rule: WebPlayRule,
@@ -241,12 +208,9 @@ object WebParser {
     }
 
     /**
-     * 两步换链的第二步：换链接口的 JSON 响应 → 最终媒体地址。
+     * 解析换链接口 JSON 响应中 `jsonUrlKey` 指定的媒体地址字段。
      *
-     * 奇优改版后的 `/player/api.php` 返回
-     * `{"code":200,"type":"m3m8","url":"https:\/\/…m3u8"}`（`\/` 是标准 JSON 转义，
-     * 解析后即正常地址）。取 `jsonUrlKey` 指定字段，非 http 开头视为失败返回 `null`
-     * （调用方回落嗅探兜底）。
+     * 若字段缺失或值不以 `http` 开头则返回 `null`，由调用方回退至嗅探。
      */
     fun playFromJsonResponse(rule: WebPlayRule, body: String): PlayResolveResult? {
         val key = rule.jsonUrlKey ?: return null
@@ -256,12 +220,7 @@ object WebParser {
         return PlayResolveResult(url = url, headers = "")
     }
 
-    /**
-     * 播放器链的请求头 JSON。
-     *
-     * `{page}` 占位替换成 [iframeUrl]。输出形状与原来的
-     * `JSONObject().put(k, v).toString()` 一致（紧凑、插入序）。
-     */
+    /** 构造播放器解析链路的紧凑请求头 JSON，并将占位符 `{page}` 替换为 [iframeUrl]。 */
     fun playHeaders(rule: WebPlayRule, iframeUrl: String): String {
         val pairs = ArrayList<Pair<String, Any?>>(rule.headers.size)
         for ((k, v) in rule.headers) {
@@ -270,12 +229,7 @@ object WebParser {
         return JsonX.buildObject(*pairs.toTypedArray()).toString()
     }
 
-    /**
-     * 嗅探兜底的头 JSON：只带 UA 与 Referer（Referer 为**播放页**地址）。
-     *
-     * [ua] 由调用方传入而不是在本文件写死常量：`HttpClient.UA_PC` 属于 `:app` 的
-     * HTTP 层，批 D 才会挪进 `:shared`。在此之前传参比提前搬常量更小改。
-     */
+    /** 构造嗅探兜底场景的请求头 JSON，包含传入的 `User-Agent` 与作为 `Referer` 的播放页地址。 */
     fun sniffHeaders(ua: String, pageUrl: String): String =
         JsonX.buildObject(
             "User-Agent" to ua,
@@ -283,15 +237,9 @@ object WebParser {
         ).toString()
 
     /**
-     * 按白名单关键字嗅探媒体地址（mp4/m3u8）。
+     * 从 HTML 正文中匹配并返回第一个 `.m3u8` 或 `.mp4` 媒体地址，未命中时返回空字符串。
      *
-     * 【为什么不按白名单过滤掉不匹配的】
-     * `sniff` 字段的语义是「这个站点的媒体地址通常长这样」，用于**优先**而不是排除。
-     * 拿不到白名单命中也应该把找到的第一个媒体地址交给播放器试试——
-     * 排除掉只会让本来能播的线路变成「未找到地址」。
-     *
-     * 注意本函数实际**只取第一个 m3u8/mp4**，`sniff` 参数当前未参与筛选，
-     * 这是原实现就有的行为（保留签名以免调用方改动），不要顺手「修好」它。
+     * 保留 [sniff] 参数签名以维持接口兼容，当前实现不以该列表过滤候选地址。
      */
     fun sniffMedia(html: String, sniff: List<String>): String {
         val m = Regex("(https?://[^\"'\\s<>]+?\\.(?:m3u8|mp4)[^\"'\\s<>]*)", RegexOption.IGNORE_CASE)
@@ -299,20 +247,10 @@ object WebParser {
         return m.groupValues.getOrElse(1) { "" }
     }
 
-    // ---------------- slug 型 id（两个BT 这类无数字尾的站点） ----------------
-
     /**
-     * 把详情链接换算成本地条目 id。
+     * 将详情链接换算成本地条目 ID。
      *
-     * `TrailingNumber` 是历史默认行为；`SlugHash` 用于 `/play/ch2mo68f3` 这类
-     * **链接里没有数字**的站点——不换方式的话 `trailingNumber` 恒为 0，
-     * 搜索结果会被整体丢弃（[parseSearchHtml] 要求 `vodId > 0`）。
-     *
-     * `SlugHash` 取 `SHA-256(链接)` 的前 15 个十六进制位，是 60 位正整数：
-     * 对「几千条收藏」这个量级冲突概率可忽略，且**只用作本地键**
-     * （收藏 / 历史 / 进度），不与线上接口交互。
-     *
-     * 【这条算法一旦上线就不能改】改了等于把老用户的收藏全部指向不存在的条目。
+     * `TrailingNumber` 提取末尾数字；`SlugHash` 取链接 SHA-256 的前 15 个十六进制位生成 60 位正整数，用于无数字路径的站点且仅作本地键，算法不可变更。
      */
     fun idOf(href: String, mode: WebIdMode): Long = when (mode) {
         WebIdMode.TrailingNumber -> trailingNumber(href)
@@ -339,10 +277,9 @@ object WebParser {
         pathOf(url).trimEnd('/').substringAfterLast('/')
 
     /**
-     * 从播放页取 `userlink`（签名换链的令牌来源）。
+     * 从播放页提取签名换链所需的 `userlink` 令牌。
      *
-     * 该值**每次请求都会变**，不能缓存到规则或进程内复用；取不到时返回空串，
-     * 由调用方退化用 `"0"`（与站点 JS 的 `window.myuserlink || '0'` 一致）。
+     * 每次请求都会变化，不可缓存或复用；未匹配时返回空串，由调用方回退为 `"0"`。
      */
     fun userlinkOf(rule: WebTokenPlayRule, html: String): String {
         if (rule.userlinkPattern.isEmpty()) return ""
@@ -351,13 +288,9 @@ object WebParser {
     }
 
     /**
-     * 从播放页取**本集**的 `dataid`。
+     * 从播放页提取当前分集的 `dataid`。
      *
-     * 多集条目的播放页里会出现十几个 `dataid`（每集一个），只有 `href` 与当前页
-     * 路径完全相同的那个 `<a>` 才是本集。规则里的 `{path}` 占位就是为此：
-     * 调用方把播放页路径填进去，正则才能精确锚定到当前集。
-     *
-     * 取不到返回空串，调用方必须把它当成「播放链未闭环」，不许猜一个 dataid。
+     * 利用规则中的 `{path}` 占位符匹配当前页路径，从多集链接中精确锚定本集；未匹配时返回空串，不得猜测回退。
      */
     fun dataIdOf(rule: WebTokenPlayRule, html: String, pageUrl: String): String {
         if (rule.dataIdPattern.isEmpty()) return ""
@@ -368,12 +301,7 @@ object WebParser {
         return m.groupValues.getOrElse(1) { "" }.trim()
     }
 
-    /**
-     * 把字符串转成正则字面量。
-     *
-     * 【为何不用 [Regex.escape]】它产出 `\Q...\E` 形式，三端正则引擎对 `\Q` 的支持
-     * 不一致（JVM 支持，Kotlin/Native 与 JS 后端不保证）；逐字符转义是安全的写法。
-     */
+    /** 将字符串逐字符转义为跨平台兼容的正则表达式字面量，避免使用部分引擎不支持的 `\Q...\E` 语法。 */
     private fun escapeLiteral(s: String): String {
         val metas = "\\.^$|?*+()[]{}"
         val sb = StringBuilder(s.length + 8)
@@ -385,27 +313,20 @@ object WebParser {
     }
 
     /**
-     * 换链接口响应 → 媒体地址。
+     * 将换链接口响应解析为 [PlayResolveResult]。
      *
-     * 【必须看业务码，不能只看 HTTP 状态】实测该接口在 `code=401/403/404` 时
-     * **HTTP 仍是 200**（`请提供访问令牌` / `没有权限` / `record not found`），
-     * 只看状态码会把一条错误 JSON 当成功，最终表现为「拿到空地址但不知道原因」。
+     * 必须校验响应体内的业务状态码，部分错误响应（如 401/403/404）仍会返回 HTTP 200。
      */
     fun playFromTokenResponse(rule: WebTokenPlayRule, body: String): PlayResolveResult? {
         val o = JsonX.parseObject(body) ?: return null
         val code = JsonX.int(o, rule.codeKey, -1)
         if (code != rule.okCode) return null
         val list = JsonX.optArray(JsonX.optObject(o, "data"), rule.listKey) ?: return null
-        // 2026-11 真实站点（仙逆剧场版 弑仙之战 ch4mlqyvp）：quality_urls[0] 是
-        // 4K locked:true、url 仅占位符 "1"。盲取 [0] 会把 "1" 当媒体地址交引擎 → "请求失败"。
-        // 跳过 locked 档位与空/无协议占位地址，取第一条真正可播的档位；
-        // 全部不可用 → null，让上层走换源兜底而不是构造非法地址。
         for (i in 0 until list.size) {
             val quality = JsonX.optObjectAt(list, i) ?: continue
             if (JsonX.bool(quality, "locked", false)) continue
             val url = JsonX.str(quality, rule.urlKey, "").trim()
             if (url.isEmpty() || !url.contains("://")) continue
-            // 媒体地址直连，不带自定义请求头（实测带不带 Referer 都返回同一份 m3u8）
             return PlayResolveResult(url = url, headers = "")
         }
         return null

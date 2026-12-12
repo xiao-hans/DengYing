@@ -3,12 +3,7 @@ package com.dengying.player.ui.pages
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
-/**
- * 详情页播放源折叠规则（FR-634）。
- *
- * 当前源就是候选里的普通一条（用选中态区分），不再额外占位：
- * 20 个上限 → 最多铺 20 个候选，第 21 个起收进「更多」。
- */
+/** 验证详情页播放源列表的折叠规则：默认最多展示 20 个候选源（当前源以选中态原位展示），超出部分收拢至更多菜单。 */
 class SourceChipSplitTest {
 
     @Test

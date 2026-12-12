@@ -13,23 +13,9 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
- * 瓜皮影视（WexGuaZi）解析层长期守卫 —— 批 C-6。
+ * 瓜皮影视（WexGuaZi）解析层的协议契约测试，使用按协议构造的合成样本进行校验。
  *
- * ## 为什么没有真金样本
- *
- * 瓜皮鉴权链实测不通（`signIn` 恒 code=400「登录信息不能为空」、
- * `signUp` 恒 code=403「注册失败，用户已经存在」）→ 拿不到 token → 业务接口不可达。
- * 因此本测试的输入全是**按响应协议形状手工构造的合成样本**，
- * 与批 C-2 奇优改版后的处置一致（见 docs/04 §13.4.2 与 §13.8.2）。
- *
- * ## 契约要点（都被下面的用例钉住）
- *
- * 1. `parseSearch` / `parseDetail` / `parsePlay` 接收的是**已解密**的业务 JSON，
- *    形状是 `{"code":..,"list":[..]}` / `{"vod_name":..}` / `{"url":..}`，
- *    **不是**外层信封 `{"code":..,"data":{..}}`。这一层由 `decryptResponse` 剥掉。
- * 2. `vod_id` 三态：数字 / 数字字符串 / 其它 → 0 → 该行被跳过。
- * 3. 解密链任一环节失败都降到 `""`，不抛异常。
- * 4. 请求侧的 AES/RSA/MD5 编排逐位可复现（`requestKey` 是确定性 HEX）。
+ * 验证 `parseSearch` / `parseDetail` / `parsePlay` 对已解密业务 JSON 的解析、`vod_id` 异常值跳过、解密失败静默降级空串及请求侧确定性 HEX 编排。
  */
 class GuapiGoldenTest {
 
@@ -45,8 +31,6 @@ class GuapiGoldenTest {
     )
 
     private fun search(json: String) = GuapiParser.parseSearch(src, json)
-
-    // ---------------- 请求侧：密码学编排 ----------------
 
     @Test
     fun request_key_is_deterministic_uppercase_hex() {
@@ -65,9 +49,7 @@ class GuapiGoldenTest {
     @Test
     fun keys_field_is_base64_of_rsa_block() {
         val keys = GuapiParser.keysField()
-        // RSA-1024 单块密文 = 128 字节 → Base64 无填充时 172 字符（有填充 172）
         assertEquals(172, keys.length)
-        // 每次 RSA 填充随机，故两次不同
         assertTrue(keys != GuapiParser.keysField())
         assertTrue(keys.all { it.isLetterOrDigit() || it == '+' || it == '/' || it == '=' })
     }
@@ -87,7 +69,6 @@ class GuapiGoldenTest {
         assertEquals("61709492A801758E8727DBB79625D9C7", sig)
         assertEquals(32, sig.length)
         assertEquals(sig.uppercase(), sig)
-        // 直接按公式复算，钉住「secret 在后」
         assertEquals(Digest.md5Hex(core + SourceSecrets.GUAPI_SIGNATURE_SECRET).uppercase(), sig)
     }
 
@@ -98,14 +79,12 @@ class GuapiGoldenTest {
 
     @Test
     fun secrets_have_expected_shape() {
-        assertEquals(16, SourceSecrets.GUAPI_AES_KEY.length)      // AES-128
+        assertEquals(16, SourceSecrets.GUAPI_AES_KEY.length)
         assertEquals(16, SourceSecrets.GUAPI_AES_IV.length)
         assertEquals(36, SourceSecrets.GUAPI_SIGNATURE_SECRET.length)
         assertEquals(848, SourceSecrets.GUAPI_RESPONSE_PRIVATE_KEY.length)
         assertEquals(216, SourceSecrets.GUAPI_REQUEST_PUBLIC_KEY.length)
     }
-
-    // ---------------- 搜索：正常路径 ----------------
 
     @Test
     fun search_normal_two_items() {
@@ -133,11 +112,8 @@ class GuapiGoldenTest {
         assertEquals(102L, b.vod_id)
         assertEquals("三体", b.vod_name)
         assertEquals("", b.vod_pic)
-        // null 字面量 → org.json optString 返回 fallback ""（见 §13.7.3 的裁决）
         assertEquals("", b.vod_remarks)
     }
-
-    // ---------------- 搜索：降级路径 ----------------
 
     @Test
     fun search_empty_text_is_request_failed() {
@@ -177,8 +153,6 @@ class GuapiGoldenTest {
         assertEquals(1, r.items.size)
         assertEquals(5L, r.items[0].vod_id)
     }
-
-    // ---------------- 搜索：vod_id 三态 ----------------
 
     @Test
     fun vod_id_numeric_and_numeric_string_accepted() {
@@ -226,21 +200,15 @@ class GuapiGoldenTest {
         }
     }
 
-    // ---------------- 搜索：total ----------------
-
     @Test
     fun total_shapes() {
         assertEquals(42, search("""{"code":200,"list":[{"vod_id":1}],"total":42}""").total)
         assertEquals(42, search("""{"code":200,"list":[{"vod_id":1}],"total":"42"}""").total)
         assertEquals(4, search("""{"code":200,"list":[{"vod_id":1}],"total":4.9}""").total)
-        // null → fallback = items.size
         assertEquals(1, search("""{"code":200,"list":[{"vod_id":1}],"total":null}""").total)
-        // 缺失 → fallback = items.size
         assertEquals(1, search("""{"code":200,"list":[{"vod_id":1}]}""").total)
         assertEquals(0, search("""{"code":200,"list":[]}""").total)
     }
-
-    // ---------------- 详情 ----------------
 
     @Test
     fun detail_normal() {
@@ -255,7 +223,6 @@ class GuapiGoldenTest {
         assertEquals("https://p/1.jpg", item.vod_pic)
         assertEquals("第一段\n第二段", item.vod_content)
         assertEquals("ah_guapi", item._source)
-        // 详情只填 4 个字段，其余保持 null
         assertNull(item.vod_remarks)
         assertNull(item.vod_play_from)
         assertNull(item.vod_play_url)
@@ -299,26 +266,19 @@ class GuapiGoldenTest {
         }
     }
 
-    // ---------------- stripHtml ----------------
-
     @Test
     fun strip_html_rules() {
-        // 注意：`</p>` 与 `<br/>` 各自被独立替换成**一个** `\n`，
-        // 不叠成空行；只有输入本身含 3 个以上连续换行才折叠成 `\n\n`。
         assertEquals("a\nb", GuapiParser.stripHtml("<p>a</p><p>b</p>"))
         assertEquals("a\nb", GuapiParser.stripHtml("a<br/>b"))
         assertEquals("a\n\nb", GuapiParser.stripHtml("a</P><BR/>b"))
-        assertEquals("a", GuapiParser.stripHtml("a</p>"))     // 尾部单个换行被 trim
-        assertEquals("", GuapiParser.stripHtml("<br/>"))       // 全是换行 → trim 后空
+        assertEquals("a", GuapiParser.stripHtml("a</p>"))
+        assertEquals("", GuapiParser.stripHtml("<br/>"))
         assertEquals("line1\n\nline2", GuapiParser.stripHtml("line1\n\n\n\nline2"))
-        assertEquals("s", GuapiParser.stripHtml("  s  "))       // trim 去首尾空白
-        // 只解 &nbsp; 与 &amp;，&lt;/&gt;/&quot; **不解** —— 这是原实现既有行为
-        assertEquals("&&lt;&gt;", GuapiParser.stripHtml("&nbsp;&amp;&lt;&gt;"))  // 前导空格被 trim 掉
+        assertEquals("s", GuapiParser.stripHtml("  s  "))
+        assertEquals("&&lt;&gt;", GuapiParser.stripHtml("&nbsp;&amp;&lt;&gt;"))
         assertEquals("text", GuapiParser.stripHtml("<div class=\"x\">text</div>"))
         assertEquals("", GuapiParser.stripHtml(""))
     }
-
-    // ---------------- 换链 ----------------
 
     @Test
     fun play_normal() {
@@ -338,8 +298,6 @@ class GuapiGoldenTest {
             assertEquals("", GuapiParser.parsePlay(it).url, "for $it")
         }
     }
-
-    // ---------------- 响应解密降级 ----------------
 
     @Test
     fun decrypt_degenerate_returns_empty() {
@@ -361,27 +319,17 @@ class GuapiGoldenTest {
 
     @Test
     fun decrypt_round_trip_with_self_generated_keys() {
-        // 用响应私钥对应的公钥无法从常量推出，故这里只验证「私钥能解开用自己公钥加密的块」
-        // —— 等价于验证 decryptResponse 的 RSA→AES 串联本身可用。
         val key = SourceSecrets.GUAPI_AES_KEY
         val iv = SourceSecrets.GUAPI_AES_IV
         val inner = """{"iv":"$iv","key":"$key"}"""
         val keysB64 = "unused"
-        // 直接构造一个必然失败的响应，确认不会抛异常（真正的正向用例需要私钥对应的公钥，
-        // 而 GUAPI_RESPONSE_PRIVATE_KEY 只给了私钥的一半配对信息，见 §13.8.7 待决）
         val bogus = """{"data":{"keys":"$keysB64","response_key":"00"}}"""
         assertEquals("", GuapiParser.decryptResponse(bogus))
         assertTrue(inner.isNotEmpty())
     }
 
-    // ---------------- 2026-10-31：真信封金样本（tools/dy_capture_1031.py 实抓） ----------------
-    // 「合成样本-only」时代结束：对齐 tools/guazi_run.py 信封后链路 T3 打穿，
-    // 以下用例以线上真信封为基准（业务错误信封 / 加密信封 / 未加密响应）。
-
     @Test
     fun golden_signin_error_envelope_unwraps_to_empty() {
-        // 新设备 signIn 恒 403「用户不存在，请以设备号注册」——错误信封**也带**加密段，
-        // 但业务码先行，不解不落 data（与实测脚本 decode_resp 同口径）
         val env = Golden.text("guapi_signin_env2")
         assertTrue(env.contains("\"code\":403"), "样本即 403 信封")
         assertTrue(env.contains("response_key"), "错误信封也带密钥段")
@@ -390,8 +338,6 @@ class GuapiGoldenTest {
 
     @Test
     fun golden_showone_envelope_decrypts_to_media_url() {
-        // env（原始信封）与 plain（同轮另一请求的明文）是两次独立 showOne——
-        // url 里的时效 token 各自不同，故只钉形状，不互比字节
         val plain = GuapiParser.unwrapEnvelope(Golden.text("guapi_showone_env2"))
         assertTrue(plain.isNotEmpty(), "200 加密信封必须解出明文")
         val r = GuapiParser.parsePlay(plain)
@@ -407,7 +353,6 @@ class GuapiGoldenTest {
 
     @Test
     fun golden_unencrypted_data_object_is_returned_as_is() {
-        // 未加密响应形态：data 无密钥字段 → data 本身即业务对象（序列化返回）
         val out = GuapiParser.unwrapEnvelope("""{"code":200,"msg":"ok","data":{"list":[],"total":0}}""")
         assertEquals("""{"list":[],"total":0}""", out)
     }
@@ -416,20 +361,17 @@ class GuapiGoldenTest {
     fun golden_top_level_payload_without_data_is_passthrough() {
         val out = GuapiParser.unwrapEnvelope("""{"list":[{"vod_id":1}]}""")
         assertEquals("""{"list":[{"vod_id":1}]}""", out)
-        // 无 data 也无业务键 → 空串
         assertEquals("", GuapiParser.unwrapEnvelope("""{"msg":"nothing"}"""))
     }
 
     @Test
     fun golden_expand_param_matches_captured_param() {
-        // 真实 param 串（guapi_param2）：k=v 平铺展开成 JSON，值全为字符串
         val param = Golden.text("guapi_param2")
         assertEquals(
             "{\"vod_d_id\":\"60397\",\"vurl_id\":\"551643\",\"domain_type\":\"8\"," +
                 "\"resolution\":\"720\",\"type\":\"play\"}",
             GuapiParser.expandParam(param),
         )
-        // 无 = 的段丢弃；空段跳过；有效段照收
         assertEquals("{\"a\":\"1\"}", GuapiParser.expandParam("novalue&&a=1"))
         assertEquals("{}", GuapiParser.expandParam("novalue&&"))
         assertEquals("{}", GuapiParser.expandParam(""))
@@ -441,7 +383,6 @@ class GuapiGoldenTest {
         assertEquals(RequestOutcome.SuccessWithData, r.outcome)
         assertEquals(3, r.items.size)
         val first = r.items.first()
-        // vod_id 是数字字符串（"60397"）——三态取值走字符串分支
         assertEquals(60397L, first.vod_id)
         assertEquals("庆余年第二季", first.vod_name)
         assertEquals("", first.vod_remarks)
@@ -461,14 +402,12 @@ class GuapiGoldenTest {
         val item = GuapiParser.parseVurl(src, Golden.text("guapi_vurl_plain2"), 60397L, "庆余年第二季", "p.jpg")
         assertNotNull(item)
 
-        // 480 线 show_type=2 且 param 空 → 跳过；可用线按首次出现序 720/1080
         assertEquals("720" + "$$$" + "1080", item.vod_play_from)
         val lines = item.vod_play_url!!.split("$$$")
         assertEquals(2, lines.size)
         val eps720 = lines[0].split("#")
         assertEquals(36, eps720.size)
         assertEquals("01\$vod_d_id=60397&vurl_id=551643&domain_type=8&resolution=720&type=play", eps720[0])
-        // 每集有自己的 vurl_id；片名/集名走 \$ 前段，末集标题 "36"
         assertTrue(eps720.last().startsWith("36\$vod_d_id=60397&vurl_id="))
         val eps1080 = lines[1].split("#")
         assertEquals(36, eps1080.size)

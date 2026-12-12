@@ -7,14 +7,7 @@ import java.security.spec.X509EncodedKeySpec
 import javax.crypto.Cipher
 
 /**
- * [RsaCipher] 的 JVM 实现（Main 与 jvmMain 共用）
- *
- * 逐字保留原 `data/source/crypto/Rsa.kt` 的行为：
- *  - `KeyFactory.getInstance("RSA")` + `X509EncodedKeySpec`（公钥）/ `PKCS8EncodedKeySpec`（私钥）
- *  - 填充固定 `RSA/ECB/PKCS1Padding`（v1.5；源站按此验签，换 OAEP 全部失败）
- *
- * 【为什么不需要 BouncyCastle】源里给的密钥是 DER 的 base64，
- * X.509 SubjectPublicKeyInfo 与 PKCS#8 正是 JDK 的两种 EncodedKeySpec 直接对应的结构。
+ * [RsaCipher] 的 JVM 与 Android 共用实现，通过 `KeyFactory` 读取 X.509 公钥与 PKCS#8 私钥，并固定使用 `RSA/ECB/PKCS1Padding` 进行加解密。
  */
 actual object RsaCipher {
 
@@ -34,15 +27,9 @@ actual object RsaCipher {
         return c.doFinal(cipherBytes)
     }
 
-    /**
-     * PKCS#1 v1.5 的明文上限 = 密钥字节数 − 11（11 字节是填充开销）。
-     *
-     * 从公钥本身量出模长，而不是写死 117——山楂源是 1024 位（128 字节 → 117），
-     * 但别的源可能是 2048 位，写死会在换源时静默算错分块。
-     */
+    /** 根据公钥模长动态计算 PKCS#1 v1.5 单次加密的明文最大字节数（密钥字节数减去 11 字节填充开销）。 */
     actual fun maxPlainChunk(publicKeyDer: ByteArray): Int {
         val key = KeyFactory.getInstance("RSA").generatePublic(X509EncodedKeySpec(publicKeyDer))
-        // 用安全转换而非 as：非 RSA 密钥（不该出现）应给出明确错误，而不是 ClassCastException
         val rsa = key as? RSAPublicKey
             ?: error("maxPlainChunk 需要 RSA 公钥，实际是 ${key.algorithm}")
         val keyBytes = (rsa.modulus.bitLength() + 7) / 8

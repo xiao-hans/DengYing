@@ -11,17 +11,9 @@ import androidx.compose.ui.platform.LocalContext
 import kotlin.math.roundToInt
 
 /**
- * Android actual：窗口亮度与媒体音量（docs/08 P-04 / P-05）。
+ * Android 端窗口亮度控制器，仅调节当前 `Activity` 窗口亮度并在退出时恢复初始设置。
  *
- * ## 职责边界（docs/08 §2 设计约束 1）
- *
- * 只有本文件的两个类允许触碰窗口与音频 API。`domain` 与 `playback` 里
- * 不出现 `WindowManager`、`AudioManager`（同 S-2 的依赖方向约束）。
- * 手势判定留在 `PlayerScreen`；本文件只做"给一个数值，设置到系统"。
- *
- * 具体语义（亮度对象是当前窗口、起点取值顺序、0.01 下限、谁设置谁恢复、
- * 音量只动媒体流且不弹系统音量条）见 expect 声明处的 Kdoc —— 那些是
- * 迁移前已定稿的行为，actual 必须逐条照做。
+ * 系统窗口与音频 API 访问均收口于本文件，具体边界与默认值策略见 `expect` 声明。
  */
 actual class BrightnessController(private val activity: Activity) {
 
@@ -63,11 +55,7 @@ actual class BrightnessController(private val activity: Activity) {
     }
 }
 
-/**
- * 媒体音量控制（P-05）。
- *
- * 用 `Application` 上下文构造即可：`AudioManager` 不需要 Activity。
- */
+/** Android 端媒体音量控制器，使用 `AudioManager` 调节媒体流音量（可使用 `Application` 上下文构造）。 */
 actual class VolumeController(context: Context) {
 
     private val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -80,7 +68,6 @@ actual class VolumeController(context: Context) {
 
     actual fun adjust(base: Float, fraction: Float): Float {
         if (maxVolume <= 0) return 0f
-        // 音量是整数档：先换算成档位再夹到系统上下限，不越界
         val target = ((base + fraction) * maxVolume).roundToInt().coerceIn(0, maxVolume)
         am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
         return target.toFloat() / maxVolume

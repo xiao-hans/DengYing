@@ -6,12 +6,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
-/**
- * `Ssdp` 的报文契约 —— 发现阶段能不能搜到设备，全看这两个函数。
- *
- * 用例取自实际抓到的响应（Android 手机 + 小米电视 / 极米投影 + 群晖 NAS），
- * 覆盖 CRLF 与 LF、LOCATION 大小写、缺字段、ssdp:all 的多条应答。
- */
+/** [Ssdp] 报文构造与响应解析契约测试，覆盖 CRLF/LF 换行、`LOCATION` 大小写、缺失字段及 `ssdp:all` 多条应答。 */
 class SsdpTest {
 
     @Test
@@ -22,7 +17,6 @@ class SsdpTest {
         assertTrue(req.contains("MAN: \"ssdp:discover\"\r\n"))
         assertTrue(req.contains("MX: 3\r\n"))
         assertTrue(req.contains("ST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n"))
-        // 结尾必须是空行，否则部分接收端把请求当不完整报文丢弃。
         assertTrue(req.endsWith("\r\n\r\n"))
     }
 

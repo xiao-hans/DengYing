@@ -3,10 +3,9 @@ package com.dengying.player.ui.update
 import com.dengying.player.platform.KeyValueStore
 
 /**
- * 更新提示的本地状态：上次检查时间与已忽略的 release tag。
+ * 更新提示的本地持久化封装，记录上次检查时间与已忽略的 release tag。
  *
- * 与 Store 共用同一个 KV，但只写两个独立键，不触碰用户资产。KV 为 null 时
- * 退化成进程内状态：本次运行仍能提示，重启后忘记「已忽略」，不会崩溃。
+ * 当传入的 [KeyValueStore] 为 `null` 时自动退化为仅进程内有效的内存状态。
  */
 class UpdatePrefs(private val kv: KeyValueStore?) {
 

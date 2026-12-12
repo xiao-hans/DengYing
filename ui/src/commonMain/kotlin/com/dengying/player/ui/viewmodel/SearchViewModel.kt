@@ -20,11 +20,9 @@ import com.dengying.player.domain.search.SearchSession
 import kotlinx.coroutines.launch
 
 /**
- * 搜索页 —— 多源聚合搜索 + 搜索历史（FR-201/202/203/204/205/206/207/208/209）
+ * 管理搜索页的多源聚合搜索与搜索历史状态。
  *
- * 这里集中了原工程最复杂的两组并发契约：
- *  - **FR-207 会话序号**：换词/取消后，旧搜索的 `await` 回来不得覆盖新结果
- *  - **NFR-003 完成度**：预算耗尽时结果可能不完整，必须告知用户
+ * 通过会话序号隔离并发搜索结果，防止旧请求覆盖新词条；当并发预算耗尽导致结果不完整时向界面提示完成度状态。
  */
 class SearchViewModel(
     private val repo: SourceRepository,
@@ -48,7 +46,7 @@ class SearchViewModel(
     var state by mutableStateOf(UiState())
         private set
 
-    /** FR-207：会话序号。判定"这次 await 回来后是否仍是当前会话" */
+    /** 搜索会话令牌，用于校验异步返回结果是否仍属于当前有效搜索。 */
     private val session = SearchSession()
 
     private companion object {
@@ -76,7 +74,7 @@ class SearchViewModel(
         state = state.copy(keyword = v)
     }
 
-    /** FR-208：实际参与搜索的源数量（口径与聚合层筛选一致，且含覆盖层） */
+    /** 统计当前实际参与搜索的片源数量（含用户覆盖配置，口径与聚合层一致）。 */
     fun searchSourceCount(): Int = SearchNotice.countSearchable(
         CmsSources.ALL.map {
             SearchNotice.SearchableSource(enabled = repo.isSourceEnabled(it), capsSearch = capsOf(it).search)
@@ -84,12 +82,9 @@ class SearchViewModel(
     )
 
     /**
-     * 拉爱奇艺联想词（未搜索时的输入提示）。
+     * 加载输入关键词对应的搜索联想词。
      *
-     * **失败静默**：联想是锦上添花，网络抖动时弹一条错误只会干扰输入。
-     * 唯一的例外是「没有可展示条目」——那时也不提示，直接不显示该区块。
-     *
-     * 会话序号沿用 [SearchSession]：快速连续输入时，旧词的联想回来不得覆盖新词的。
+     * 失败或无结果时静默处理且不展示联想区块，并沿用 [SearchSession] 防止旧词结果覆盖当前输入。
      */
     fun loadSuggest(keyword: String) {
         val kw = keyword.trim()
@@ -99,25 +94,19 @@ class SearchViewModel(
             return
         }
         val token = suggestSession.begin(kw)
-        // 防抖在 [SuggestDebouncer] 里做：提交前先取消上一次等待，
-        // 否则每敲一个字都各睡 300ms 再各发一次请求。
         suggestDebounce.submit {
             val feed = try {
                 DiscoverAdapter.iqiyiSuggest(kw)
             } catch (e: Exception) {
                 null
             }
-            // 过期会话（用户已改词）→ 丢弃
             if (!suggestSession.shouldAdopt(token, state.keyword.trim())) return@submit
-            // 过滤规则在 domain 层（可单测），见 DiscoverRules.suggestItems
             state = state.copy(suggest = DiscoverRules.suggestItems(feed))
         }
     }
 
     fun doSearch() {
         val kw = state.keyword.trim()
-        // FR-207：判据抽在 SearchSession.shouldSkip，且**不再因"正在搜索"而拒绝**——
-        // 那是改动前的行为，会让用户换词时点搜索没反应。
         if (session.shouldSkip(kw, state.results.isNotEmpty())) {
             if (kw.isEmpty()) state = state.copy(tip = "请输入片名")
             return
@@ -130,42 +119,31 @@ class SearchViewModel(
             searching = true,
             searched = true,
             tip = SearchNotice.searchingText(count),
-            // FR-207：换词时**不清空结果**——立刻清空会让用户看到列表先消失再逐条出现（闪烁）。
-            // 旧结果保留到新结果到达，由序号判定保证替换来自当前会话。
         )
 
-        // 搜索历史：副作用而非用户显式动作，失败不清空结果也不弹提示
-        // （搜索本身已成功，打断它反而更差）
         viewModelScope.launch { store.addSearchHistory(kw) }
         reloadHistory()
 
         viewModelScope.launch {
             try {
-                // 流式：每个源返回立即上屏，不等全部源
                 val r = repo.searchAllBudgeted(
                     repo.allSources(), kw, com.dengying.player.platform.Clock.nowMs(),
                 ) { partial ->
-                    // FR-207：过期会话的部分结果也丢弃——否则旧词的结果会闪进新词的列表
                     if (session.shouldAdopt(token, kw)) {
                         state = state.copy(results = partial)
                     }
                 }
 
-                // FR-207 关键判定：await 回来后若已不是当前会话，本次结果整体丢弃。
                 if (!session.shouldAdopt(token, kw)) return@launch
 
                 state = state.copy(
                     results = r.items,
-                    // 结果列表本身就是事实：慢源没等到时只显示已返回的内容即可，
-                    // 不再加「部分结果…」提示条（用户明确要求去掉这一块）。
                     tip = if (r.items.isEmpty()) SearchNotice.doneText(0, kw, count) else "",
                 )
             } catch (e: Exception) {
                 if (!session.shouldAdopt(token, kw)) return@launch
                 state = state.copy(results = emptyList(), tip = "搜索失败，请检查网络")
             } finally {
-                // FR-207：只有当前会话能结束自己——旧会话迟到的收尾不得把
-                // "搜索中"置回 false（那会让提示在新搜索还在跑时提前消失）。
                 if (session.finish(token)) {
                     state = state.copy(searching = false)
                 }
@@ -179,11 +157,9 @@ class SearchViewModel(
     }
 
     /**
-     * FR-207：取消当前搜索。
+     * 取消当前进行中的搜索请求。
      *
-     * 两件事都要做，缺一不可：
-     * 1. **推进序号**使在途结果失效
-     * 2. **丢弃闸门里排队的请求**——否则它们仍会逐个执行、占着并发空位
+     * 推进 [SearchSession] 序号以作废在途结果，并丢弃并发闸门中排队等待的请求。
      */
     fun cancelSearch() {
         if (!state.searching) return
@@ -202,7 +178,6 @@ class SearchViewModel(
 
     fun onDeleteHistory(kw: String) {
         viewModelScope.launch {
-            // FR-507：未落盘则不刷新列表并给可见提示
             if (store.removeSearchHistory(kw)) {
                 state = state.copy(history = store.getSearchHistory())
             } else {
@@ -211,7 +186,7 @@ class SearchViewModel(
         }
     }
 
-    /** FR-505：先确认再写 */
+    /** 触发清空搜索历史的二次确认弹窗。 */
     fun requestClearHistory() {
         state = state.copy(showClearConfirm = true)
     }

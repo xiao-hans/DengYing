@@ -8,50 +8,9 @@ import com.dengying.player.data.net.HttpClient
 import com.dengying.player.platform.Clock
 
 /**
- * 适配器：桔子（橘汁 JuZhi）—— protobuf + AES-256-ECB + AES-128-CBC + RSA-PKCS1
+ * 桔子（橘汁 JuZhi）网络适配器，负责 `zone`/搜索/详情/换链端点的 HTTP 收发、6 小时二级公钥缓存与经 [JuzhiRoot.resolve] 获取的动态根域调度。
  *
- * 接口形态（AH 接口清单 §1.2）：
- *   POST /api/v5/find/app/zone          一级域名/二级公钥下发（RSARequestProto）
- *   POST /api/proto/v5/drama/search     搜索   {searchKeys, page, pagesize}
- *   POST /api/proto/v5/drama/getDetail  详情   {id}
- *   POST /api/proto/v5/videoUsableUrl   换链   {vodPlayFrom, playUrl}
- *
- * 协议要点（逐条对照逆向规则）：
- *  - 请求头 `publicParams` = `{"paramsData":"<hex>"}`，
- *    `<hex>` = AES-128-CBC/PKCS7(设备参数 JSON, key=iv=`JUZHI_PUBLIC_PARAMS_KEY`) 的密文 hex。
- *    设备参数**键序固定**（服务端可能校验），末尾追加 timestamp / random_str /
- *    sig(RSA(timestamp+random+vApp)) / sig2=aesSign[0:8] / sig3=aesSign[8:]，其中
- *    aesSign = Base64(AES-256-ECB/PKCS7(timestamp+random, key=requestKey2))。
- *  - 二级公钥：`RSARequestProto`（f1 timestamp, f2 RSA(timestamp+random16),
- *    f3 fake1, f4 random16, f5 fake2），响应 `ApiResult`（f1=code，f3=data），
- *    data 内 f2..f5 文本顺序拼接 = 二级公钥 PEM（**跳过 f1**）。
- *  - 业务请求：`SecureRequestProto`（f1/f2 = 8 位随机前缀 + AES-256-ECB Base64 密文
- *    从第 20 字节切开，f3 fake, f4 timestamp, f5 random8）。
- *  - 换链：`ParsePlayUrlBean` f1=播放地址、f6=自定义请求头数组（每项 f1=key, f2=value）、
- *    **f9=失败原因**（换链不成功时 f1 原样回显 token）。
- *
- * 实测修正（2026-10-04，逆向规则与真实响应不符的两处，**均以实测为准**）：
- *  1. 搜索结果行的 `id` 是 **varint**（DramaItem.f3），不是字符串。规则里
- *     `juPbFirst(item, 3)` 当文本读会取到空串 → 详情请求 `id=` 为空 → 服务端
- *     回 `code=100010 参数解析异常`。
- *  2. 换链参数 `vodPlayFrom` 必须传 `Video.f9`（线路机器标识，如 `Ksvideo`、
- *     `bytedance`、`zijianm3u8`），**不能传 f10 的中文线路名**（"蓝光1"）。
- *     传中文名服务端查不到解析配置，回 f9=找不到视频源对应的解析配置 并把
- *     token 原样回显到 f1。
- *
- * 另注：Drama 里 f10 是 wire type 5（fixed32），解析必须跳过而不是中断，
- * 否则 f10 之后的字段（含 repeated Video 分集）全部丢失。[Protobuf.readFields] 已正确跳过。
- *
- * 二级公钥服务端轮换，缓存 6 小时（与规则一致）。
- *
- * 【根域动态下发（AH 接口清单「二、动态下发层」）】业务根域不再写死：每次取根域都
- * 经 [JuzhiRoot.resolve]，由它读服务端下发文件并缓存 15 分钟；下发失败回退
- * `source.api`（写死兜底）。迁移前 `source.api` = `http://103.36.167.27:18004` 已 502，
- * 这就是本改造的原因。
- *
- * 【KMP P3 批 C-7 切分】协议层（设备参数拼串、protobuf 请求/响应、三处解析）已全部
- * 迁至 `shared` 的 [JuzhiParser]，本文件只保留 HTTP 收发与二级公钥缓存这两个
- * 依赖网络/时序的部分。org.json 与 `java.net.URLEncoder` 均已从此文件移除。
+ * 协议编码、加密与字段解析均委托给 [JuzhiParser]；注意搜索结果 `id`（`DramaItem.f3`）为 varint、换链 `vodPlayFrom` 须传机器标识 `Video.f9`，且 `Drama.f10`（wire type 5）需由 [Protobuf.readFields] 跳过。
  */
 object JuzhiAdapter {
 
@@ -100,7 +59,6 @@ object JuzhiAdapter {
         val body = JuzhiParser.zoneRequestBytes(now, randomStr)
 
         val headers = v5Headers(com.dengying.player.core.SourceSecrets.JUZHI_PRIMARY_PUBLIC_KEY)
-        // 原始 protobuf 字节收发：Base64 文本会被服务端判 400（实测）
         val r = HttpClient.postBinary(
             "$base/api/v5/find/app/zone", body, headers, CONNECT_MS, READ_MS,
         )
@@ -134,7 +92,6 @@ object JuzhiAdapter {
             return null
         }
 
-        // 服务端轮换二级公钥 → 强制刷新后重试一次（与规则一致）
         val refreshed = secondLevelKey(base, true)
         if (refreshed.isEmpty() || refreshed == second) return null
         val r2 = HttpClient.postBinary(
@@ -172,7 +129,6 @@ object JuzhiAdapter {
         from: String,
     ): PlayResolveResult {
         if (token.isEmpty()) return PlayResolveResult()
-        // 已经是媒体地址：直接播
         if (JuzhiParser.isMediaUrl(token)) return PlayResolveResult(url = token, headers = "")
 
         var playUrl = token

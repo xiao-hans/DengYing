@@ -8,12 +8,7 @@ import kotlin.test.Test
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
-/**
- * 发现页源优选（计划 14 目标 8）。
- *
- * 发现页的承诺是「刷到即看」：关掉的源、有已知播放缺口的源一律不进池。
- * 这条规则以前散在页面里、没有测试；现在收敛到 [playableInDiscover] 便于回归。
- */
+/** 发现页源过滤逻辑单元测试，验证 [playableInDiscover] 能剔除已禁用或存在已知播放缺陷的片源。 */
 class DiscoverSourcePickTest {
 
     private fun video(source: String?) = VideoItem(vod_id = 1L, vod_name = "测试影片", _source = source)
@@ -28,7 +23,6 @@ class DiscoverSourcePickTest {
     @Test
     fun 有播放缺口的源不进池() {
         val gapped = CmsSources.ALL.firstOrNull { !it.playGap.isNullOrEmpty() }
-        // 清单里若一个缺口源都没有，这条断言无意义，直接跳过（当前清单里有 ah_ap2233）
         if (gapped == null) return
         assertFalse(playableInDiscover(video(gapped.key), SourceRepository()))
     }

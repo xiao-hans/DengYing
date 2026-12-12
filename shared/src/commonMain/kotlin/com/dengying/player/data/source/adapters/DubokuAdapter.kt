@@ -10,20 +10,9 @@ import com.dengying.player.platform.Clock
 import com.dengying.player.platform.UrlCodec
 
 /**
- * 适配器：独播库（dbokutv）—— Java LCG 签名 JSON + 自定义解码
+ * 独播库（dbokutv）网络适配器，基于 Java 48 位 LCG 签名与自定义路径解码编排搜索、详情与播放请求。
  *
- * 接口形态（AH 接口清单 §1.11）：
- *   GET {api}/vodsearch{sign}&wd=<关键词>     搜索 → 数组 [{Name, Rating, Tag, DId, TnId}]
- *   GET {api}{detailPath}{sign}               详情 → {Name, Playlist:[{EpisodeName, VId}], ...}
- *   GET {api}{playPath}{sign}                 播放 → {HId} → 解码得最终地址
- *
- * 签名 `{sign} = ?sign={a1}&ssid={b64url}&token={a2}`，由 Java 48 位 LCG 派生（见 crypto/JavaRandom）。
- * 详情/播放路径由服务端返回的 `DId` / `VId` 经「每 10 字符一组反转 + Base64」解码得到。
- *
- * 解析与解码已抽到 `DubokuParser`（KMP P3 批 C-5，commonMain）；本对象只留 HTTP 编排：
- * 连接超时、参数编码（[com.dengying.player.platform.UrlCodec]）、签名时间戳（[Clock.nowMs]）、`HttpClient.UA_PC`。
- *
- * 实测（2026-10-04）：搜索「庆余年」返回真实数据；`/vodsearch?wd=` 无签名被拒（400）。
+ * 负责 HTTP 超时、参数编码（[UrlCodec]）、签名时间戳（[Clock.nowMs]）与请求头设置，响应解析与解码委托给 [DubokuParser]。
  */
 object DubokuAdapter {
 

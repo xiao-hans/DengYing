@@ -5,17 +5,10 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
-/**
- * `CastUtil` 的纯函数契约（FR-419 / FR-423）。
- *
- * PR #6 之前文档明确写「纯函数也没有单测」——这些用例把判定顺序、
- * 入口禁用、文案分流三条口径固化，供投屏通道接线后回归。
- */
+/** [CastUtil] 纯函数契约测试，验证投屏判定顺序、入口禁用条件与提示文案分流逻辑。 */
 class CastUtilTest {
 
     private val url = "https://cdn.example.com/master.m3u8"
-
-    // ---------------------------------------------------------------- 可投性
 
     @Test
     fun `isCastableUrl 只认 http 与 https`() {
@@ -72,11 +65,8 @@ class CastUtilTest {
         assertTrue(needs != notReady)
     }
 
-    // ---------------------------------------------------------------- 失败分流
-
     @Test
     fun `地址失效优先于链路阶段`() {
-        // 即使发生在连接阶段，没有地址也要归到「地址失效」，让用户去重解析而不是反复重连
         for (stage in CastUtil.Stage.entries) {
             assertEquals(
                 CastUtil.FailureKind.AddressGone,

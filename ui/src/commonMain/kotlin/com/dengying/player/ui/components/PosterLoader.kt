@@ -6,22 +6,9 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 
 /**
- * 海报加载的**调度**部分：单飞去重 + 并发上限 + 内存缓存回填。
+ * 海报加载的跨平台调度器，负责单飞去重、并发上限控制与内存缓存回填。
  *
- * ## 为什么把它从 `Poster.kt` 搬出来并做成泛型
- *
- * 这里的逻辑（同一 URL 只下载一次、等待者挂起而不是轮询、并发不超过 N）是
- * `Poster.kt` 里唯一**值得测也测得了**的部分，其余是 Compose 渲染与平台 IO。
- * 搬出来之后 `decoder` 由调用方注入，测试可以塞一个可控的假解码器，
- * 不必碰 `PosterFetch` / `PosterDecoder` 两个 expect object。
- *
- * 泛型 [T] 而不是写死 `ImageBitmap`：`ImageBitmap` 在 commonTest 里造不出来
- * （它需要平台图形栈），用 `String` 之类的值类型即可完整覆盖调度语义。
- *
- * ## 契约
- *
- * - `decode` 不抛异常：失败返回 null。等待者拿到的是与真正下载者**同一个结论**。
- * - 下载者协程被取消时，等待者不会永远挂起（见 `finally` 里的兜底 `complete`）。
+ * 使用泛型 [T] 解耦平台图形类型；注入的解码器失败时返回 `null`，所有等待同一 URL 的协程共享同一结果，且下载协程取消时通过兜底唤醒避免等待者永久挂起。
  */
 internal class PosterLoader<T : Any>(
     /** 全局并发上限：同时在飞的下载总数 */
@@ -65,7 +52,6 @@ internal class PosterLoader<T : Any>(
     suspend fun load(url: String): T? {
         if (url.isEmpty()) return null
 
-        // 同一 URL 只让一个请求真的下载，其余挂起等同一份结果
         val mine = CompletableDeferred<T?>()
         val claimed = lock.withLock {
             if (inflight.add(url)) {
@@ -76,14 +62,11 @@ internal class PosterLoader<T : Any>(
             }
         }
         if (!claimed) {
-            // 对方可能刚在「加入 inflight」与「登记 results」之间被取消掉结果表——
-            // 取不到信号时退化为自己下载，而不是返回 null 让调用方显示占位
             val other = lock.withLock { results[url] }
             return if (other != null) other.await() else null
         }
 
         try {
-            // 先拿域名许可再拿全局许可，防止慢域名把全局名额占满导致其他域名饿死
             val hostSem = hostSemaphoreFor(url)
             val value = if (hostSem != null) {
                 hostSem.withPermit {
@@ -95,10 +78,6 @@ internal class PosterLoader<T : Any>(
             mine.complete(value)
             return value
         } finally {
-            // 【必须兜底完成】调用方协程被取消（滚出屏幕、换分类）时 `withPermit`
-            // 会抛 CancellationException，上面那行 `complete` 来不及执行——
-            // 不在这里补上，等待同一张图的其他 Composable 会永远挂起。
-            // `complete` 对已完成的 Deferred 是空操作，不会覆盖真实结果。
             mine.complete(null)
             lock.withLock {
                 inflight.remove(url)

@@ -4,16 +4,7 @@ import com.dengying.player.core.VideoItem
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
-/**
- * `SearchRelevance` 的契约用例（FR-201 补充）
- *
- * 核心不变式：
- *  1. 相关度分档：精确 > 前缀 > 包含 > 分词覆盖
- *  2. 年份/演员弱加成不推翻标题优先级
- *  3. 同分保持到达顺序（稳定排序）
- *  4. 全半角/书名号归一后仍正确匹配
- *  5. 空关键词原样返回
- */
+/** [SearchRelevance] 排序与相关性契约测试，覆盖精确/前缀/包含/分词档位、辅助字段弱加成、同分稳定排序、字符归一及空关键词处理。 */
 class SearchRelevanceTest {
 
     private fun item(name: String, year: String? = null, actor: String? = null, director: String? = null) =
@@ -45,7 +36,6 @@ class SearchRelevanceTest {
             listOf(item("余年庆"), item("庆余年第二季")),
             "庆余年",
         )
-        // "余年庆" 不含完整 "庆余年"，只能靠分词覆盖；"庆余年第二季" 是前缀命中
         assertEquals(listOf("庆余年第二季", "余年庆"), names(result))
     }
 
@@ -55,7 +45,6 @@ class SearchRelevanceTest {
             listOf(item("庆余年", "2019"), item("庆余年", "2024")),
             "庆余年 2019",
         )
-        // 两者标题都前缀命中"庆余年"，年份 2019 命中者靠前
         assertEquals(listOf("庆余年"), names(result).distinct())
         assertEquals("2019", result.first().vod_year)
     }
@@ -66,7 +55,6 @@ class SearchRelevanceTest {
             listOf(item("余年庆", actor = "庆余年"), item("庆余年")),
             "庆余年",
         )
-        // 标题精确命中（100）必须压过演员命中（40+2），即使演员项先到达
         assertEquals("庆余年", result.first().vod_name)
     }
 
@@ -76,7 +64,6 @@ class SearchRelevanceTest {
             listOf(item("余年庆", actor = "庆余年"), item("余年庆")),
             "庆余年",
         )
-        // 两者都在分词覆盖档（40），演员命中 +2 排前面，但不越过标题精确/前缀档
         assertEquals("庆余年", result.first().vod_actor)
     }
 
@@ -86,7 +73,6 @@ class SearchRelevanceTest {
             listOf(item("《庆余年》"), item("庆余年")),
             "庆余年",
         )
-        // 两者归一后都是"庆余年"，精确匹配同分，保持原顺序
         assertEquals(listOf("《庆余年》", "庆余年"), names(result))
     }
 
@@ -110,7 +96,6 @@ class SearchRelevanceTest {
             listOf(item("余年庆"), item("余年")),
             "庆余年",
         )
-        // "余年庆" 命中 2/3 词，"余年" 命中 1/3 词
         assertEquals(listOf("余年庆", "余年"), names(result))
     }
 
@@ -134,8 +119,6 @@ class SearchRelevanceTest {
             listOf(item("庆余年"), item("庆余年", actor = "张若昀")),
             "年",
         )
-        // 关键词长度 1，演员字段不加成；两者标题都包含"年"，同分保持原序。
-        // 演员项放在第二位，若误加成会翻到前面。
         assertEquals(listOf("庆余年", "庆余年"), names(result))
         assertEquals(null, result.first().vod_actor)
     }

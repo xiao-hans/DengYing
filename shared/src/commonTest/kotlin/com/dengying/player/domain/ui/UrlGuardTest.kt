@@ -5,18 +5,10 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.test.Test
 
-/**
- * 播放地址校验的契约用例（SEC-005）
- *
- * 两条验收：只接受 http/https；拒绝内网与回环。
- * 另加一条实测修正：「命中清单」是放行加速而非唯一准入——
- * 否则会误杀 CDN 线路（媒体在 cdn-3.example.net，而源 api 在 xxxapi.com）。
- */
+/** 播放地址安全校验契约测试，验证仅允许 http/https 协议、拦截内网与回环地址，并确保非源站域名不被误拦。 */
 class UrlGuardTest {
 
     private val knownHosts = listOf("jyzyapi.com", "huyazy.net", "www.wdbay.com")
-
-    // ---- 协议白名单 ----
 
     @Test
     fun `只接受 http 与 https`() {
@@ -46,8 +38,6 @@ class UrlGuardTest {
         assertEquals(UrlGuard.Verdict.RejectEmpty, UrlGuard.checkPlayUrl(null, knownHosts).verdict)
     }
 
-    // ---- 内网与回环（威胁模型真正要防的）----
-
     @Test
     fun `拒绝回环地址`() {
         for (u in listOf("http://127.0.0.1:8080/a", "http://127.1.2.3/a", "http://[::1]/a")) {
@@ -72,7 +62,6 @@ class UrlGuardTest {
 
     @Test
     fun `拒绝链路本地地址含云元数据服务`() {
-        // 169.254.169.254 是 SSRF 的经典目标
         assertEquals(
             UrlGuard.Verdict.RejectPrivate,
             UrlGuard.checkPlayUrl("http://169.254.169.254/latest/meta-data/", knownHosts).verdict,
@@ -88,13 +77,10 @@ class UrlGuardTest {
 
     @Test
     fun `172 网段只拒绝 16 到 31`() {
-        // 172.15 与 172.32 都是公网——按 172 整段拒绝会误杀
         assertTrue(UrlGuard.checkPlayUrl("http://172.15.0.1/a", knownHosts).allowed)
         assertTrue(UrlGuard.checkPlayUrl("http://172.32.0.1/a", knownHosts).allowed)
         assertFalse(UrlGuard.checkPlayUrl("http://172.16.0.1/a", knownHosts).allowed)
     }
-
-    // ---- 清单命中是加速而非准入 ----
 
     @Test
     fun `命中清单的地址判 ok`() {
@@ -106,15 +92,11 @@ class UrlGuardTest {
 
     @Test
     fun `未命中清单的公网地址放行但标记 offList`() {
-        // 媒体地址普遍来自 CDN，域名与源 api 主机不同。
-        // 严格白名单会把绝大多数可播线路误杀。
         val r = UrlGuard.checkPlayUrl("https://cdn-3.example.net/seg/1.ts", knownHosts)
         assertEquals(UrlGuard.Verdict.OkOffList, r.verdict)
         assertTrue(r.allowed, "公网 CDN 必须放行")
         assertTrue(r.offList, "但要标记供上层收紧")
     }
-
-    // ---- 主机提取 ----
 
     @Test
     fun `主机提取去除端口与用户信息`() {

@@ -5,14 +5,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 
-/**
- * `LruCache` 的访问序语义。
- *
- * 这组用例的存在理由：`DetailViewModel.altCache` 原先是手写 LinkedHashMap，
- * 命中不重排 = FIFO 而非 LRU（一款常看的片只因第一次看得早，反而先被淘汰）。
- * 修好之后那段逻辑依赖 `viewModelScope`，无法在 `:ui:jvmTest` 里断言，
- * 所以把语义下沉到这里钉死。
- */
+/** 验证 `LruCache` 按最近访问顺序淘汰条目的语义（命中后刷新访问次序，而非先进先出）。 */
 class LruCacheTest {
 
     @Test
@@ -41,11 +34,9 @@ class LruCacheTest {
         c.put("a", "1")
         c.put("b", "2")
 
-        // 命中 a：FIFO 下顺序不变，LRU 下 a 移到表尾
         assertEquals("1", c.get("a"))
         assertEquals(listOf("b", "a"), c.keysInOrder())
 
-        // 再写入 c：LRU 应淘汰 b（最久未用），FIFO 会淘汰 a
         c.put("c", "3")
         assertEquals("1", c.get("a"), "刚用过的 a 不该被淘汰")
         assertNull(c.get("b"), "b 才是最久未用的")
@@ -57,7 +48,6 @@ class LruCacheTest {
         c.put("hot", "H")
         c.put("cold", "C")
 
-        // 模拟「常看 hot，冷落 cold」
         repeat(5) { c.get("hot") }
         c.put("new", "N")
 

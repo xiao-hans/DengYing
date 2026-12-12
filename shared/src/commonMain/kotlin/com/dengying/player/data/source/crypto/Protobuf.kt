@@ -1,15 +1,9 @@
 package com.dengying.player.data.source.crypto
 
 /**
- * 最小 protobuf 读写器（wire type 0/1/2/5）
+ * 最小 protobuf 读写器，支持 wire type 0（varint）、1（64 位定长）、2（长度前缀）及 5（32 位定长跳过），不支持 map/group。
  *
- * 用途：桔子源的请求/响应体是 protobuf（无 .proto 工具链，字段表由规则逆向得出）。
- * 只实现逆向所需的子集：varint、64 位定长、32 位定长（跳过）、长度前缀；不处理 map/group。
- *
- * 【关键：wire type 5 必须跳过而不是中断】
- * 桔子 Drama 的 f10 是 fixed32；若解析器遇到未知 wire type 就 break，
- * f10 之后的字段（含 repeated Video 分集）会全部丢失，表现为"详情拿到名字但一集都没有"。
- * 原 ArkTS 版在这一点上已有注释，此处实现保持同样行为。
+ * 遇到 wire type 5 时跳过 4 字节而非中断解析，防止后续字段丢失。
  */
 object Protobuf {
 
@@ -46,10 +40,9 @@ object Protobuf {
         }
 
         /**
-         * varint 写入。
+         * 写入 varint 编码值。
          *
-         * 用 Long 而不是 Int：protobuf 的 varint 是无符号语义，
-         * 32 位值 0x80000000 起用 Int 会死循环（`v > 0x7f` 恒真且移位补 1）。
+         * 使用 `Long` 处理无符号语义，避免最高位为 1 的 32 位值在移位循环中无法收敛。
          */
         private fun pushVarint(value: Long) {
             var v = value
@@ -97,7 +90,6 @@ object Protobuf {
             result = result or ((b.toLong() and 0x7F) shl shift)
             if (b and 0x80 == 0) break
             shift += 7
-            // 防御：畸形输入里 shift 会无限增长，5 段（35 位）后按非法处理
             if (shift > 63) return result to p
         }
         return result to p
@@ -138,7 +130,7 @@ object Protobuf {
                 }
                 5 -> {
                     if (pos + 4 > bytes.size) return out
-                    pos += 4   // fixed32：跳过，不保留（本项目不用该字段值）
+                    pos += 4
                 }
                 else -> return out
             }

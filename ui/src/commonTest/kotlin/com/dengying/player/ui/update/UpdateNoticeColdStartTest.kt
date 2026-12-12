@@ -4,13 +4,7 @@ import kotlin.test.Test
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
-/**
- * 冷启动自动更新的「一次」语义（计划 14 目标 9）。
- *
- * 回归的 bug：导航根层的 `LaunchedEffect(Unit)` 在每次进入根图时都会触发，
- * 切页/重建都算一次，于是每回根页面都可能弹更新框。闸门只放行进程内第一次冷启动；
- * 手动检查走 `manualCheck`，不受闸门约束。
- */
+/** 验证自动更新检查的进程级冷启动单次门控语义，确保导航重建不重复弹窗且 `manualCheck` 不受该门控限制。 */
 class UpdateNoticeColdStartTest {
 
     @Test

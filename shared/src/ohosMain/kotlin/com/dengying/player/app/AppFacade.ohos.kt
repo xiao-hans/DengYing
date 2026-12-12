@@ -47,10 +47,9 @@ import kotlin.experimental.ExperimentalNativeApi
 import kotlin.native.runtime.NativeRuntimeApi
 
 /**
- * 鸿蒙壳的应用装配 + 数据门面（P6-6）
+ * 鸿蒙端应用装配与数据门面，负责初始化核心组件并向 ArkTS 暴露查询接口。
  *
- * 结果走轮询槽（同 HttpTestProbe 模式）：Kotlin 写固定缓冲，ArkTS 每 200ms 取。
- * 装配顺序对齐 Android DengYingApp.onCreate（去掉播放链路——播放器阶段另有任务）。
+ * 异步结果通过固定缓冲区轮询槽交付 ArkTS 侧读取，装配顺序与平台应用入口保持一致。
  */
 @OptIn(ExperimentalAtomicApi::class, NativeRuntimeApi::class)
 object OhosApp {
@@ -59,12 +58,9 @@ object OhosApp {
     internal val started = AtomicInt(0)
 
     /**
-     * 已装配的 kv；[init] 之前或完全失败时为 null。
+     * 已装配的键值存储实例；在 [init] 调用前或初始化完全失败时为 `null`。
      *
-     * 【为什么不再是 lateinit】`FileKeyValueStore(dataDir)` 构造失败时 lateinit 会保持
-     * 未初始化，后续 `AhAuth.init(OhosApp.kv)` 抛 `UninitializedPropertyAccessException`，
-     * 启动期直接崩溃。这里改成可空引用 + 安全访问，让「kv 没起来」退化为功能降级
-     * 而不是进程崩溃。
+     * 采用可空引用配合安全访问，避免存储初始化失败时抛出未初始化异常导致启动崩溃。
      */
     @Volatile
     private var kvRef: KeyValueStore? = null
@@ -87,8 +83,6 @@ object OhosApp {
     fun init(dataDir: String): Int {
         if (started.load() != 0) return 1
         return try {
-            // kv 构造失败不阻断启动：退化为内存实现（重启即丢，但本次进程内可用）。
-            // 这样 UiDeps 侧的 AhAuth/ThemePrefs 初始化不会因 kv 未初始化而崩溃。
             val kvStore: KeyValueStore = try {
                 FileKeyValueStore(dataDir)
             } catch (e: Exception) {
@@ -99,8 +93,6 @@ object OhosApp {
             store = Store(kvStore)
             DownloadStorage.init("$dataDir/downloads")
             DownloadCenter.init(kvStore)
-            // 两个BT 登录态与用户资产共用同一 kv（独立键，见 BttwoAuth）。
-            // 对齐 Android DengYingApp.onCreate:99：必须先于首次组合与任何聚合。
             BttwoAuth.init(kvStore)
             sources = SourceRepository()
             DownloadCenter.setUrlResolver(DownloadUrlResolver.create(sources))
@@ -128,8 +120,6 @@ object OhosApp {
     }
 }
 
-// ---------------- 任务槽（分类页 / 搜索共用：UI 串行，同一时刻至多一个任务） ----------------
-
 private const val SLOT_CAPACITY = 4 * 1024 * 1024
 private val slotBuffer: CPointer<ByteVar> = nativeHeap.allocArray<ByteVar>(SLOT_CAPACITY.toLong())
 
@@ -143,7 +133,6 @@ private val slotSeq = AtomicLong(0)
 private fun publishSlot(json: String) {
     val bytes = json.encodeToByteArray()
     if (bytes.size >= SLOT_CAPACITY - 8) {
-        // 极端超长：收缩为「仅头 50 条」重发（保头部信息，UI 可显示截断）
         Log.w("DY/Facade", "slot overflow ${bytes.size}, truncating skipped — drop result")
         return
     }
@@ -159,8 +148,6 @@ private fun writeSlotEmpty() {
 @OptIn(ExperimentalAtomicApi::class)
 private fun currentSlot(): String? {
     if (slotBuffer[0] == 0.toByte()) return null
-    // UTF-8 解码（此前逐字节 toChar() 是 Latin-1 语义：中文 tag/tip 变双重编码乱码，
-    // 与 ArkTS 侧 expectTag 比对必失败——2026-11-02 搜索结果「永不显示」的根因）
     var len = 0
     while (len < SLOT_CAPACITY && slotBuffer[len] != 0.toByte()) len++
     val bytes = ByteArray(len)
@@ -262,8 +249,6 @@ private fun startTask(tag: String, body: suspend (emitPartial: (String) -> Unit)
     return 1
 }
 
-// ---------------- 门面导出 ----------------
-
 /** 六分类名 JSON 数组（与 Android UiState.categories 同源） */
 @CName("dengy_home_categories")
 fun homeCategories(): String {
@@ -294,7 +279,9 @@ fun fetchCategory(category: String?, page: Int): Int {
     }
 }
 
-/** 参与聚合的源数（FR-208 口径：override 之后 enabled && caps.search，与 SearchViewModel.searchSourceCount 一致） */
+/**
+ * 参与聚合搜索的有效源数量（应用覆写配置后满足 `enabled && caps.search`，口径与 `SearchViewModel.searchSourceCount` 一致）。
+ */
 private val searchSession = SearchSession()
 
 @Volatile
@@ -347,7 +334,6 @@ fun searchAll(keyword: String?): Int {
 fun cancelSearch(): Int {
     Log.w("DY/Facade", "cancelSearch called running=${slotRunning.load()}")
     if (slotRunning.load() != 1) return 0
-    // 推进序号：在途任务的 partial/final 一律不再落槽（同 SearchSession 挡过期结果的语义）
     slotSeq.addAndFetch(1)
     searchSession.finish(searchSession.current())
     OhosApp.appScope.launch { ConcurrencyGate.outbound.cancelQueued() }
@@ -357,8 +343,6 @@ fun cancelSearch(): Int {
     slotRunning.store(0)
     return 1
 }
-
-// ---------------- 搜索联想（对齐 SearchViewModel.loadSuggest：防抖 300ms + 会话守卫 + 失败静默） ----------------
 
 @OptIn(ExperimentalAtomicApi::class)
 private val suggestLock = PlatformLock()
@@ -403,8 +387,6 @@ fun startSuggest(keyword: String?): Int {
 @CName("dengy_suggest_result")
 fun suggestResultJson(): String? = suggestResult
 
-// ---------------- 搜索历史（FR-507：落盘失败如实报错，不假装成功） ----------------
-
 private fun listJson(items: List<String>): String {
     val sb = StringBuilder("[")
     items.forEachIndexed { i, s ->
@@ -419,8 +401,6 @@ private fun listJson(items: List<String>): String {
 @OptIn(ExperimentalAtomicApi::class)
 fun getHistory(): String? {
     if (OhosApp.started.load() == 0) return "[]"
-    // 直读 Store（内存 map + 必要时整文件读入，毫秒级）——与 remove/clear 同走 runBlocking，
-    // 免掉缓存刷新的竞态（2026-11-02：搜索结果出来后 chips 读到旧缓存恒为空）
     return try {
         runBlocking { listJson(OhosApp.store.getSearchHistory()) }
     } catch (e: Exception) {
@@ -443,7 +423,11 @@ fun refreshHistory(): Int {
     return 1
 }
 
-/** 1=删除成功；0=落盘失败（FR-507） */
+/**
+ * 删除指定关键词的搜索历史。
+ *
+ * @return `1` 表示删除成功，`0` 表示落盘失败
+ */
 @CName("dengy_remove_history")
 @OptIn(ExperimentalAtomicApi::class)
 fun removeHistory(keyword: String?): Int {

@@ -6,17 +6,9 @@ import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 
 /**
- * 摘要与编码原语（D / SHA1 / Hex / Base64）
+ * 摘要与编码工具（MD5 / SHA1 / SHA256 / Hex / Base64）。
  *
- * 来源需求：文才源的签名算法 `SHA1((...))`、独播库源的 10 字符组反转 + Base64 编码。
- * 这两个算法已在本机用独立实现复算并与服务端对齐。
- *
- * 【迁移史（P2）】原实现直接用 `java.security.MessageDigest` 与 `java.util.Base64`。
- * 这两个类在 Kotlin/Native 上不存在，故 P2 把**算法**下沉到 `platform.Hash`
- * （expect/actual，各端用系统能力），本文件只留与平台无关的编码/十六进制转换。
- * 对外行为逐字不变：`md5Hex` / `sha1Hex` / `sha256Hex` / `base64*` 的输入输出与原来一致。
- *
- * 【依赖说明】不引第三方密码学库——与 SEC-001「运行时依赖清单为空」一致。
+ * 提供跨平台编码转换与源混淆解码能力，底层摘要计算委托给平台 `Hash` 实现，无第三方密码学库依赖。
  */
 object Digest {
 
@@ -26,12 +18,7 @@ object Digest {
     /** UTF-8 解码 */
     fun utf8String(bytes: ByteArray): String = bytes.decodeToString()
 
-    /**
-     * 字节 → 小写 hex
-     *
-     * 手写而不用 `ByteArray.toHexString()`：后者是 Kotlin 1.9 才进 stdlib 的实验 API，
-     * 且这里是热路径（每次签名都过），保留原实现的 `StringBuilder` 版本行为更可控。
-     */
+    /** 将字节数组编码为小写十六进制字符串。 */
     fun toHex(bytes: ByteArray): String {
         val sb = StringBuilder(bytes.size * 2)
         for (b in bytes) {
@@ -42,12 +29,7 @@ object Digest {
         return sb.toString()
     }
 
-    /**
-     * 小写 hex → 字节（长度为奇数或含非法字符返回空数组）
-     *
-     * `Character.digit` 是 Java API，换成纯 Kotlin 的取值映射，
-     * 行为与原实现一致：非 hex 字符返回 -1，整体返回空数组。
-     */
+    /** 将十六进制字符串解码为字节数组；若长度为奇数或包含非法字符则返回空数组。 */
     fun fromHex(hex: String): ByteArray {
         val clean = hex.trim()
         if (clean.isEmpty() || clean.length % 2 != 0) return ByteArray(0)
@@ -78,28 +60,18 @@ object Digest {
     /** SHA256 摘要（小写 hex） */
     fun sha256Hex(text: String): String = toHex(Hash.digest(HashAlg.Sha256, utf8Bytes(text)))
 
-    /**
-     * Base64 编码（标准表，带 = 填充）
-     *
-     * 用 stdlib 的 [Base64] 而非 `java.util.Base64`——后者在 Kotlin/Native 上不存在。
-     * 输出与 `java.util.Base64.getEncoder().encodeToString(bytes)` 逐字节一致。
-     */
+    /** 将字节数组编码为标准 Base64 字符串（含 `=` 填充）。 */
     @OptIn(ExperimentalEncodingApi::class)
     fun base64Encode(bytes: ByteArray): String = Base64.encode(bytes)
 
     /**
-     * Base64 解码为字节（非法输入返回空数组）
+     * 将 Base64 字符串解码为字节数组，非法输入返回空数组。
      *
-     * 【必须自己校验，不能直接用 stdlib】`java.util.Base64.getDecoder()` 遇非法字符
-     * 抛 `IllegalArgumentException`，原实现靠捕获它返回空数组；而 stdlib 的
-     * `Base64.decode` 默认**静默跳过**非法字符，返回「丢了几字节的残缺结果」。
-     * 两者在处理坏数据时结果不同，而调用方（如 `Aes.hexToBytesSafe`）拿到残缺密钥
-     * 会让失败从「解密报错」变成「解密出垃圾」——静默且难查。故先做字符集与长度校验。
+     * 解码前先校验字符集与长度，避免直接忽略非法字符而产出残缺字节。
      */
     @OptIn(ExperimentalEncodingApi::class)
     fun base64DecodeBytes(text: String): ByteArray {
         if (text.isEmpty()) return ByteArray(0)
-        // 只允许标准 Base64 字符集与 = 填充；出现其他字符即视为非法
         for (c in text) {
             val ok = c in 'A'..'Z' || c in 'a'..'z' || c in '0'..'9' || c == '+' || c == '/' || c == '='
             if (!ok) return ByteArray(0)
@@ -121,14 +93,7 @@ object Digest {
     fun base64UrlNoPad(bytes: ByteArray): String =
         base64Encode(bytes).replace('+', '-').replace('/', '_').trimEnd('=')
 
-    /**
-     * 独播库专用：每 10 个字符一组反转，再把 `.` 还原为 `=` 后 Base64 解码。
-     *
-     * 该形态是服务端自定义混淆，非标准 Base64（已验证：DId → /voddetail/4570）。
-     *
-     * 【必须照搬的细节】反转是**按 10 字符切块后逐块反转**，不是整串反转。
-     * 整串反转在长度是 10 的整数倍时碰巧一致，其余情况全错。
-     */
+    /** 独播库专用混淆解码：按每 10 个字符切块并逐块反转，再将 `.` 还原为 `=` 后执行 Base64 解码。 */
     fun dubokuUnscramble(encoded: String): String {
         if (encoded.isEmpty()) return ""
         val sb = StringBuilder(encoded.length)

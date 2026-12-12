@@ -5,13 +5,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
-/**
- * `SearchSession`（FR-207 会话序号）的判定契约。
- *
- * 这个类存在的唯一理由：await 回来后判定「我是否仍是当前会话」。
- * 判错的两种后果都很显眼——旧词的结果覆盖新词（shouldAdopt 放行过头），
- * 或新词的结果被误弃（shouldAdopt 拦过头）。两条都在这里钉死。
- */
+/** [SearchSession] 会话序号判定契约测试，验证并发搜索响应中旧会话结果被丢弃且新会话结果不被误拦。 */
 class SearchSessionTest {
 
     @Test
@@ -41,7 +35,6 @@ class SearchSessionTest {
     fun `序号相等但关键词不符也丢弃`() {
         val s = SearchSession()
         val token = s.begin("甄嬛传")
-        // 中间发生过会话错位：序号没变但词已经不是那个词
         assertFalse(s.shouldAdopt(token, "如懿传"), "宁可丢弃，也不要把不匹配的结果显示出来")
     }
 
@@ -85,7 +78,6 @@ class SearchSessionTest {
         val s = SearchSession()
         s.begin("甄嬛传")
         assertTrue(s.isRunning())
-        // 改动前的实现会在这里返回 true，导致换词点了搜索没反应
         assertFalse(s.shouldSkip("如懿传", hasResults = false), "换词必须打断旧搜索、开新会话")
     }
 }

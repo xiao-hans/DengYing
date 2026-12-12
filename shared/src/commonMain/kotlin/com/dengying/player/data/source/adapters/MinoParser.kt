@@ -8,18 +8,9 @@ import com.dengying.player.core.VideoItem
 import com.dengying.player.data.json.JsonX
 
 /**
- * 米米4k（MINO）解析层 —— **纯 Kotlin，无平台依赖**
+ * 米米4k（MINO）纯 Kotlin 解析层，负责响应解析与请求体构造，不包含网络请求或平台依赖。
  *
- * 原本解析逻辑长在 [MinoAdapter] 里，与「发请求」挤在同一个函数。P3 换 JSON 实现时
- * 把两者切开：适配器只管网络，本文件只管字节 → 数据模型，于是同一批真实响应样本
- * 可以脱离网络反复跑。
- *
- * **JSON 取值一律走 [JsonX]**，不直接用 `kotlinx.serialization.json` 的 API——
- * `JsonX` 逐条对齐了 `org.json` 的 `optString/optInt/optLong/optObject` 语义
- * （缺失给默认值、`null` 字面量给 `"null"`、数字自动转文本等）。绕过它直接取字段，
- * 会把这些细节重新引进来。迁移依据：`docs/09-KMP多平台迁移方案.md` §5.1。
- *
- * 该类**没有平台依赖**，因此可以留在 `commonMain` 被 iOS/鸿蒙复用。
+ * 统一通过 [JsonX] 读取字段，以保持宽容默认值、字面量 `null` 及数字文本转换语义一致。
  */
 object MinoParser {
 
@@ -27,10 +18,9 @@ object MinoParser {
     const val QUOTA_CODE = 40311
 
     /**
-     * 搜索响应 → 结果。
+     * 将搜索响应 JSON 解析为 [FetchResult]。
      *
-     * 字段名多候选（`vod_id`/`id`、`vod_pic`/`pic`）是真实现状：该源早期返回
-     * 苹果 CMS 风格字段，后期改成简写，两种都还在线上出现过。
+     * 兼容多候选字段命名（如 `vod_id`/`id`、`vod_pic`/`pic`）。
      */
     fun search(body: String, source: CmsSource): FetchResult {
         val raw = JsonX.parseObject(body)
@@ -43,10 +33,6 @@ object MinoParser {
         val items = ArrayList<VideoItem>(JsonX.len(rows))
         for (i in 0 until JsonX.len(rows)) {
             val row = JsonX.optObjectAt(rows, i) ?: continue
-            // 逐字对应原写法 `row.opt("vod_id") ?: row.opt("id")`：
-            // 只有「字段不存在」才转到 id；字段存在但值为 0 时**不**回退
-            // （org.json 的 opt 只对缺失返回 null，firstLong 会在 0 时继续找下一个，
-            //   语义不同，故这里不用 firstLong）。
             val id = if (JsonX.has(row, "vod_id")) {
                 JsonX.long(row, "vod_id", 0L)
             } else {
@@ -96,10 +82,9 @@ object MinoParser {
     }
 
     /**
-     * 构造 `/parse` 请求体。
+     * 构造 `/parse` 换链请求的 JSON 字符串。
      *
-     * **`vod_id` 必须是整数**——传字符串会被服务端拒绝（接口清单 §1.1 的实测结论）。
-     * 序列化实现换代最容易在这里漂移（把 Long 写成 `"7194"`），故由金样本单测钉住。
+     * `vod_id` 字段必须序列化为整数类型，不能输出为字符串。
      */
     fun buildParseBody(token: String, from: String, vodId: Long): String =
         JsonX.buildObject(
@@ -108,12 +93,7 @@ object MinoParser {
             "vod_id" to vodId,
         ).toString()
 
-    /**
-     * `/parse` 游客每日配额用尽（code:40311「今日免费次数已用完」）。
-     *
-     * 配额绑在 `X-Device-ID` 头上——缺失时是 40110「请登录后观看」（曾因此把该源
-     * 误判为需登录），用尽时是 40311；换新设备号即重置。适配器据此换号重试一次。
-     */
+    /** 判断 `/parse` 响应是否因游客每日免费配额耗尽而失败（业务码 `40311`）。 */
     fun quotaExceeded(body: String): Boolean {
         val raw = JsonX.parseObject(body) ?: return false
         return JsonX.int(raw, "code", 0) == QUOTA_CODE

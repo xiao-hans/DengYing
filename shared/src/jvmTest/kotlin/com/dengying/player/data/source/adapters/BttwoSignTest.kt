@@ -5,12 +5,9 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 /**
- * 两个BT 播放链签名复刻（[BttwoSign]）金样本校验
+ * 校验 [BttwoSign] 播放链签名算法与外部权威金样本的一致性。
  *
- * 金样本 `golden/bttwo_sign.txt` 由 wasm 模块本体（`nbmovie.wasm`，
- * 导出 `build_play_url`）在 Node 中以固定 `Date.now` 跑出，是**外部权威输出**，
- * 不是本实现自证。本测试逐行复算，一旦 [Bttwo] 的算法、密钥、
- * 消息顺序、时间戳表示或 HMAC 分组有任何偏差都会失败。
+ * 使用固定时间戳的 `golden/bttwo_sign.txt` 逐行复算，验证 [Bttwo] 的算法、密钥、消息顺序、时间戳表示及 HMAC 分组。
  */
 class BttwoSignTest {
 

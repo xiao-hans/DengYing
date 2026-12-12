@@ -6,7 +6,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
-/** 详情页播放源 chip 模型（FR-634）：当前源由选中态表达，不再另起一枚黑底 chip。 */
+/** 验证详情页播放源标签模型及当前选中源的状态表达。 */
 class SourceChipsTest {
 
     private fun item(key: String, eps: Int = -1) =

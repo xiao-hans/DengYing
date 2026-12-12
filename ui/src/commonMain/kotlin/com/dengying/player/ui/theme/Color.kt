@@ -6,10 +6,9 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 
 /**
- * 可选主题强调色（深浅双主题独立调色，全部满足 WCAG AA ≥ 4.5:1）。
+ * 可选主题强调色枚举，深浅双主题独立调色并均满足 WCAG AA（≥ 4.5:1）对比度。
  *
- * - 浅色画布「暖玉瓷白」`#F5F4F0` + 纯白浮面 `#FFFFFF` 下使用沉稳高饱和强调色（白字 ≥ 4.5:1）；
- * - 深色画布「影院黑曜」`#090A0E` + `#14161D` 与播放器暗霜浮层下使用明亮通透强调色（暗字 ≥ 4.5:1）。
+ * 浅色画布 `#F5F4F0` 下采用高饱和深色强调色，深色画布 `#090A0E` 与播放器暗霜层下采用明亮通透强调色。
  */
 enum class ThemeAccent(
     val key: String,
@@ -118,11 +117,9 @@ enum class ThemeAccent(
 }
 
 /**
- * 灯影双主题语义配色体系（Apple HIG 双层材质 + 可切换主题色 + WCAG AA 实算）。
+ * 灯影双主题语义配色体系，独立定义浅色（`#F5F4F0` 画布 / `#FFFFFF` 浮面）与深色（`#090A0E` 画布 / `#14161D` 与 `#1E212B` 浮面）两套色板。
  *
- * - 浅色「暖玉瓷白」：暖白画布 `#F5F4F0` + 纯白浮面卡片 `#FFFFFF`。
- * - 深色「影院黑曜」：深邃黑曜底 `#090A0E` + 一档抬升面 `#14161D` + 二级浮面 `#1E212B`。
- * - 所有主/次文字、强调钮、警示色均满足 WCAG AA（≥4.5:1），深浅两套独立定调，不做机械反色。
+ * 所有主次文字、强调按钮及警示色均满足 WCAG AA（≥ 4.5:1）对比度，不采用机械反色。
  */
 @Immutable
 data class PaletteScheme(

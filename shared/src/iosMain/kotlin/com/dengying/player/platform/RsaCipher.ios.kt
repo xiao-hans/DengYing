@@ -20,45 +20,14 @@ import platform.Security.kSecAttrKeyTypeRSA
 import platform.Security.kSecKeyAlgorithmRSAEncryptionPKCS1
 
 /**
- * [RsaCipher] 的 iOS 实现（KMP P5-1）
+ * [RsaCipher] 的 iOS 实现，基于 `Security` 框架提供 PKCS#1 v1.5（`kSecPaddingPKCS1`）RSA 加解密。
  *
- * 走 `Security` 框架的 C API（`SecKeyCreateWithData` / `SecKeyCreateEncryptedData` /
- * `SecKeyCreateDecryptedData`），与 JVM 侧 `Cipher.getInstance("RSA/ECB/PKCS1Padding")`
- * 语义一一对应：填充固定 PKCS#1 v1.5（`kSecPaddingPKCS1`）。
- *
- * ## 为什么必须先做 DER 拆包
- *
- * [RsaCipher] 的入参是 **X.509 SubjectPublicKeyInfo（SPKI）** 与 **PKCS#8 PrivateKeyInfo**，
- * 而 `SecKeyCreateWithData` 对 RSA 只认 **PKCS#1**（`RSAPublicKey` / `RSAPrivateKey`）。
- * 直接把 SPKI 丢进去会得到 `errSecDecode`。故先用 [extractPkcs1] 把外层容器剥掉：
- *
- * ```
- * SPKI   = SEQ { SEQ { OID rsaEncryption, NULL }, BIT STRING { RSAPublicKey } }
- * PKCS#8 = SEQ { INTEGER 0, SEQ { OID rsaEncryption, NULL }, OCTET STRING { RSAPrivateKey } }
- * ```
- *
- * 只做「按 TLV 逐层跳过」，不解码模数/指数——模数解析交给 Security 框架，
- * 少一层自己算大数的机会。
- *
- * ## 属性字典为什么用 `null` callbacks
- *
- * `CFDictionaryCreateMutable(null, n, null, null)` 不 retain/release 键值。
- * 这里所有键值都是 `kSecAttr*` 全局常量（进程生命周期），不存在悬垂风险，
- * 也就避开了 `kCFTypeDictionaryKeyCallBacks.ptr` 在 Kotlin/Native 上取址不便的问题。
- *
- * ## 失败语义与 JVM 的差异
- *
- * JVM actual 在建 key 失败时抛 `GeneralSecurityException`；这里返回 `ByteArray(0)` / `0`。
- * 三条业务调用（Juzhi / Guapi / 其它签名源）都把空结果当失败处理，故行为等价；
- * 差异记录在 docs/04 §16.7 的裁决表里。
- *
- * **运行时未验证（需 macOS）**：本文件只通过 Windows 上的 klib 编译验证，
- * 真实加解密需在 macOS 上与 JVM 侧对拍（见 docs/04 §16.7）。
+ * 通过 [extractPkcs1] 从 X.509 SPKI 或 PKCS#8 DER 中剥离外层容器以适配 `SecKeyCreateWithData`；属性字典键值均为全局常量，建钥或加解密失败时返回空数组或 `0`。
  */
 @OptIn(ExperimentalForeignApi::class)
 actual object RsaCipher {
 
-    /** PKCS#1 v1.5 加密填充占用的固定开销：`0x00 || 0x02 || PS(>=8) || 0x00` = 11 字节 */
+    /** PKCS#1 v1.5 加密填充占用的固定字节开销（`0x00 || 0x02 || PS(>=8) || 0x00`，共 11 字节）。 */
     private const val PKCS1_OVERHEAD = 11
 
     actual fun encrypt(publicKeyDer: ByteArray, plain: ByteArray): ByteArray {
@@ -119,10 +88,9 @@ actual object RsaCipher {
     }
 
     /**
-     * 剥掉 SPKI / PKCS#8 外层容器，返回 PKCS#1 的完整 DER（含自身的 `SEQ` 头）。
+     * 从 SPKI 或 PKCS#8 DER 数据中剥离外层容器，返回包含 `SEQ` 头的完整 PKCS#1 DER 字节。
      *
-     * 只用「读 tag + 读长度 + 跳过」三步，不校验 OID 具体值——
-     * 非 RSA 的 key 会在 `SecKeyCreateWithData` 处失败，不需要在这里分辨。
+     * 按 TLV 结构跳过外层包装而不校验 OID，非法密钥由后续 `SecKeyCreateWithData` 拦截。
      */
     internal fun extractPkcs1(der: ByteArray, public: Boolean): ByteArray? {
         val outer = tlvAt(der, 0) ?: return null
@@ -130,7 +98,6 @@ actual object RsaCipher {
         var pos = outer.contentStart
         val end = outer.contentStart + outer.length
         if (!public) {
-            // PKCS#8: 跳过 version INTEGER 与 AlgorithmIdentifier SEQUENCE
             val version = tlvAt(der, pos) ?: return null
             pos = version.contentStart + version.length
             val alg = tlvAt(der, pos) ?: return null
@@ -139,7 +106,6 @@ actual object RsaCipher {
             if (octet.tag != TAG_OCTET_STRING) return null
             return der.copyOfRange(octet.contentStart, octet.contentStart + octet.length)
         }
-        // SPKI: 跳过 AlgorithmIdentifier SEQUENCE，取 BIT STRING 去掉首字节（unused bits）
         val alg = tlvAt(der, pos) ?: return null
         pos = alg.contentStart + alg.length
         val bits = tlvAt(der, pos) ?: return null

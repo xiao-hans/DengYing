@@ -5,12 +5,9 @@ import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * [AesCipher] 的 JVM 实现（androidMain 与 jvmMain 共用）
+ * [AesCipher] 的 JVM 与 Android 共用实现，固定使用 `AES/{CBC,ECB}/PKCS5Padding` 模式。
  *
- * 逐字保留了原 `data/source/crypto/Aes.kt` 的行为：
- *  - transformation 固定 `AES/{CBC,ECB}/PKCS5Padding`
- *  - 密钥按 [bits] 截断到 16/32 字节（协议要求，不是容错）
- *  - 密钥不足时抛 `IllegalArgumentException`（`require`），与原来一致
+ * 密钥按 [bits] 截断为 16 或 32 字节，长度不足时抛出 `IllegalArgumentException`。
  */
 actual object AesCipher {
 
@@ -19,7 +16,6 @@ actual object AesCipher {
         require(keyBytes.size >= need) {
             "AES-$bits 需要至少 $need 字节密钥，实际 ${keyBytes.size}"
         }
-        // 只取前 need 字节：部分源的密钥是 32 字节但协议只用前 16 字节
         val trimmed = if (keyBytes.size == need) keyBytes else keyBytes.copyOfRange(0, need)
         return SecretKeySpec(trimmed, "AES")
     }

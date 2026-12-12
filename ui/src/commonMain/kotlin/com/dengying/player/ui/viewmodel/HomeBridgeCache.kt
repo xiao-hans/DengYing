@@ -16,10 +16,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * 豆瓣首页卡「片名 -> 可播命中」的进程内缓存。
+ * 豆瓣首页卡片「片名到可播资源命中结果」的进程内缓存。
  *
- * 只缓存成功命中，不缓存空结果：匹配失败后用户再点同一张卡时仍应重试，
- * 不能因为一次慢源超时就永久跳到搜索页。
+ * 仅缓存成功命中的结果而不缓存空结果，确保单次匹配超时后再次点击仍可重新检索。
  */
 internal object HomeBridgeCache {
 

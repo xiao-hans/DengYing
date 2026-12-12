@@ -20,45 +20,9 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * 连接复用契约 —— **真机实测**，用来锁住 `HttpClient` 的网络行为。
+ * `HttpClient` 在 Android 端连接复用与异常响应丢弃契约的仪器测试。
  *
- * ## 这条契约怎么来的（一次被推翻的假设）
- *
- * 曾认为 `HttpClient.send` 的 `finally` 里无条件 `conn.disconnect()` 会让
- * keep-alive 池失效、每请求重付 TCP/TLS 握手——海报与 JSON 几乎全来自少数几个
- * 主机，这看起来正是收益最大的优化点。据此加了 `drained` 判定来"启用复用"。
- *
- * **真机实测推翻了它**：Android 16（SDK 36，V2419A）连续 3 次 GET，
- * 服务端只 `accept` **1** 次，与 JDK 18 完全一致。机制是 `stream.use { }`
- * 关闭流那一刻连接**已经还回 keep-alive 池**，之后再 `disconnect()`
- * 拿不回池里的连接，是空操作。JDK 文档 "may close the underlying socket if a
- * persistent connection is otherwise **idle** at that time" 说的是另一种情况：
- * 流没读完、连接还挂在当前请求名下。
- *
- * 结论：**「删掉 disconnect 以启用连接复用」是伪优化**，代码变复杂、收益为零，
- * 已回退。保留无条件 `disconnect()` 的唯一理由在用例 3：响应体没读干净时
- * （3xx 无 errorStream），它正好丢弃这条带残渣的 socket。
- *
- * ## 判据
- *
- * 本地起一个最小 HTTP/1.1 keep-alive 服务端，统计 `accept()` 次数。
- * 同一个服务端被请求 N 次，`accept()` 次数就是**真实 TCP 连接数**。
- *
- * 为什么不用"客户端源端口去重"：Android 的临时端口在回环上会复用，
- * 多连接可能算出同一个端口，判据会失真。
- *
- * ## 用例构成
- *
- * 1. `newImplementationReusesConnection` —— 生产代码 3 次 GET，断言只 `accept` 1 次
- * 2. `unconditionalDisconnectAfterDrainedBodyIsNoOp` —— **对照事实**：旧写法
- *    （无条件 disconnect）同样是 `accept` 1 次。这是本契约的核心知识
- * 3. `unreadableRedirectBodyDiscardsSocket` —— 302 读不干净必须丢弃 socket
- *
- * ## 为什么 JVM 侧还有一份
- *
- * 两端的 `HttpURLConnection` 不是同一份实现（JVM 是 `sun.net.www.protocol.http`，
- * Android 是 `com.android.okhttp.internal.huc`），复用行为不能互相代言，
- * 两端都要各测一次。JVM 版：`test/.../HttpClientConnectionReuseTest`。
+ * 通过本地最小 HTTP/1.1 keep-alive 服务端统计 `accept()` 次数，验证流读尽后的连接复用以及响应体未读尽且无 `errorStream` 时丢弃 socket 的行为。
  */
 @RunWith(AndroidJUnit4::class)
 class HttpClientConnectionReuseDeviceTest {
@@ -76,12 +40,7 @@ class HttpClientConnectionReuseDeviceTest {
         server.stop()
     }
 
-    /**
-     * 生产代码：3 次 GET 同一主机，应只建立 1 条 TCP 连接。
-     *
-     * 若有人把 keep-alive 弄坏（真去掐 socket、或每次新建连接绕过系统池），
-     * 这里会变成 3。
-     */
+    /** 验证对同一主机连续发起 3 次 GET 请求时应复用连接，仅建立 1 条 TCP 连接。 */
     @Test
     fun newImplementationReusesConnection() = runBlocking {
         repeat(3) {
@@ -99,17 +58,7 @@ class HttpClientConnectionReuseDeviceTest {
         )
     }
 
-    /**
-     * **对照事实**（真机）：旧写法（无条件 `disconnect()`）跑 3 次，服务端
-     * **同样**只 accept 1 次。
-     *
-     * 这条原先断言"必须 accept 3"，用来给上一个用例提供可信度；Android 16 真机
-     * 实测推翻了它——与 JDK 18 行为一致。这个"推翻"本身就是结论：
-     * **响应体读干净后 `disconnect()` 是空操作，删掉它不产生任何性能收益**。
-     *
-     * 留在真机侧的价值：JVM 与 Android 的 `HttpURLConnection` 实现不同
-     * （Android 走 OkHttp 内核），复用行为不能互相代言，两端都要各测一次。
-     */
+    /** 验证响应体读尽后调用 `disconnect()` 不会关闭已归还连接池的连接，连续 3 次请求仍只建立 1 条 TCP 连接。 */
     @Test
     fun unconditionalDisconnectAfterDrainedBodyIsNoOp() {
         repeat(3) {
@@ -120,7 +69,6 @@ class HttpClientConnectionReuseDeviceTest {
                 assertEquals(200, conn.responseCode)
                 conn.inputStream.use { it.readBytes() }
             } finally {
-                // 这就是生产代码的写法：读干净后无条件 disconnect
                 conn.disconnect()
             }
         }
@@ -135,13 +83,7 @@ class HttpClientConnectionReuseDeviceTest {
         )
     }
 
-    /**
-     * 毒连接防护（两端行为一致，故 JVM 单测已覆盖，这里再在真机确认一次）。
-     *
-     * 302 带 `Content-Length: 100` 但只写 10 字节：302 不属于 4xx/5xx，
-     * `getErrorStream()` 返回 null，客户端拿不到任何流，剩下 90 字节永远
-     * 留在内核缓冲区。这条连接必须丢弃，否则下个请求先读到垃圾。
-     */
+    /** 验证响应体未读尽且 `getErrorStream()` 为 `null`（如定长 302 响应截断）时必须丢弃底层 socket，避免后续请求读到残留数据。 */
     @Test
     fun unreadableRedirectBodyDiscardsSocket() = runBlocking {
         val r302 = HttpClient.get("${server.base}/redirect")
@@ -158,14 +100,7 @@ class HttpClientConnectionReuseDeviceTest {
         )
     }
 
-    // ---------------------------------------------------------------- 测试服务端
-
-    /**
-     * 最小 HTTP/1.1 keep-alive 服务端。
-     *
-     * 只做三件事：接受连接、累计 `accept()` 次数、回定长响应。
-     * `accept()` 次数就是**真实 TCP 连接数**——本测试唯一的判据来源。
-     */
+    /** 本地最小 HTTP/1.1 keep-alive 测试服务端，负责接受连接、累计 `accept()` 次数并返回定长响应。 */
     private class KeepAliveServer {
 
         private val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
@@ -191,7 +126,7 @@ class HttpClientConnectionReuseDeviceTest {
                     val socket = try {
                         server.accept()
                     } catch (e: IOException) {
-                        break // server 被 close()，正常退出
+                        break
                     }
                     accepted.incrementAndGet()
                     val worker = Thread { serve(socket) }
@@ -209,7 +144,6 @@ class HttpClientConnectionReuseDeviceTest {
             try {
                 server.close()
             } catch (e: Exception) {
-                // 忽略
             }
         }
 
@@ -224,7 +158,6 @@ class HttpClientConnectionReuseDeviceTest {
                         val requestLine = readLine(input) ?: break
                         if (requestLine.isEmpty()) continue
                         val path = requestLine.split(' ').getOrNull(1) ?: break
-                        // 读掉请求头（测试全是 GET，无请求体）
                         while (true) {
                             val header = readLine(input) ?: return
                             if (header.isEmpty()) break
@@ -232,7 +165,6 @@ class HttpClientConnectionReuseDeviceTest {
                         hits.incrementAndGet()
                         when (path) {
                             "/json" -> respond(output, 200, """{"ok":true,"list":[1,2,3]}""")
-                            // 302 且 CL=100 只写 10 字节 —— 响应体读不干净的构造
                             "/redirect" -> {
                                 output.write(
                                     (
@@ -250,7 +182,6 @@ class HttpClientConnectionReuseDeviceTest {
                     }
                 }
             } catch (e: Exception) {
-                // 客户端断开 / 超时：该连接结束，不影响断言
             }
         }
 

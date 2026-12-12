@@ -5,13 +5,9 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 /**
- * [chooseDefaultLineIndex] 守卫测试。
+ * [chooseDefaultLineIndex] 单元测试，验证默认播放线路的选择规则。
  *
- * 覆盖详情页「进页默认播哪条线路」的判定口径：
- *  - 集数最多者优先（能播完整视频）
- *  - 预告 / 花絮类线路不论集数多少都排后
- *  - 完全并列时保持协议顺序
- *  - 空线路不越界
+ * 覆盖最多集数优先、预告与花絮线路靠后、并列保持原有顺序及空线路防越界处理。
  */
 class PlayLinePickTest {
 

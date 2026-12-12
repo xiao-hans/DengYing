@@ -7,11 +7,7 @@ import com.dengying.player.platform.Log
 import org.jetbrains.skia.Image
 
 /**
- * 海报解码 ohos actual（CMP spike，docs/04 §16.40）。
- *
- * 与 iOS/JVM 同一条 skiko 路径：ohos 线的 Compose 渲染器就是 skiko
- * （ComposePlugin 已把 skiko-ohosx64-api/overlay 接进编译图），
- * `Image.makeFromEncoded` 直接可用。契约：不抛异常、失败返回 null。
+ * 海报解码的 HarmonyOS 实现，通过 Skiko `Image.makeFromEncoded` 将字节数组解码为 [ImageBitmap]，不抛异常且失败时返回 `null`。
  */
 actual object PosterDecoder {
     actual fun decode(bytes: ByteArray): ImageBitmap? {
@@ -24,15 +20,7 @@ actual object PosterDecoder {
     }
 }
 
-/**
- * 海报下载 ohos actual。
- *
- * 复用 `:shared` 的 [HttpTransport]（P6-5 打通的 ArkTS http 桥，模拟器实测 200）。
- * 契约差异处理见 commonMain Kdoc：海报**必须跟随重定向**——ArkTS
- * `@ohos.net.http` 的 `request()` 默认自动跟随 302，正合语义，与 iOS 侧
- * 「默认行为本来就跟随，实现 delegate 只是把意图写进代码」同理。
- * Referer 走 headers 参数（豆瓣 418 防盗链）。
- */
+/** 海报字节下载的 HarmonyOS 实现，复用 [HttpTransport] 发起请求（底层默认跟随 302 重定向）并透传 `Referer` 等请求头。 */
 actual object PosterFetch {
     actual suspend fun fetch(url: String): ByteArray? {
         return try {

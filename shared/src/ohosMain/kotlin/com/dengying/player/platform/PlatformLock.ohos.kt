@@ -18,18 +18,9 @@ import platform.posix.pthread_mutexattr_settype
 import platform.posix.pthread_mutexattr_t
 
 /**
- * [PlatformLock] 的 OHOS 实现
+ * `[PlatformLock]` 的 OHOS 实现，基于可重入的 `PTHREAD_MUTEX_RECURSIVE`。
  *
- * 【选型：pthread mutex，且显式设为 RECURSIVE】
- *
- * - 用 `PTHREAD_MUTEX_RECURSIVE` 是为了**对齐 JVM actual 的 `synchronized` 语义**：
- *   `synchronized` 可重入，同一线程二次进入不会自锁。若这里用默认的
- *   `PTHREAD_MUTEX_DEFAULT`，一旦调用链里出现重入（例如 `PageCache.persistAsync`
- *   内部又调了另一个需要锁的方法），OHOS 上会死锁，而 Android 上不会——
- *   这是最隐蔽的一类跨平台行为差异，必须主动对齐。
- *   这一条也与 iOS actual 选 `NSRecursiveLock` 的理由一致。
- * - `withLock` 保证 `unlock` 一定执行：用 `try/finally`，异常路径也不会漏解锁
- *   （漏解锁会让后续所有调用永久阻塞，是比死锁更难查的故障）。
+ * 通过可重入属性与 `try/finally` 解锁对齐 JVM `synchronized` 语义，防止同线程重入或异常路径导致永久阻塞。
  */
 @OptIn(ExperimentalForeignApi::class)
 actual class PlatformLock actual constructor() {
@@ -56,11 +47,9 @@ actual class PlatformLock actual constructor() {
     }
 
     /**
-     * 释放 mutex。
+     * 显式销毁底层 `pthread_mutex_t` 资源。
      *
-     * OHOS 上没有可靠的「对象析构」钩子（Kotlin/Native 无 finalizer 保证），
-     * 故需要显式调用。本应用里 [PlatformLock] 实例都是长生命周期对象
-     * （`Store.newerLock`、`PageCache.lock`），随进程退出即可，无需调用点释放。
+     * 由于 Kotlin/Native 无可靠析构钩子，非常驻实例需主动调用；进程级长生命周期锁随进程退出回收。
      */
     fun dispose() {
         pthread_mutex_destroy(mutex.ptr)

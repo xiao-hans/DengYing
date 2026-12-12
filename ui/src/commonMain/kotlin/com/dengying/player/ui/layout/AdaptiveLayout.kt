@@ -1,35 +1,26 @@
 package com.dengying.player.ui.layout
 
-/**
- * 大屏自适应布局的纯规则。抽成普通 Kotlin，是为了在 JVM 单测里覆盖边界，
- * Compose 侧只读结果、不在这里依赖任何平台 API。
- *
- * 为什么不用 `WindowSizeClass`：当前 CPF 毕昇线（CMP 1.9.2-1.2.0）没有
- * `material3-window-size-class`，`material3-adaptive` / `androidx.window` 也不在
- * 类路径上。新增依赖会同时影响三端，而这里只需要按窗口尺寸分档。
- *
- * 分档只看窗口宽度，横屏与竖屏共用同一套响应式布局；竖屏手机额外做两处
- * 收口，不改横屏已经调好的间距（见 `feedSidePaddingDp`）。
- */
+/** 按窗口宽度划分的屏幕尺寸档位，用于驱动纯 Kotlin 跨平台自适应布局规则，不依赖平台窗口类库。 */
 internal enum class WidthClass { Compact, Medium, Expanded, Wide }
 
 /**
+ * 当前窗口尺寸对应的自适应布局规格。
+ *
  * @property widthDp 当前窗口可用宽度（dp）。
  * @property heightDp 当前窗口可用高度（dp）。
- * @property isLargeScreen 大屏形态：宽度 ≥ 840dp 且短边 ≥ 600dp。详情双栏只认它。
+ * @property isLargeScreen 是否满足大屏形态（宽度 ≥ 840dp 且短边 ≥ 600dp）。
  * @property gridColumns 聚合分类网格列数。
- * @property feedColumns 首页热点的每行卡片数。
- * @property contentMaxDp 普通内容限宽；无穷大表示不限制。
- * @property sidePaddingDp 普通内容的左右基础内边距。
- * @property feedSidePaddingDp 首页内容区的左右内边距。窄屏为 0，让首页沿用
- *   各区块自带的 14/18dp 内边距；宽屏再叠加窗口留白。
- * @property heroMaxDp 首页 Hero 限宽；无穷大表示不限制。
- * @property railCardDp 首页横滑 rail 卡宽度。
- * @property embeddedControlDp 内嵌播放器控制键边长。
- * @property fullscreenPrimaryDp 全屏主控键边长。
- * @property fullscreenSecondaryDp 全屏次控键边长。
- * @property detailTwoPane 详情页是否使用双栏。
- * @property homeSplitPanes 首页 Banner 与热播宫格是否左右并排（宽屏且非竖屏手机）。
+ * @property feedColumns 首页热点每行卡片数。
+ * @property contentMaxDp 普通内容区最大宽度（dp）；无穷大表示不限制。
+ * @property sidePaddingDp 普通内容区左右基础内边距（dp）。
+ * @property feedSidePaddingDp 首页内容区左右内边距（dp），窄屏为 0 以沿用区块自带边距，宽屏叠加窗口留白。
+ * @property heroMaxDp 首页 Hero 区域最大宽度（dp）；无穷大表示不限制。
+ * @property railCardDp 首页横滑推荐条卡片宽度（dp）。
+ * @property embeddedControlDp 内嵌播放器控制键边长（dp）。
+ * @property fullscreenPrimaryDp 全屏主控制键边长（dp）。
+ * @property fullscreenSecondaryDp 全屏次控制键边长（dp）。
+ * @property detailTwoPane 详情页是否启用双栏布局。
+ * @property homeSplitPanes 首页 Banner 与热播宫格是否左右并排。
  */
 internal data class AdaptiveSpec(
     val widthDp: Float,
@@ -76,7 +67,7 @@ internal data class AdaptiveSpec(
         const val POSTER_MAX_DP = 220f
         const val EPISODE_TARGET_DP = 96f
 
-        /** 上游给不出有效尺寸时，一律按手机处理，保证不会出现“零列网格”。 */
+        /** 返回默认的紧凑手机布局规格，用于在无法获取有效窗口尺寸时兜底，避免网格列数为零。 */
         fun compact(widthDp: Float = 360f, heightDp: Float = 800f): AdaptiveSpec = AdaptiveSpec(
             widthDp = widthDp,
             heightDp = heightDp,
@@ -130,7 +121,6 @@ internal data class AdaptiveSpec(
                 WidthClass.Medium -> 24f
                 WidthClass.Expanded, WidthClass.Wide -> 32f
             }
-            // 竖屏手机保持首页自带内边距；横屏（heightDp < widthDp）沿用宽度分档。
             val portraitPhone = heightDp > widthDp && widthDp < FEED_INSET_MIN_WIDTH_DP
             val feedSidePaddingDp = if (portraitPhone) 0f else sidePaddingDp
             val heroMaxDp = when (widthClass) {
@@ -144,7 +134,6 @@ internal data class AdaptiveSpec(
                 WidthClass.Expanded -> 144f
                 WidthClass.Wide -> 160f
             }
-            // 控件尺寸改看短边：横屏手机宽度能过 840dp，只看宽度会把按键从 44dp 放大到 56dp。
             val largeControls = shortSideDp >= CONTROL_LARGE_SIDE_DP
             val embeddedControlDp = if (largeControls) 44f else 34f
             val fullscreenPrimaryDp = if (largeControls) 56f else 44f
@@ -169,10 +158,7 @@ internal data class AdaptiveSpec(
             )
         }
 
-        /**
-         * 网格海报高：按卡片宽度取 1.40 倍（竖版比例），并夹在 140–220dp。
-         * 手机卡宽约 105dp → 147，需与真机截图对比后确认是否保留原观感。
-         */
+        /** 根据卡片宽度按 1.40 倍竖版比例计算网格海报高度，并将结果钳制在 140dp 至 220dp 之间；无效宽度返回最小高度。 */
         fun posterHeight(cardWidthDp: Float): Float {
             if (!cardWidthDp.isFinite() || cardWidthDp <= 0f) return POSTER_MIN_DP
             return (cardWidthDp * 1.40f).coerceIn(POSTER_MIN_DP, POSTER_MAX_DP)

@@ -8,11 +8,9 @@ import com.dengying.player.ui.UiDeps
 import kotlinx.coroutines.CancellationException
 
 /**
- * 更新提示的进程级状态。
+ * 进程级更新提示状态控制器。
  *
- * 不放在 ViewModel 里：自动检查发生在导航根，弹窗要覆盖任意页面；手动检查
- * 发生在「我的」页。两者必须共享同一份 checking/已忽略/结果状态，否则要么
- * 重复请求，要么弹窗与卡片各说各话。
+ * 统一持有检查状态、结果与忽略标记，供导航根自动检查弹窗与设置页手动检查共享。
  */
 object UpdateNoticeController {
 
@@ -27,13 +25,7 @@ object UpdateNoticeController {
 
     private var inFlight = false
 
-    /**
-     * 进程级「冷启动自动检查」闸门：进程内只放行一次。
-     *
-     * NavHost 会在转屏/重建/返回前台时重组，`LaunchedEffect` 因此可能重跑；
-     * 没有闸门就会反复请求并反复弹窗。闸门是进程级（object 字段），
-     * 与组合生命周期无关——这正是「仅冷启动」的语义。
-     */
+    /** 进程级冷启动自动检查闸门，确保单次进程生命周期内仅放行一次自动检查。 */
     internal val coldStartGate = ColdStartGate()
 
     /** 让页面重新读取持久化的忽略状态（进入「我的」页时调用）。 */

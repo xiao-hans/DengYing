@@ -18,13 +18,7 @@ import platform.Foundation.NSData
 import platform.Foundation.create
 import platform.posix.memcpy
 
-/**
- * `ByteArray` / `NSData` / `CFData` 的桥接（KMP P5-1，iOS 专用）
- *
- * 三者在 iOS 侧频繁互转：`NSURLSession` 收 `NSData`、`Security` 收 `CFData`、
- * 而跨平台层一律用 `ByteArray`。集中在这里写一份，避免每个 actual 各写一遍
- * 边界处理（空数组时 `addressOf(0)` 会抛，是最容易漏的一处）。
- */
+/** iOS 平台 `ByteArray`、`NSData` 与 `CFData` 之间的字节缓冲桥接工具，统一处理空数组等边界转换。 */
 
 /** `ByteArray` → `NSData`。空数组单独处理：`addressOf(0)` 对空数组非法。 */
 @OptIn(ExperimentalForeignApi::class, BetaInteropApi::class)
@@ -47,17 +41,12 @@ fun NSData.toByteArray(): ByteArray {
 }
 
 /**
- * `ByteArray` → `CFData`（**调用方负责 `CFRelease`**）。
+ * 将 `ByteArray` 拷贝转换为 `CFDataRef`。
  *
- * 不用 `CFDataCreateWithBytesNoCopy`：那个要求字节缓冲的生命周期长于 CFData，
- * 而这里的 `ByteArray` 是临时对象，交出所有权会立刻悬垂。
+ * 使用深拷贝以避免临时字节数组释放后产生悬垂引用；调用方负责对返回值执行 `CFRelease`。
  */
 @OptIn(ExperimentalForeignApi::class)
 fun ByteArray.toCFData(): CFDataRef? {
-    // memScoped 的 lambda 接收者是 MemScope，`this` 在里面指的是它而不是本 ByteArray，
-    // 故先取出源数组。逐字节拷进 UByteVar 缓冲：ByteArray 的 addressOf 给的是
-    // CPointer<ByteVar>，与 CFDataCreate 要的 CPointer<UByteVar> 不兼容，而 reinterpret
-    // 的 reified 推断在此处不收敛。DER/密文都很小（最大几百字节），代价可忽略。
     val src = this
     return memScoped {
         val len = src.size

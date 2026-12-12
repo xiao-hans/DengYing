@@ -7,13 +7,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
-/**
- * 发现页可播地址缓存的行为契约（计划 18 §3.2.2/3）。
- *
- * 它替用户省的是「滑回同一张卡、或换批后又抽到同一部片」时的整条解析链，
- * 所以这里只钉三件事：键要区分源/片/集、空地址不入缓存、试看链能被全片覆盖，
- * 外加容量淘汰确实按「最久未用」而不是按写入顺序。
- */
+/** 验证发现页可播地址缓存的键隔离（源/片/集）、空地址过滤、全片地址覆盖试看地址及 LRU 容量淘汰语义。 */
 class DiscoverUrlCacheTest {
 
     @Test
@@ -76,7 +70,6 @@ class DiscoverUrlCacheTest {
         store.put(first, "u0", "", false)
         store.put(UrlCacheStore.key("src", 1L, 0), "u1", "", false)
 
-        // 命中会把条目移到队尾（近似 LRU）。
         assertNotNull(store.get(first))
         store.put(UrlCacheStore.key("src", 2L, 0), "u2", "", false)
 

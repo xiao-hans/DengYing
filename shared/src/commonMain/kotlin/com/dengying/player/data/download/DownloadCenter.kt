@@ -33,11 +33,9 @@ import kotlin.coroutines.coroutineContext
 import kotlin.random.Random
 
 /**
- * 离线下载中心 —— 独立于播放缓存 `MediaCache`。
+ * 离线下载中心，独立于播放缓存管理下载任务与本地媒体文件。
  *
- * 任务元数据持久化在 [KeyValueStore]，文件落在 [DownloadStorage]。
- * 下载走统一 [HttpClient]，HLS 会解析主列表、逐片下载并生成本地 m3u8；
- * 直链文件按原字节保存。
+ * 任务元数据持久化在 [KeyValueStore]，文件存储在 [DownloadStorage]，请求走统一 [HttpClient]；HLS 解析主列表并逐片下载生成本地 m3u8，直链按原始字节保存。
  */
 object DownloadCenter {
     const val KEY_ITEMS = "downloads_v1"
@@ -323,7 +321,6 @@ object DownloadCenter {
                 ) {
                     return@withLock
                 }
-                // FAILED 重入队保留任务目录，让 retry/enqueue 都能续传 .part。
                 items.removeAll { it.id == id }
                 jobs.remove(id)?.cancel()
             }

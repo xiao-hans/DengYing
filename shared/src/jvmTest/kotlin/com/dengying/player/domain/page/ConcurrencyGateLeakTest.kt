@@ -9,12 +9,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
-/**
- * 闸门在「排队中被取消」时不能漏空位。
- *
- * 真机症状：详情页开一次就再也回不来，之后**整个 App 的网络全停**——
- * 累计六次泄漏即可把 `OUTBOUND_LIMIT = 6` 全占满，且再也无法归还。
- */
+/** 校验并发闸门在协程排队期间被取消时不会泄漏许可配额。 */
 class ConcurrencyGateLeakTest {
 
     /** 等到某个条件成立，最多等 `limitMs`；返回是否等到（不用 `while` 空转，避免条件永不成立时卡死用例） */
@@ -42,10 +37,9 @@ class ConcurrencyGateLeakTest {
     }
 
     /**
-     * 反复「排队 → 取消 → 归还」之后，闸门仍要能发空位。
+     * 验证经过多轮排队、取消与归还后，并发闸门仍可正常分配许可。
      *
-     * 关键在于每轮的排队者都必须**真的排进队列**（用 pendingCount 断言，
-     * 而不是假定它一定进去了）；修复前 `active` 只增不减，八轮之后彻底发不出空位。
+     * 每轮通过 `pendingCount` 确认协程已实际进入等待队列后再执行取消。
      */
     @Test
     fun manyCancellationsLeaveGateUsable() = runBlocking {

@@ -20,19 +20,9 @@ import platform.CryptoArchitectureKit.CryptoDigestApi.OH_CryptoDigest_Update
 import platform.CryptoArchitectureKit.CryptoDigestApi.OH_DigestCrypto_Destroy
 
 /**
- * [Hash] 的 OHOS 实现
+ * [Hash] 的 OHOS 实现，基于 `CryptoArchitectureKit` 的 `OH_CryptoDigest` 提供 MD5/SHA-1/SHA-256 摘要计算。
  *
- * 【选型：CryptoArchitectureKit 的 OH_CryptoDigest（cinterop 真实现，已实测编通）】
- *
- * 为什么不用纯 Kotlin 自己写 MD5/SHA-1/SHA-256：
- *  - 三者都是标准算法，自己写等于新增一份需要金样本长期守护的密码学代码，
- *    而平台已经提供经过认证的硬件/系统实现。
- *  - 但**必须验证**：算法名字符串是平台约定（`"MD5"` / `"SHA1"` / `"SHA256"`），
- *    与 JDK 的 `MessageDigest` 命名（`"MD5"` / `"SHA-1"` / `"SHA-256"`）**不同名**。
- *    这里按 OHOS 文档写，并在 RESULTS 里标记为「需真机对拍」。
- *
- * 调用链：`OH_CryptoDigest_Create` → `Update` → `Final` → 读 DataBlob → `Destroy`。
- * 任何一步失败都返回空数组，与 JVM actual 抛异常外的失败口径保持一致。
+ * 按平台算法名（`"MD5"`、`"SHA1"`、`"SHA256"`）执行 `Create` → `Update` → `Final` → `Destroy` 链路，任一步骤失败返回空数组。
  */
 @OptIn(ExperimentalForeignApi::class)
 actual object Hash {

@@ -8,18 +8,15 @@ import com.kyant.backdrop.backdrops.emptyBackdrop
 val NoopBackdrop: Backdrop = emptyBackdrop()
 
 /**
- * 当前页面浮层可采样的 `com.kyant.backdrop.Backdrop` 句柄。
+ * 提供当前页面浮层可采样的 `Backdrop` 实例。
  *
- * - 在 [GlassPage] 的 `overlay` 子树中提供页面内容层的真实 `LayerBackdrop`（实时采样滚动海报与文字）；
- * - 在 [GlassAtmospherePage]（如详情页，含视频渲染面）中提供大气光影 `CanvasBackdrop`；
- * - 未包裹时安全退化为 [NoopBackdrop]，单测与预览绝不崩溃。
+ * 在 [GlassPage] 浮层中提供页面内容层的 `LayerBackdrop`，在 [GlassAtmospherePage] 中提供大气光影 `CanvasBackdrop`，未包裹时安全退化为 [NoopBackdrop]。
  */
 val LocalBackdrop = compositionLocalOf<Backdrop> { NoopBackdrop }
 
 /**
- * 标记当前组合是否位于被 [com.kyant.backdrop.backdrops.layerBackdrop] 录制的内容层内部。
+ * 标记当前组合是否处于 `layerBackdrop` 录制的内容层内部。
  *
- * 硬约束：被录制内容层内部的组件禁止反向采样同一份 `LayerBackdrop`（否则自引用引发
- * RenderThread 栈溢出）。该标记让 [GlassSurface] 与交互件在被采样层内部自动走干净的内容面/独立局部采样。
+ * 用于阻止内部组件反向采样同一份 `LayerBackdrop` 引发自引用栈溢出，使 [GlassSurface] 与交互控件自动切换为内容面或独立局部采样。
  */
 val LocalGlassInSampledContent = compositionLocalOf { false }

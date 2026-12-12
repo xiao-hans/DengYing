@@ -19,13 +19,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
-/**
- * 预算到点必须「先返回快照，慢源后台补发」，而不是等所有源或直接取消在途请求。
- *
- * 【为什么单列一个文件】HomeBridgeTieredSearchTest 只覆盖分波时序；这里的契约是
- * 返回值的不可变性（调用方拿到的列表不能被后台追加改掉）和会话取消边界
- * （同词重搜不取消、换词才取消）。
- */
+/** 验证首页桥接搜索在预算超时后先返回快照并由慢源后台补发的契约，重点测试返回列表的不可变性及会话取消边界（同词重搜不取消、换词取消）。 */
 @OptIn(ExperimentalCoroutinesApi::class)
 class HomeBridgeSnapshotReturnTest {
 
@@ -51,7 +45,6 @@ class HomeBridgeSnapshotReturnTest {
     fun budget_return_contains_only_finished_sources_and_late_results_arrive_via_partial() = runTest {
         val repository = SourceRepository()
         val gate = CompletableDeferred<Unit>()
-        // 预算 200ms：PageClock 起点取第一次读时钟，剩余预算取第二次读时钟。
         var clockReads = 0
         SourceRepository.nowMsForTest = {
             clockReads++
@@ -69,8 +62,6 @@ class HomeBridgeSnapshotReturnTest {
         }
         val partials = ArrayList<List<VideoItem>>()
 
-        // 慢源在第二波（expandDelayMs=0 立刻启动），首波 a/b 已完成：
-        // 只有「不取消在途请求」的实现才能在 200ms 后带着 2 条结果返回。
         val returned = repository.searchAllTiered(
             sources = listOf(source("a"), source("b"), source("slow")),
             keyword = "目标片",

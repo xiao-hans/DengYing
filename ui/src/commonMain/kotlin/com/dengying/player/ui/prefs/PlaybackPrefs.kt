@@ -8,21 +8,15 @@ import com.dengying.player.platform.KeyValueStore
 import kotlin.math.abs
 
 /**
- * 播放偏好（长按临时倍速 / 媒体缓存）。
+ * 播放偏好设置存储，管理长按临时倍速与媒体缓存等开关。
  *
- * 持久化形状与 [com.dengying.player.ui.theme.ThemePrefs] 一致：
- * `KeyValueStore` 只收字符串，布尔与浮点在这里做窄转换。
+ * 持久化结构与 [com.dengying.player.ui.theme.ThemePrefs] 一致，在 `KeyValueStore` 字符串存取之上完成布尔与浮点转换。
  */
 object PlaybackPrefs {
 
     const val DEFAULT_BOOST_SPEED = 2f
 
-    /**
-     * 长按画面任意位置的临时倍速档位。
-     *
-     * 上限 3x：OHOS 播放内核的倍速表最高到 3x，三端使用同一份设置，
-     * 不能提供只有 Android 能兑现的 4x。
-     */
+    /** 长按画面触发的临时倍速档位列表；受 OHOS 播放内核倍速上限约束，三端统一最高为 3x。 */
     val boostSpeeds = listOf(1.5f, 2f, 3f)
 
     private const val KEY_BOOST_SPEED = "ui_boost_speed"

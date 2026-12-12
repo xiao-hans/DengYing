@@ -18,12 +18,7 @@ typealias PlayUrlResolver = suspend (
     rawEpisodeUrl: String,
 ) -> ResolvedPlayTarget?
 
-/**
- * 用 `SourceRepository` + `HlsUtil` 构造跨平台重解析器。
- *
- * 口径与详情页 `DetailViewModel.resolveDownloadUrl` 对齐：token 源先换签名地址，
- * 换不到或地址无效时再取详情重读剧集地址。
- */
+/** 基于 `SourceRepository` 与 `HlsUtil` 构造离线下载播放地址重解析器；需令牌的源先换取签名地址，失败或无效时回退拉取详情重读剧集地址。 */
 object DownloadUrlResolver {
     fun create(repo: SourceRepository): PlayUrlResolver = createResolver@{ source, vodId, episodeIndex, rawEpisodeUrl ->
         val src = CmsSources.byKey(source)

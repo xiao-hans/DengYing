@@ -10,23 +10,9 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
 /**
- * 文才（mw-movie 匿名接口）的纯解析层。
+ * 文才（mw-movie 匿名接口）纯解析层，负责将响应体转换为领域对象。
  *
- * 与 [com.dengying.player.data.source.adapters.WencaiAdapter] 的分界：
- * - 这里只做「响应体 → 领域对象」，不碰 HTTP、不碰签名时间戳
- * - 签名（`t` / `sign`）与 URL 拼装留在 `:app` 的 adapter，因为
- *   `SourceSecrets` 的密钥常量与 `HttpClient` 都还在 `:app`（批 D 才搬）
- *
- * ## 与迁移前的差异
- * 迁移前的 `WencaiAdapter` 用 `org.json`。本文件的 org.json 语义全部由
- * [JsonX] 提供（`optInt` / `optString` / `optJSONObject` / `optJSONArray`
- * 的宽松规则，含数字字符串、`null` 字面量、类型不符降级为默认值）。
- *
- * 只有一处必须显式处理：**`nid` 是数字或字符串双态**。
- * 原代码写的是 `when (nidRaw) { is Number -> toLong().toString(); else -> toString() }`，
- * `JsonX` 里对应的写法必须是 `JsonX.isString` 判断 + `JsonX.textOf`，
- * 否则 `JsonPrimitive(1050147)` 会被 `str` 当成 `"1050147"`（其实结果一样，
- * 但整数在 kotlinx 里不带小数点，浮点会带 `.0` —— 见下方单测钉住的边界）。
+ * 不涉及网络请求与签名，统一基于 [JsonX] 进行宽松 JSON 取值，并对数字与字符串双态的 `nid` 做显式处理。
  */
 object WencaiParser {
 
@@ -44,13 +30,10 @@ object WencaiParser {
         outcome = outcome, page = page, sourceName = source.name, err = err,
     )
 
-    // ---------------- 搜索 ----------------
-
     /**
-     * 搜索响应 → [FetchResult]。
+     * 将搜索响应解析为 [FetchResult]。
      *
-     * 容器路径固定为 `data.result.list`（不像山楂有多级回退），
-     * `total` 取 `data.result.totalCount`，缺省回落条目数。
+     * 从 `data.result.list` 提取条目列表，总数取 `data.result.totalCount`（缺省时回退为列表长度）。
      */
     fun parseSearch(source: CmsSource, body: String?): FetchResult {
         val raw = JsonX.parseObject(body) ?: return failed(source, 1, "响应非 JSON")
@@ -89,15 +72,10 @@ object WencaiParser {
         )
     }
 
-    // ---------------- 详情 ----------------
-
     /**
-     * 详情响应 → [VideoItem]。
+     * 将详情响应解析为 [VideoItem]。
      *
-     * `episodeList[i].nid` 是换链 token（不是 URL），拼成 `"$name$$$nid"` 的形状
-     * 交给 `resolvePlay`。集名为空时依次回落 `name` → `title` → `"第 N 集"`。
-     *
-     * 非 200 code、缺 `data`、`episodeList` 为空都返回 `null`（原实现的既有语义）。
+     * 以 `"$name$$$nid"` 拼接剧集换链 token，集名依次回落 `name`、`title` 或 `"第 N 集"`；业务码非 200、缺失 `data` 或剧集列表为空时返回 `null`。
      */
     fun parseDetail(source: CmsSource, body: String?, vodId: Long): VideoItem? {
         val raw = JsonX.parseObject(body) ?: return null
@@ -131,14 +109,9 @@ object WencaiParser {
     }
 
     /**
-     * `nid` 是数字或字符串双态。
+     * 提取数字或字符串双态的 `nid` 字段。
      *
-     * 原实现：`when (nidRaw) { null, JSONObject.NULL -> ""; is Number ->
-     * nidRaw.toLong().toString(); else -> nidRaw.toString() }`。
-     *
-     * 差别在**浮点**：`1234.9` 在 org.json 版落到 `is Number` 分支 → `1234`；
-     * 若直接用 `JsonX.textOf` 会得到字符串 `"1234.9"`。所以这里先判`isNumber`
-     * 走 `JsonX.longOf`，其余才走 `textOf`。
+     * 优先判断数值类型并走 `JsonX.longOf` 取整转文本，避免浮点数产生小数尾缀；其余情况走 `JsonX.textOf`。
      */
     fun nidOf(row: JsonObject?): String {
         val e = row?.get("nid") ?: return ""
@@ -148,14 +121,10 @@ object WencaiParser {
         return JsonX.longOf(e, 0L).toString()
     }
 
-    // ---------------- 换链 ----------------
-
     /**
-     * 播放换链响应 → [PlayResolveResult]。
+     * 将播放换链响应解析为 [PlayResolveResult]。
      *
-     * 取 `data.list[0].url` 并 `trim()`。`token` 可能是纯 `nid`，也可能是带
-     * 前缀的绝对地址（那种情况下 `nid` = 最后一个 `/` 之后的部分）。
-     * 请求头为空（文才的 m3u8 是直连，不需要 Referer/UA）。
+     * 提取并裁剪 `data.list[0].url`，直连播放地址不附加额外请求头。
      */
     fun parsePlay(body: String?): PlayResolveResult {
         val raw = JsonX.parseObject(body) ?: return PlayResolveResult()
@@ -179,13 +148,10 @@ object WencaiParser {
         }
     }
 
-    // ---------------- 简介去 HTML ----------------
-
     /**
-     * 文才的 `vodContent` 带 `<p>` 标签，直接渲染会在详情页露出标签文本。
+     * 清理片源简介中的 HTML 标签与实体（大小写不敏感）。
      *
-     * 顺序不能乱：先换行标签 → 再删其余标签 → 再解实体 → 最后压空行。
-     * 全部分支大小写不敏感（原实现用 `RegexOption.IGNORE_CASE`）。
+     * 按固定顺序处理：换行标签转换行符、剔除其余标签、解码常见实体、压缩多余空行。
      */
     fun stripHtml(value: String): String = value
         .replace(Regex("<br\\s*/?>", RegexOption.IGNORE_CASE), "\n")

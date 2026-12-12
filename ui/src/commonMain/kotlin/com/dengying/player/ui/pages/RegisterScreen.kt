@@ -39,16 +39,9 @@ import com.dengying.player.ui.theme.Palette
 import kotlinx.coroutines.launch
 
 /**
- * AH 账号体系注册页（文档 §4 / §5）。
+ * 账号体系注册页，收集账号与至少 6 位的确认密码后通过 [AhAuth.register] 提交注册（附带 16 位 hex `device_id`）。
  *
- * 字段按接口文档落地：账号、密码（不少于 6 位）、重复密码；请求体由
- * [AhAuth.register] 统一构造，附带稳定的 16 位 hex `device_id`。
- *
- * 【暂无邀请码 UI】`AhAuth.register` 仍保留 `inviteCode` 参数（服务端字段存在、
- * 以后要用），但当前不渲染输入框和邀请进度规则——没有端点支撑的规则文案
- * 只会让人以为有积分可攒。
- *
- * 【release 无令牌】与登录页同理：release 显示「登录暂不可用」，不渲染表单。
+ * 当前界面不渲染邀请码输入项；正式构建未配置签名令牌时仅提示暂不可用，不渲染注册表单。
  */
 @Composable
 fun RegisterScreen(
@@ -145,7 +138,6 @@ fun RegisterScreen(
                                     busy = true
                                     feedback = ""
                                     success = false
-                                    // 邀请码字段暂不展示，服务端字段保留：传空串＝请求体不附带
                                     when (
                                         val outcome = AhAuth.register(
                                             account,
@@ -159,7 +151,6 @@ fun RegisterScreen(
                                             success = true
                                         }
                                         is AhAuth.Outcome.Error -> {
-                                            // 原始消息含令牌/HTTP 码等内部信息，只进日志
                                             com.dengying.player.platform.Log.w(
                                                 "DY/Auth",
                                                 "register failed: ${outcome.message}",
@@ -178,7 +169,6 @@ fun RegisterScreen(
             }
 
         } else {
-            // ---- release：登录通道未接通，别让用户白填一遍 ----
             GlassSurface(
                 modifier = Modifier
                     .padding(horizontal = 16.dp)

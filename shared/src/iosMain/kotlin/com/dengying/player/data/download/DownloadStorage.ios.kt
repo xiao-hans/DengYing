@@ -21,10 +21,9 @@ import platform.posix.read
 import platform.posix.write
 
 /**
- * iOS 下载存储：写入应用沙盒的 Documents/downloads。
+ * iOS 平台下载存储实现，将文件写入应用沙盒的 `Documents/downloads` 目录。
  *
- * 根目录由 [com.dengying.player.ui.MainViewController] 一侧注入；这里只接受相对路径。
- * 文件字节走 POSIX `open/write`，与探针实现同一套避坑方式。
+ * 根目录由 [com.dengying.player.ui.MainViewController] 注入，接口仅接受相对路径，底层通过 POSIX `open`/`write` 写入字节。
  */
 @OptIn(ExperimentalForeignApi::class)
 actual object DownloadStorage {

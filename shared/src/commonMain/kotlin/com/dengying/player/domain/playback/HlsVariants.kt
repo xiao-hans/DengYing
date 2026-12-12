@@ -1,15 +1,9 @@
 package com.dengying.player.domain.playback
 
 /**
- * HLS 主列表变体解析（FR-412）—— 纯函数，不依赖 Android
+ * HLS 主列表变体解析与清晰度选择纯函数集合。
  *
- * 需求：主列表存在多个变体时让用户选择清晰度；默认取**最高带宽**或用户上次偏好；
- * 选择结果写入会话；**不支持多码率时不显示入口**。
- *
- * 现状（改动前）：解析链固定取**第一个**变体——而 HLS 规范没有规定变体顺序，
- * 站点常把最低码率放前面，于是用户默认看到的是最糊的那档。
- *
- * 本对象只做文本解析与选择，不发请求，故可用夹具在本地单测（NFR-009）。
+ * 仅处理文本解析与档位匹配，不发起网络请求；存在多码率时默认优先高带宽或用户会话偏好。
  */
 object HlsVariants {
 
@@ -44,7 +38,6 @@ object HlsVariants {
             val t = p.trim()
             if (t.startsWith(prefix)) {
                 var v = t.substring(prefix.length).trim()
-                // 去引号（CODECS 之类的值可能带引号）
                 if (v.length >= 2 && v.startsWith("\"") && v.endsWith("\"")) {
                     v = v.substring(1, v.length - 1)
                 }
@@ -55,21 +48,15 @@ object HlsVariants {
     }
 
     /**
-     * 把变体地址补成绝对地址。
+     * 将变体地址解析为绝对地址，支持协议相对、根相对及路径相对格式。
      *
-     * 三种形态都要处理：协议相对（`//host/path`）、根相对（`/path`）、
-     * 路径相对（`720p.m3u8`）。HLS 里三种都常见。
-     *
-     * 【踩坑注释，必须保留】路径相对分支只能在 **origin 之后** 的部分找斜杠——
-     * 直接 `lastIndexOf('/')` 会落在协议分隔符 `://` 里（`https://h` 的最后一条
-     * 斜杠在索引 6），于是把 `https://` 当成目录、丢掉主机名，拼出 `https://a.m3u8`。
+     * 处理路径相对地址时仅在 origin 之后查找目录分隔符，避免误截断协议头的 `://`。
      */
     fun resolveVariantUrl(base: String, raw: String): String {
         val v = raw.trim()
         if (v.isEmpty()) return ""
         if (v.startsWith("http://") || v.startsWith("https://")) return v
 
-        // 取 base 的 origin（scheme://host[:port]）
         val schemeEnd = base.indexOf("://")
         if (schemeEnd < 0) return v
         val afterScheme = base.substring(schemeEnd + 3)
@@ -85,12 +72,10 @@ object HlsVariants {
             return origin + v
         }
 
-        // 路径相对：去掉 base 的最后一段。见上方踩坑注释。
         val q = base.indexOf('?')
         val clean = if (q < 0) base else base.substring(0, q)
         val pathStart = clean.indexOf('/', schemeEnd + 3)
         if (pathStart < 0) {
-            // base 只有 origin、没有路径段 → 相对地址挂在根下
             return "$clean/$v"
         }
         val lastSlash = clean.lastIndexOf('/')
@@ -101,19 +86,16 @@ object HlsVariants {
     }
 
     /**
-     * 解析主列表文本，返回全部变体（按带宽降序，最高在前）。
+     * 解析主列表文本并返回按带宽降序排列的所有变体；非主列表（不含 `#EXT-X-STREAM-INF`）返回空列表。
      *
-     * 非主列表（无 `#EXT-X-STREAM-INF`）返回空数组——调用方据此判断
-     * 「不支持多码率」，从而**不显示清晰度入口**。
-     *
-     * @param text master playlist 文本
-     * @param baseUrl 该 m3u8 的地址（用于补全相对路径）
+     * @param text 主列表（master playlist）文本
+     * @param baseUrl 该 m3u8 列表的地址，用于补全相对路径
      */
     fun parseVariants(text: String, baseUrl: String): List<Variant> {
         if (text.isEmpty() || !text.contains("#EXT-X-STREAM-INF")) return emptyList()
 
         val out = ArrayList<Variant>()
-        var pending = ""   // 最近一条 STREAM-INF 的属性串
+        var pending = ""
         for (rawLine in text.split('\n')) {
             val line = rawLine.trim()
             if (line.isEmpty()) continue
@@ -123,10 +105,8 @@ object HlsVariants {
                 continue
             }
             if (line.startsWith("#")) {
-                // 其他标签不打断变体配对，但也不消费 pending
                 continue
             }
-            // 非注释行：若前面有 STREAM-INF，则这条是它的地址
             if (pending.isNotEmpty()) {
                 val bw = attrOf(pending, "BANDWIDTH")
                 val res = attrOf(pending, "RESOLUTION")
@@ -153,7 +133,6 @@ object HlsVariants {
         list.sortedWith(
             compareByDescending<Variant> { if (it.bandwidth > 0) it.bandwidth else NO_BANDWIDTH }
                 .thenByDescending { it.height }
-                // 最后按地址定序，保证同码率同分辨率的多个变体顺序稳定
                 .thenBy { it.url }
         )
 
@@ -164,12 +143,9 @@ object HlsVariants {
     fun pickDefault(variants: List<Variant>): Variant? = sortVariants(variants).firstOrNull()
 
     /**
-     * 是否应显示清晰度入口。
+     * 判断是否应显示清晰度选择入口。
      *
-     * 需求：「不支持多码率时不显示入口」。故 **2 个及以上变体**才显示——
-     * 只有一个变体时给用户一个"选择"是无意义的。
-     * 另外要求各变体**实际可区分**（码率或分辨率不同），
-     * 否则会出现「三个选项点哪个都一样」的假选择。
+     * 仅当存在至少 2 个变体且在码率或分辨率上实际可区分时返回 `true`。
      */
     fun shouldShowPicker(variants: List<Variant>): Boolean {
         if (variants.size < 2) return false
@@ -178,29 +154,15 @@ object HlsVariants {
     }
 
     /**
-     * 值不值得去抓变体清单（FR-412）。
+     * 判断当前播放地址是否需要拉取 HLS 变体清单。
      *
-     * 判据与调度分离：[PlayerViewModel.startBackgroundVariantsIfWanted] 原本把这个
-     * 判断和 `viewModelScope.launch` 写在一起，于是「非 m3u8 就不抓」这条语义
-     * 只能靠读代码确认。抽出来之后可以断言。
-         * @param url 已解析出的播放地址
-     * @param fromSource 是否经换链。换链来源的地址常常没有 `.m3u8` 后缀
-     *   （`content.php?id=...` 之类），但内容就是主列表，靠后缀会把它们全挡掉。
+     * @param url 已解析的播放地址
+     * @param fromSource 是否来自源适配器换链（换链地址可能无 `.m3u8` 后缀但仍为主列表）
      */
     fun wantsVariants(url: String, fromSource: Boolean): Boolean =
         fromSource || url.substringBefore('?').lowercase().endsWith(".m3u8")
 
-    /**
-     * 后台抓回来的清单是否已经作废。
-     *
-     * 抓取异步进行，回来时用户可能已经换集/换线/换档。把上一集的档位盖到
-     * 当前集上会出现「选了 1080P 却在播上一集」的错乱，故地址一变就丢。
-     *
-     * 抽出来的理由同 [wantsVariants]：原本是 `startBackgroundVariants` 协程里的
-     * 一行 `if (url != resolvedUrl) return@launch`。真机上要复现必须让两次抓取
-     * 在时间上重叠（第一次慢、第二次快），实测两次都在 400–500ms 内失败、从未重叠，
-     * 该分支此前**既无单测也无真机证据**（docs/04 §16.18.6.4）。
-     */
+    /** 判断异步拉取的变体清单是否已作废；当请求地址与当前播放地址不一致时视为过期。 */
     fun isStale(requestUrl: String, currentUrl: String): Boolean = requestUrl != currentUrl
 
     /** 单个变体的显示标签，如「1080P」「1080P · 5.0M」 */
@@ -208,28 +170,20 @@ object HlsVariants {
         val parts = ArrayList<String>(2)
         if (v.height > 0) parts += "${v.height}P"
         if (v.bandwidth > 0) {
-            // 以 M 为单位、保留一位小数：5.0M 比 5000000 好读
-            //
-            // 【P4 变更】原来用 `String.format("%.1fM", mbps)` —— 那是 `java.lang.String`
-            // 的静态方法，`commonMain` 里只有 JVM 编译才会碰巧通过（P5 加 iOS target 后
-            // 立即编译失败）。改成整数十分位手工拼装：`round(bw/100_000.0)` 本身就是
-            // 十分位计数（例如 5_000_000 → 50 → "5.0M"），不需要任何格式化 API。
-            // 取值与旧实现逐字节一致（非负输入下 `%.1f` 就是「整数部分.十分位」）。
             val tenths = kotlin.math.round(v.bandwidth / 100_000.0).toLong()
             parts += "${tenths / 10}.${tenths % 10}M"
         }
         if (parts.isEmpty()) {
-            // 两者都没声明：只能给个序号性描述，不留空标签
             return "未知档位"
         }
         return parts.joinToString(" · ")
     }
 
     /**
-     * 按用户选择取变体。
+     * 按指定地址从变体列表中匹配目标档位。
      *
-     * @param wantUrl 会话里记住的选择（空串表示未选择过）
-     * @return 选中的变体；`wantUrl` 已不在列表中时回落默认档
+     * @param wantUrl 会话记录的变体地址，空串表示尚未选择
+     * @return 匹配的变体；列表为空返回 `null`，未命中时回落默认档位
      */
     fun pickByUrl(variants: List<Variant>, wantUrl: String): Variant? {
         if (variants.isEmpty()) return null

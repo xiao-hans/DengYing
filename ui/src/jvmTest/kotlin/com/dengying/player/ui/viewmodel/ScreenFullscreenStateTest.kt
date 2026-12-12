@@ -5,14 +5,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
-/**
- * FR-711 纯屏幕形态状态机回归。
- *
- * 设计约束（`docs/superpowers/specs/2026-11-15-screen-only-fullscreen-design.md`）：
- * 全屏只改屏幕形态、不触碰播放状态。状态机零依赖（守卫经注入 lambda 判定），
- * 这里直接驱动它，覆盖：默认值、无会话守卫、进入/退出往返、幂等、
- * 「重建后状态保持」（转屏重建 Activity 时 VM 连同状态机存活）。
- */
+/** [ScreenFullscreenState] 状态机单元测试，验证默认值、无会话守卫、进出全屏幂等性及实例重建后的状态保持。 */
 class ScreenFullscreenStateTest {
 
     private fun state(hasSession: Boolean = true) = ScreenFullscreenState { hasSession }
@@ -64,8 +57,6 @@ class ScreenFullscreenStateTest {
 
     @Test
     fun `转屏重建场景_同一实例状态保持`() {
-        // 转屏重建 Activity 时 VM（连同本状态机）存活：新组合从同一实例读到的
-        // 仍是 true，全屏形态不因重建丢失。
         val s = state()
         s.enter()
         val afterRecreation = s.active

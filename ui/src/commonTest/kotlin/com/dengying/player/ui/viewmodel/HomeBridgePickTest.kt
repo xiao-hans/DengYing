@@ -160,10 +160,8 @@ class HomeBridgePickTest {
             "信息与职责",
             pickHomeBridgeHit(listOf(source), "信息与职责", year = 2019)?.vod_name,
         )
-        // 严格轮要求候选年份与卡片年份一致，不一致不能误判为同年片。
         assertNull(pickHomeBridgeHitStrict(listOf(source), "信息与职责", year = 2024))
         assertNull(pickExactPlayableStrict(listOf(source), "信息与职责", year = 2024))
-        // 严格轮无命中后按标题精确同名兜底，不比较年份。
         assertEquals("信息与职责", pickHomeBridgeHit(listOf(source), "信息与职责", year = 2024)?.vod_name)
         assertEquals("信息与职责", pickExactPlayable(listOf(source), "信息与职责", year = 2024)?.vod_name)
         assertEquals(

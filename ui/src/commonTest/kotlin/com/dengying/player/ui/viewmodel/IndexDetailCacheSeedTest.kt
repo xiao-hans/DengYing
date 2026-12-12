@@ -53,7 +53,6 @@ class IndexDetailCacheSeedTest {
         val key = UiDeps.detailCacheKey("baofeng", 201L)
         cache.put(key, fullDetail)
 
-        // 模拟后台刷新 / PageCache / 推荐页播种回填了一条缺少 vod_play_url 的残缺条目
         val partialFromRefresh = card(id = 201L, source = "baofeng", name = "残缺刷新", playUrl = "")
         seedDetailCacheInto(cache, listOf(partialFromRefresh))
 

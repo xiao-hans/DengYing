@@ -52,7 +52,6 @@ class LiveLoadControlPolicyTest {
 
     @Test
     fun 直播存在目标延迟时遵守一半偏移上限() {
-        // targetLiveOffsetUs = 2s -> 一半为 1s，低于 1.5s 默认门槛
         assertTrue(
             shouldStartLivePlayback(
                 bufferedDurationUs = 1_000_000L,
@@ -65,7 +64,6 @@ class LiveLoadControlPolicyTest {
 
     @Test
     fun 倍速播放按等效可播时长比较门槛() {
-        // 2x 速度下 2s 媒体数据只够播 1s，未到 1.5s 门槛
         assertFalse(
             shouldStartLivePlayback(
                 bufferedDurationUs = 2_000_000L,

@@ -13,26 +13,9 @@ import com.dengying.player.platform.UrlCodec
 import kotlin.random.Random
 
 /**
- * 适配器：瓜皮影视（瓜子 WexGuaZi）—— HTTP 外壳（批 C-6；2026-10-31 对齐实测信封）
+ * 瓜皮影视（WexGuaZi）网络适配器，负责设备登录注册、会话管理与各业务端点的 HTTP 编排，加解密与解析由 [GuapiParser] 承担。
  *
- * 密码学编排与响应解析在 `GuapiParser`（`commonMain`，跨平台可用）；
- * 这里只剩「发请求 / 管 session / 生成设备号」这些必须碰平台的部分。
- *
- * 接口形态（AH 接口清单 §1.3）：
- *   POST /App/Authentication/Device/signIn        设备登录（新设备恒 403「用户不存在」）
- *   POST /App/Authentication/Device/signUp        设备注册（new_key=随机 40 位大写 hex，无限可注册）
- *   POST /App/Index/findMoreVod                   搜索 {keywords, ns:"", nt, order_val:"1"}
- *   POST /App/IndexPlay/playInfo                  影片信息（vodInfo 子对象）
- *   POST /App/Resource/Vurl/show                  分集列表 {vurl_cloud_id:"2", vod_d_id}
- *   POST /App/Resource/VurlDetail/showOne         播放换链（业务体 = param 串平铺展开）
- *
- * ## 2026-10-31 与实测脚本（tools/guazi_run.py，T3-PLAYABLE）逐项对齐后的关键结论
- *
- *  1. **请求头全集**：Ver/api-ver/Version/PackageName/code/lang/Referer/UA(Lavf) 一个都不能少——
- *     之前只发 Content-Type+deviceId，服务端走进异常分支，是「signIn 恒 400」的真正根因之一；
- *  2. **form/sign 里的 `token_id` 恒为空串**；app_user_id 只进业务 JSON（playInfo 的 token_id）；
- *  3. 响应信封四态（业务错误 / 加密 / 未加密 data / 顶层裸负载）由 [GuapiParser.unwrapEnvelope] 统一剥；
- *  4. 分集在 `Vurl/show`（此前整段缺失），换链体是 param 展开（此前错包成 `{"param":…}`）。
+ * 请求需携带完整协议头；表单与签名中的 `token_id` 恒为空串，`app_user_id` 仅写入业务 JSON，分集列表取自 `Vurl/show`，换链参数平铺展开至 `VurlDetail/showOne`。
  */
 object GuapiAdapter {
 
@@ -44,7 +27,7 @@ object GuapiAdapter {
         val deviceId: String,
         val deviceKey: String,
         val token: String,
-        /** app_user_id：只进业务 JSON（playInfo），**不进 form/sign**（实测 form 里恒空串） */
+        /** 会话用户标识（`app_user_id`），仅写入业务 JSON，不参与表单与签名中的 `token_id`。 */
         val tokenId: String,
     )
 
@@ -68,7 +51,7 @@ object GuapiAdapter {
         return SourceSecrets.GUAPI_DEVICE_PREFIX + tail.toString().padStart(4, '0')
     }
 
-    /** 协议头全集（2026-10-31 真信封实测；缺任一项服务端都走异常分支） */
+    /** 构造服务端校验所需的完整协议请求头，缺项将触发异常分支。 */
     private fun headers(base: String, deviceId: String): Map<String, String> = mapOf(
         "Content-Type" to "application/x-www-form-urlencoded",
         "User-Agent" to SourceSecrets.GUAPI_UA,
@@ -141,11 +124,9 @@ object GuapiAdapter {
     }
 
     /**
-     * 登录（或注册）取 token；失败返回 null。
+     * 登录或自动注册设备以获取会话令牌，失败时返回 `null`。
      *
-     * 先 signIn 后 signUp：**新设备 signIn 恒 403「用户不存在，请以设备号注册」**
-     *（真信封金样本 guapi_signin_env2），signUp 自动注册即可拿 token——
-     * `new_key` 用随机 40 位大写 hex，无限可注册（2026-10-31 实测）。
+     * 优先尝试 `signIn`，未注册设备返回 403 时自动以随机 40 位大写 hex 作为 `new_key` 调用 `signUp` 完成注册。
      */
     suspend fun login(source: CmsSource): Session? {
         session?.let { if (it.token.isNotEmpty()) return it }
@@ -180,12 +161,7 @@ object GuapiAdapter {
         return out
     }
 
-    /**
-     * `app_user_id` 三态：`JSONObject.NULL`/缺失 → `""`；数字 → `toLong().toString()`；其它 → `toString()`。
-     *
-     * 旧实现走 `opt()` + `is Number` 分支，故这里用 `JsonPrimitive.isString` 区分
-     * 「JSON 字符串」与「数字」—— 直接把 `"123"` 当字符串原样返回，与旧实现一致。
-     */
+    /** 转换 `app_user_id` 三态值：缺失或 `null` 返回 `""`，数值类型转为整型字符串，其余类型保留原始文本。 */
     private fun appUserIdOf(e: kotlinx.serialization.json.JsonElement?): String {
         if (e == null || JsonX.isNull(e)) return ""
         val p = e as? JsonPrimitive ?: return JsonX.textOf(e, "")
@@ -210,10 +186,9 @@ object GuapiAdapter {
     }
 
     /**
-     * 详情 = playInfo（vodInfo 子对象：名称/海报/简介）+ Vurl/show（分集与线路令牌）。
+     * 组合 `playInfo`（影片基础信息）与 `Vurl/show`（分集与线路令牌）获取详情。
      *
-     * **分集链此前整段缺失**。Vurl/show 失败时回落裸 playInfo 条目（详情面板仍可显示，
-     * 只是无线路可播），不整体失败。
+     * `Vurl/show` 失败时仍回落返回裸 `playInfo` 条目，不整体失败。
      */
     suspend fun detail(source: CmsSource, vodId: Long): VideoItem? {
         val sess = login(source) ?: return null
@@ -250,7 +225,6 @@ object GuapiAdapter {
         val text = callRaw(source, "/App/Resource/VurlDetail/showOne", GuapiParser.expandParam(token), sess)
         val r = GuapiParser.parsePlay(text)
         if (r.url.isEmpty()) return r
-        // 流媒体域要求站方伪装 UA 与 Referer（实测不带会被拒）
         return PlayResolveResult(
             url = r.url,
             headers = JsonX.buildObject(

@@ -7,23 +7,11 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
- * 蓝光4k 播放页解析层守卫 —— 金样本驱动
- *
- * 样本：`shared/src/jvmTest/resources/golden/ap2233_playpage.txt`
- * （`_meta.json` 登记，2026-10-27 从 `index.php/vod/play/id/906/sid/1/nid/1.html`
- * 的完整响应里逐字节截取的 `var player_aaaa={…}` 块，715 B）。
- *
- * 覆盖四组：
- * 1. 金样本正向字段（线路名 / 加密级别 / 上下集 / 影片名 / 线路集序号）
- * 2. [Ap2233PlayPageParser.extractObject] 的花括号配平与字符串跳过
- * 3. [Ap2233PlayPageParser.unescape] 的 `uXXXX` / `%XX` / 非法序列
- * 4. [Ap2233PlayPageParser.decodeUrl] 的三级 encrypt 语义
+ * [Ap2233PlayPageParser] 播放页解析单元测试，基于样本验证字段提取、花括号配平（`extractObject`）、字符反转义（`unescape`）及三级加密解码（`decodeUrl`）逻辑。
  */
 class Ap2233PlayPageTest {
 
     private fun golden(): String = Golden.text("ap2233_playpage")
-
-    // ---------- 1. 金样本 ----------
 
     @Test
     fun golden_page_parses() {
@@ -94,8 +82,6 @@ class Ap2233PlayPageTest {
         )
     }
 
-    // ---------- 2. extractObject ----------
-
     @Test
     fun extract_null_and_blank() {
         assertNull(Ap2233PlayPageParser.extractObject(null))
@@ -153,8 +139,6 @@ class Ap2233PlayPageTest {
         assertEquals("{\"a\":1}", Ap2233PlayPageParser.extractObject(s))
     }
 
-    // ---------- 3. unescape ----------
-
     @Test
     fun unescape_no_percent_returns_same_instance_value() {
         assertEquals("abc", Ap2233PlayPageParser.unescape("abc"))
@@ -194,8 +178,6 @@ class Ap2233PlayPageTest {
         assertEquals("%zz", Ap2233PlayPageParser.unescape("%zz"), "非 hex 原样保留")
     }
 
-    // ---------- 4. decodeUrl 三级语义 ----------
-
     @Test
     fun decode_none_is_identity() {
         assertEquals("NBY-XMYAESabc|def", Ap2233PlayPageParser.decodeUrl("NBY-XMYAESabc|def", 0))
@@ -216,14 +198,12 @@ class Ap2233PlayPageTest {
 
     @Test
     fun decode_base64_level() {
-        // "http://a/1.m3u8" 的 base64
         val b64 = "aHR0cDovL2EvMS5tM3U4"
         assertEquals("http://a/1.m3u8", Ap2233PlayPageParser.decodeUrl(b64, 2))
     }
 
     @Test
     fun decode_base64_then_unescape_order() {
-        // "%E5%90%8D" (不补 padding) 的 base64
         val b64 = "JUU1JTkwJThE"
         assertEquals("名", Ap2233PlayPageParser.decodeUrl(b64, 2), "先 base64 再 unescape")
     }
@@ -232,8 +212,6 @@ class Ap2233PlayPageTest {
     fun decode_base64_invalid_returns_empty() {
         assertEquals("", Ap2233PlayPageParser.decodeUrl("!!!!", 2), "非法 base64 解出空串而非抛异常")
     }
-
-    // ---------- 5. 容错 ----------
 
     @Test
     fun parse_returns_null_on_invalid_json() {

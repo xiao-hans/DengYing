@@ -1,11 +1,9 @@
 package com.dengying.player.core
 
 /**
- * 数据模型 —— CMS 采集协议返回结构
+ * CMS 采集协议的视频条目数据模型。
  *
- * 与鸿蒙版 `common/Models.ets` 一一对应。字段名**必须**保持 `vod_*` 原样：
- * 它们是协议字段，采集站返回什么就存什么，不做驼峰转换——转换一次就多一处
- * 「哪一层负责映射」的歧义，且本地落盘的历史数据会与线上协议形状脱钩。
+ * 字段名保持协议原始 `vod_*` 命名不变，避免映射歧义并与本地持久化结构保持一致。
  */
 data class VideoItem(
     val vod_id: Long = 0,
@@ -101,22 +99,9 @@ data class HistoryItem(
 )
 
 /**
- * 线路解析 —— 从协议字段还原成结构化线路表。
+ * 将 `$$$` 分隔的线路名与剧集地址字段解析为结构化 [PlayLine] 列表。
  *
- * 移植自 `Models.ets: parsePlayLines`，**规则逐条对应**：
- *
- * 输入示例：
- *   `"第01集$http://a.m3u8#第02集$http://b.m3u8"`        单线路
- *   `"线路1$$$线路2"` 结构配合 `vod_play_from` 使用        多线路
- *
- * 三个容易搞错的点：
- *  1. 线路名缺失时**不是跳过**，而是补 `线路N`（N 为 1 起序号）——
- *     跳过会让用户看到"线路 1/2/4"这种断号，以为丢了一条。
- *  2. 组内剧集用**第一个** `$` 分割名称与地址，不是 `split("$")` 取两段。
- *     地址里含 `$` 的情况真实存在（签名的 base64 尾部可能出现），
- *     取两段会把地址截断。
- *  3. 解析不出剧集的组**整组丢弃**，不产出空线路——否则详情页会多一个
- *     点了没反应的线路 chip。
+ * 线路名缺失时按 1 起序号补全为 `线路N`；剧集项按首个 `$` 分割名称与地址，无有效剧集的线路整组丢弃。
  */
 fun parsePlayLines(from: String?, url: String?): List<PlayLine> {
     if (url.isNullOrEmpty()) return emptyList()
@@ -169,12 +154,9 @@ private fun hasBadChar(url: String): Boolean {
 }
 
 /**
- * 播放条目形态判定。
+ * 判断播放条目字符串是否为有效的可播入口或待换链标识。
  *
- * 接受两类：
- *  1. 可直接拉取的地址：`http(s)://` 或协议相对 `//`
- *  2. 源侧 token（文才的 nid、独播库的 `/vodplay/...` 等）：非空、无空白与尖括号——
- *     这类值由 `resolveSourcePlay` 在播放前换出真实地址，形态上不是 URL 但对播放链路有效
+ * 接受 `http(s)://`、协议相对 `//` 地址，以及非空且不含空白或尖括号的源侧标识（播放前由 `resolveSourcePlay` 解析为真实地址）。
  */
 fun isPlayableEntry(url: String?): Boolean {
     if (url.isNullOrEmpty()) return false

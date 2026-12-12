@@ -1,19 +1,9 @@
 package com.dengying.player.domain.store
 
 /**
- * 收藏集合容量与淘汰（FR-509）—— 纯函数，不依赖 Android
+ * 收藏集合的容量裁剪与淘汰规则。
  *
- * 需求：收藏集合有容量上限与淘汰策略；超限淘汰顺序确定**并提示用户**。
- *
- * 与观看记录（FR-504，[LedgerPrune]）的区别：收藏是**用户显式逐条挑选**的结果，
- * 没有「分组」概念——一条收藏就是一个独立条目，不存在「某部片的最新一集」这种
- * 需要保住的定位。故淘汰规则比 FR-504 简单：超限时按 `addTime` 最旧**整条淘汰**。
- *
- * 两个都必须做到：
- *
- * 1. **顺序确定**：同一份输入两次裁剪结果逐条一致，否则用户看到的收藏列表不稳定。
- * 2. **淘汰可见**：淘汰发生了就必须能被告知。用户加了收藏却"消失了一条"而无任何
- *    说明，与 FR-507 要消灭的「点了没反应」是同一类问题。
+ * 各收藏条目相互独立，超出容量上限时按 `addTime` 由旧到新确定性整条淘汰，并返回淘汰数量以供上层提示用户。
  */
 object FavoritePrune {
 
@@ -48,11 +38,11 @@ object FavoritePrune {
     }
 
     /**
-     * 按 FR-509 裁剪到容量上限。
+     * 将收藏列表裁剪至指定容量上限。
      *
      * @param list 收藏列表
      * @param max 容量上限
-     * @return 保留的列表与被淘汰条数；不修改入参
+     * @return 保留列表及被淘汰条数的结果对象（不修改入参）
      */
     fun <T : Entry> pruneFavorites(list: List<T>, max: Int = MAX_FAVORITES): Result<T> {
         if (max <= 0) return Result(emptyList(), list.size)
@@ -63,12 +53,7 @@ object FavoritePrune {
         return Result(sorted.subList(0, max), sorted.size - max)
     }
 
-    /**
-     * 淘汰提示文案（FR-509「并提示用户」）。
-     *
-     * 说清三件事：淘汰了几条、为什么、以及后续怎么办。只说「已达上限」不够——
-     * 用户需要知道**东西是不是已经没了**。
-     */
+    /** 生成收藏超限淘汰后的用户提示文案，无淘汰时返回空字符串。 */
     fun prunedNotice(dropped: Int): String {
         if (dropped <= 0) return ""
         return "收藏已达 $MAX_FAVORITES 条上限，已移除最旧的 $dropped 条"

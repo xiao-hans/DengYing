@@ -20,9 +20,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
-/**
- * 换集停止旧流、快速切集取消在途解析、旧点播失败不污染直播播放的回归测试。
- */
+/** 校验切集时停止旧流、快速切集取消在途解析，以及旧点播失败不污染当前直播播放状态的会话隔离语义。 */
 @OptIn(ExperimentalCoroutinesApi::class)
 class PlaybackSessionSwitchAndLiveTest {
 
@@ -57,7 +55,6 @@ class PlaybackSessionSwitchAndLiveTest {
             else ep2Deferred.await()
         }
 
-        // 先正常播第 1 集
         playVod(rawUrl = "raw-ep1", epIndex = 0, startAtMs = 0L)
         advanceUntilIdle()
         engine.emitReady(durationMs = 600_000L)
@@ -65,17 +62,14 @@ class PlaybackSessionSwitchAndLiveTest {
         assertEquals(PlaybackSession.Status.Playing, PlaybackSession.state.value.status)
         assertTrue(engine.isPlaying)
 
-        // 点击第 2 集（传入常见 -1L 的无交接位置），解析尚未完成
         playVod(rawUrl = "raw-ep2", epIndex = 1, startAtMs = -1L)
 
-        // 旧集必须立刻停掉，状态回到 Resolving，进度/时长归零且不为负
         assertEquals(1, engine.stopCount, "换集瞬间必须立即调用 engine.stop()")
         assertFalse(engine.isPlaying, "换集解析期旧引擎不得继续播放")
         assertEquals(PlaybackSession.Status.Resolving, PlaybackSession.state.value.status)
         assertEquals(0L, PlaybackSession.state.value.totalTime)
         assertEquals(0L, PlaybackSession.state.value.curTime)
 
-        // 解析期间旧流迟到的回调不得把 Resolving 顶回 Playing/Error
         engine.emitPlaying()
         engine.emitReady(600_000L)
         engine.emitBuffering(true)
@@ -83,7 +77,6 @@ class PlaybackSessionSwitchAndLiveTest {
         assertEquals(PlaybackSession.Status.Resolving, PlaybackSession.state.value.status)
         assertEquals("", PlaybackSession.state.value.errMsg)
 
-        // 第 2 集解析完成
         ep2Deferred.complete(PlayChainResult(ep2Url, "", previewOnly = false))
         advanceUntilIdle()
 
@@ -112,7 +105,6 @@ class PlaybackSessionSwitchAndLiveTest {
         playVod("raw-1", epIndex = 0)
         playVod("raw-2", epIndex = 1)
 
-        // 即使第 2 集先完成并开播，第 1 集延迟失败也不得覆盖第 2 集
         d2.complete(PlayChainResult("https://cdn.example.com/2.m3u8", "", previewOnly = false))
         advanceUntilIdle()
         engine.emitReady(300_000L)
@@ -139,7 +131,6 @@ class PlaybackSessionSwitchAndLiveTest {
             slowVodDeferred.await()
         }
 
-        // 先发起一个慢点播解析，随后退出详情并进入直播频道
         playVod("raw-slow-vod", epIndex = 0)
         PlaybackSession.stop()
 
@@ -164,7 +155,6 @@ class PlaybackSessionSwitchAndLiveTest {
         assertEquals(PlaybackSession.Status.Playing, PlaybackSession.state.value.status)
         assertTrue(PlaybackSession.state.value.live)
 
-        // 旧点播解析此刻才失败返回（此前会写入"该线路地址解析失败，候选线路均不可用"）
         slowVodDeferred.complete(null)
         advanceUntilIdle()
 

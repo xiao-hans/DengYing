@@ -5,12 +5,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 
-/**
- * 设备描述解析契约 —— 决定「哪些设备进列表、投屏请求发到哪个地址」。
- *
- * 样例按真实报文裁剪：带命名空间的 Sony/小米、只用默认命名空间的极米、
- * 以及一台只有 RenderingControl 的音箱（必须被判掉）。
- */
+/** DLNA 设备描述 XML 解析契约测试，覆盖不同 XML 命名空间写法及缺失 AVTransport 服务设备的过滤规则。 */
 class DlnaDescriptionTest {
 
     private val location = "http://192.168.1.7:49152/dmr/description.xml"
@@ -66,7 +61,6 @@ class DlnaDescriptionTest {
         """.trimIndent()
         val d = DlnaDescription.parse(xml, "http://10.0.0.5:1234/desc.xml")!!
         assertEquals("书房音箱", d.friendlyName)
-        // 路径相对：以 LOCATION 所在目录为基准
         assertEquals("http://10.0.0.5:1234/AVTransport/control", d.controlUrl)
     }
 

@@ -19,15 +19,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
-/**
- * 历史页读取态（计划 14 目标 1 的页面侧）。
- *
- * 回归的 bug：未登录用户打开历史页，读盘还没回来就先显示「暂无播放记录」——
- * 记录其实就在本地。空列表必须能区分「读取中」「读不出来」「确实没有」。
- *
- * 读盘走真实 IO 调度器（`Store` 内部 `withContext(ioDispatcher)`），虚拟时钟
- * 等不到它，故这里用真实调度器轮询 `loading` 收敛。
- */
+/** [HistoryViewModel] 读取状态单元测试，验证界面能区分加载中、读取失败与空记录，并在真实 IO 调度器下等待加载态收敛。 */
 @OptIn(ExperimentalCoroutinesApi::class)
 class HistoryViewModelTest {
 

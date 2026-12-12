@@ -10,15 +10,9 @@ import kotlin.test.assertEquals
 import kotlin.test.assertNull
 
 /**
- * `PosterLoader` 的调度契约。
+ * 验证 `PosterLoader` 的请求去重、失败传播、并发上限控制及取消后配额释放契约。
  *
- * 覆盖三件在真机上昂贵、在这里免费的事：
- *  1. 同一 URL 并发请求只下载一次，等待者拿到**同一份**结果
- *  2. 下载者失败时等待者立刻拿到 null（不白等，不返回旧缓存）
- *  3. 并发上限真的生效，且取消后上限能释放（不会永久卡死）
- *
- * 用 `String` 代替 `ImageBitmap`：`ImageBitmap` 需要平台图形栈，commonTest 里造不出来；
- * 调度语义与载荷类型无关。
+ * 使用 `String` 代替平台图形对象 `ImageBitmap` 以在纯 Kotlin 测试中验证调度语义。
  */
 class PosterLoaderTest {
 
@@ -27,7 +21,6 @@ class PosterLoaderTest {
         var calls = 0
         val loader = PosterLoader<String>(concurrency = 4) { url ->
             calls++
-            // 让出一次，制造「另一个协程也进来」的窗口
             yield()
             "bytes-of-$url"
         }
@@ -59,13 +52,13 @@ class PosterLoaderTest {
         val loader = PosterLoader<String>(concurrency = 4) {
             started.complete(Unit)
             release.await()
-            null // 下载失败
+            null
         }
 
         val first = async { loader.load("a.png") }
         started.await()
         val second = async { loader.load("a.png") }
-        yield() // 让 second 进入 inflight 等待分支
+        yield()
         release.complete(Unit)
 
         assertNull(first.await())
@@ -95,7 +88,6 @@ class PosterLoaderTest {
         val started = CompletableDeferred<Unit>()
         val loader = PosterLoader<String>(concurrency = 4) {
             started.complete(Unit)
-            // 永不返回：模拟一次卡住的下载，只有取消能结束
             CompletableDeferred<Unit>().await()
             "never"
         }
@@ -103,12 +95,11 @@ class PosterLoaderTest {
         val first = async { loader.load("a.png") }
         started.await()
         val second = async { loader.load("a.png") }
-        yield() // 让 second 进入等待
+        yield()
 
         first.cancel()
         yield()
 
-        // 兜底 complete(null) 必须让等待者立刻结束，而不是跟着一起挂死
         assertNull(second.await(), "发起者取消时，等待者应得到 null 而不是永远挂起")
     }
 
@@ -128,7 +119,6 @@ class PosterLoaderTest {
         stuck.cancel()
         yield()
 
-        // concurrency = 1：许可没释放的话这里会挂住，runTest 会以超时失败
         assertEquals("bytes-of-b.png", loader.load("b.png"))
     }
 
@@ -151,7 +141,6 @@ class PosterLoaderTest {
             "bytes-of-$url"
         }
 
-        // 契约说 decode 不抛异常；这里验证的是「万一抛了」也不会把 Deferred 悬着
         val failed = runCatching { loader.load("boom") }
         assertEquals("bytes-of-ok.png", loader.load("ok.png"), "一张失败不应影响后续下载")
         kotlin.test.assertTrue(failed.isFailure || failed.getOrNull() == null)

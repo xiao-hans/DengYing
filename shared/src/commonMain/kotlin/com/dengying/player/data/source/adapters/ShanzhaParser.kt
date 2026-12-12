@@ -10,27 +10,9 @@ import com.dengying.player.data.source.crypto.Rsa
 import kotlinx.serialization.json.JsonElement
 
 /**
- * 解析层：山楂4k（RSA 加密体 + 多候选字段名容错）
+ * 山楂4k纯解析层，负责请求体构造、RSA 加密封装与多候选字段容错解析，不含 HTTP 调用。
  *
- * 从 `ShanzhaAdapter` 拆出，只做「字符串 ↔ 数据」的转换，不含任何 HTTP 调用。
- *
- * ## 这个源的特殊之处：字段名靠猜
- *
- * 山楂的接口文档不可得，线上又长期 502（`Sources.kt` 的 `ah_shanzha` 备注与
- * 2026-10-04 实测均如此），所以原作者用**多候选名 + 取第一个非空**的方式兜底：
- * `id` / `vodId` / `movieId`、`name` / `vodName` / `title`、
- * `pic` / `cover` / `vodPic`、`remarks` / `state` / `score`。
- * 列表容器也这么猜：`data.list` → `data.records` → `data.rows` → 顶层 `list`。
- *
- * 这套「猜」是**既有行为**，不是本文件引入的容错。迁移时逐条照搬，
- * 因为上游一旦恢复，实际命中的是哪一组候选名只有线上才说得清。
- *
- * ## `pick*` 的语义
- *
- * 原实现签名是 `pickNumber(vararg candidates: Any?)`，靠 `is Number` 判断类型
- * （`org.json` 的 `opt()` 返回 `Any?`）。迁移后元素是 [JsonElement]，
- * 判类型改用 [JsonX.longOf] / [JsonX.textOf]，两者都复刻了 org.json 的
- * 「数字字符串宽容」与「`null` 字面量转 `"null"`」规则。
+ * 从 `data.list`、`data.records`、`data.rows` 或顶层 `list` 依次回退提取列表，并通过 [JsonX.longOf] 与 [JsonX.textOf] 按候选优先级匹配首个有效字段。
  */
 object ShanzhaParser {
 
@@ -41,12 +23,7 @@ object ShanzhaParser {
         "pageSize" to 40,
     ).toString()
 
-    /**
-     * RSA 加密搜索体：`{"key":"<Base64(RSA_PKCS1(明文, 117B 分块))>"}`
-     *
-     * 山楂要求把明文 JSON 用**请求公钥**加密后提交。该函数当前无调用者
-     * （线上 502，搜索走的是明文 [searchBody]），保留是为了上游恢复时能直接接上。
-     */
+    /** 使用请求公钥对明文 JSON 进行 RSA-PKCS1 分块（117 字节）加密，并封装为 `{"key":"<Base64>"}` 请求体。 */
     fun encryptedBody(plainJson: String): String {
         val pem = Rsa.wrapPem(SourceSecrets.SHANZHA_REQUEST_PUBLIC_KEY, "PUBLIC KEY")
         val b64 = Rsa.encryptToBase64(pem, plainJson, 117)
@@ -63,12 +40,7 @@ object ShanzhaParser {
         outcome: RequestOutcome = RequestOutcome.RequestFailed,
     ) = FetchResult(outcome = outcome, page = 1, sourceName = source.name, err = err)
 
-    /**
-     * 取候选里第一个**正数**。
-     *
-     * 逐个尝试 `id` / `vodId` / `movieId`，第一个 > 0 的胜出——注意是
-     * 「> 0」而不是「非空」，所以候选里放一个 0 会继续往下找。
-     */
+    /** 从候选元素中按顺序返回第一个大于 `0` 的长整型数值；值为 `0` 或非正数时继续向后匹配，全无匹配则返回 `0L`。 */
     private fun pickNumber(vararg candidates: JsonElement?): Long {
         for (c in candidates) {
             val n = JsonX.longOf(c, 0L)
@@ -88,10 +60,9 @@ object ShanzhaParser {
     }
 
     /**
-     * 解析搜索结果。
+     * 解析搜索响应 JSON 为 [FetchResult]。
      *
-     * 容器回退链：`data.list` → `data.records` → `data.rows` → 顶层 `list` → 空数组。
-     * `total` 取 `data.total`，缺失时回落条目数。
+     * 按 `data.list`、`data.records`、`data.rows`、顶层 `list` 的顺序提取列表；`total` 取自 `data.total`，缺失时回落为条目总数。
      */
     fun parseSearch(source: CmsSource, body: String?): FetchResult {
         val raw = JsonX.parseObject(body) ?: return failed(source, "响应非 JSON")
@@ -126,12 +97,7 @@ object ShanzhaParser {
         )
     }
 
-    /**
-     * 从换链接口响应里取 `url`。
-     *
-     * 原实现判断 `direct is String`——即**只有字符串才认**，数字/对象一律空串。
-     * 这里用「是否 JsonPrimitive 且是字符串」保持同一收窄。
-     */
+    /** 从换链接口响应中提取字符串类型的 `url` 字段，非字符串或缺失时返回空字符串。 */
     fun playUrl(body: String?): String {
         val raw = JsonX.parseObject(body) ?: return ""
         val direct = raw["url"] ?: return ""

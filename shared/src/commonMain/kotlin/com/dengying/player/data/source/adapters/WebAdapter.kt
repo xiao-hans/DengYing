@@ -12,20 +12,9 @@ import com.dengying.player.platform.Clock
 import com.dengying.player.platform.UrlCodec
 
 /**
- * 适配器：网站型源（HTML 正则抓取）—— 奇优 / 农民影视 / 两个BT / 素白白
+ * 网站型数据源适配器，负责 HTML 站点搜索、详情与播放页的 HTTP 控制流。
  *
- * 形态：搜索页 → 条目列表（名称/详情链接/海报/状态）→ 详情页（线路 + 集数）→ 播放页
- * 播放地址三条路（按序尝试，都不成立才嗅探兜底）：
- *  1. 签名换链（[WebTokenPlayRule]）：播放页取令牌 → 站点算法签名 → 换链接口（两个BT）
- *  2. 站点播放器自解析链（[WebPlayRule]）：播放页 → 播放器 iframe → 播放器页常量
- *     → `{mediaUrlTemplate}` 换出最终媒体地址（奇优已实测闭环）
- *  3. macCMS 播放页 `player_aaaa`（`WebRule.playerAaaa`）：页内变量直接带媒体地址
- *     （农民影视 nmystv 新域形态，复用 [Ap2233PlayPageParser] 解码）
- * 嗅探兜底：在播放页/播放器页正文里按白名单关键字直接找媒体地址
- *
- * 解析规则已抽到 `:shared` 的 `WebParser`（KMP P3 批 C-2）：本文件只管发请求、
- * 拼 URL、判状态码、决定「要不要再抓播放器页」。这样正则与 JSON 拼接能编进 iOS 端，
- * 也能用金样本离线钉住。
+ * 解析播放地址时依次尝试签名换链（[WebTokenPlayRule]）、播放器 iframe 自解析（[WebPlayRule]）与 `player_aaaa` 变量解码（复用 [Ap2233PlayPageParser]），均未命中时回退页内关键字嗅探；纯文本解析委托给 `WebParser`。
  */
 object WebAdapter {
 
@@ -77,10 +66,9 @@ object WebAdapter {
     }
 
     /**
-     * 播放页 → 媒体地址（站点播放器自解析链 + 嗅探兜底）。
+     * 从播放页解析最终媒体地址，依次执行播放器页自解析链与媒体链接嗅探兜底。
      *
-     * 控制流留在本文件：先抓播放页，命中 iframe 才去抓播放器页，播放器页 200 且
-     * 三个常量齐备才算成功；任一步不成立都落到嗅探兜底。
+     * 仅当命中 iframe 且播放器页返回 200 并提取出完整常量时采用自解析结果，否则回退到嗅探。
      */
     suspend fun resolvePlay(
         source: CmsSource,
@@ -93,12 +81,9 @@ object WebAdapter {
             CONNECT_MS, READ_MS,
         )
         if (page.status != 200) return PlayResolveResult()
-        // 两个BT 登录态：播放请求 k 与 cookie 都要带（接口清单 §9.2 实测只带其一 401）。
-        // 本地有登录会话用会话；没有就从播放页响应的 set-cookie 收匿名会话。
         val playCookie = BttwoAuth.cookieHeader()
             ?: BttwoAuth.parseSession(page.headers["set-cookie"])?.let { "nbmovie_session=$it" }
 
-        // 签名换链型（两个BT）：播放页里取 userlink 与本集 dataid，签名后请求换链接口
         val tokenRule = rule.tokenPlay
         if (tokenRule != null) {
             signedPlay(source, pageUrl, page.body, tokenRule, playCookie)?.let { return it }
@@ -123,7 +108,6 @@ object WebAdapter {
                     val built = WebParser.playFromPlayerPage(playRule, iframeUrl, player.body)
                     if (built != null) {
                         if (playRule.jsonUrlKey == null) return built
-                        // 两步换链：构造地址返回 JSON，url 字段才是媒体地址（奇优 /player/api.php）
                         val api = HttpClient.get(
                             built.url,
                             mapOf(
@@ -141,8 +125,6 @@ object WebAdapter {
             }
         }
 
-        // macCMS 播放页型（农民影视 nmystv）：player_aaaa 带明文（或 macCMS 级加密）地址。
-        // 解出非 http 开头的地址（相对令牌，如 nmdvd 线）视为该线不可播，回落嗅探。
         if (rule.playerAaaa) {
             val media = Ap2233PlayPageParser.parse(page.body)?.decodedUrl ?: ""
             if (media.startsWith("http")) {
@@ -150,7 +132,6 @@ object WebAdapter {
             }
         }
 
-        // 嗅探兜底：正文里直接找白名单关键字的媒体地址
         val sniffed = WebParser.sniffMedia(page.body, rule.sniff)
         val hdrs = if (sniffed.isNotEmpty()) {
             WebParser.sniffHeaders(HttpClient.UA_PC, pageUrl)
@@ -161,11 +142,9 @@ object WebAdapter {
     }
 
     /**
-     * 签名换链：播放页正文 → 换链接口 → 媒体地址。
+     * 执行签名换链流程，从播放页提取参数并请求换链接口以获取媒体地址。
      *
-     * 任一步拿不到必需参数就返回 `null`（由调用方转成空结果）。**不猜**：
-     * dataid 猜错会得到别的剧集（站点对 `p` 与 `v` 的配对是校验的），
-     * userlink 取不到可以退化为 `"0"`（与站点 JS 一致），但 dataid 不能退化。
+     * `userlink` 缺失时默认退化为 `"0"`；若 `dataid` 等必需参数缺失或请求解析失败则返回 `null`。
      */
     private suspend fun signedPlay(
         source: CmsSource,

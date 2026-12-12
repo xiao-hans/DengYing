@@ -3,18 +3,9 @@ package com.dengying.player.data.net
 import com.dengying.player.domain.playback.HlsVariants
 
 /**
- * HLS 播放列表处理
+ * HLS 播放列表与分享页地址解析工具。
  *
- * 处理两类问题：
- *  1. master playlist：内容是指向子列表的引用，本身无分片
- *       #EXTM3U
- *       #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=1080x608
- *       2000k/hls/mixed.m3u8        ← 需要下钻到这里
- *  2. 分享页（HTML）：返回的是网页，需要提取真实地址
- *
- * 部分播放器对嵌套 m3u8 支持不佳（鸿蒙 AVPlayer 实测），Media3 虽原生支持，
- * 但**主动下钻仍保留**：下钻后播放器拿到的是纯媒体列表，可减少一次内部请求，
- * 也让「变体选择」在本应用里可控（FR-412）。
+ * 负责从 HTML 分享页提取媒体地址，并将 master playlist 主动下钻为纯媒体列表，减少播放器内部请求并支持变体选择。
  */
 object HlsUtil {
 
@@ -57,32 +48,9 @@ object HlsUtil {
     }
 
     /**
-     * 解析分享页 → 真实地址。
+     * 从 HTML 分享页中提取真实媒体播放地址，依次尝试变量赋值、引号内完整 URL、JSON `url` 字段及相对路径。
      *
-     * ## 正则修正记录（2026-10-17，真机抓到真实页面后修正）
-     *
-     * 初版三条正则对真实页面**全部不匹配**，导致"每部片第一次必失败"。
-     * 抓到的真实页面（1593 字节，DPlayer + hls.js）关键内容是：
-     *
-     * ```javascript
-     * const vid = 'https://hd.kuktxu.com/play/eERR6RNa/index.m3u8';
-     * ```
-     *
-     * 三条旧正则为何都失败：
-     *  1. `(?:const|var|let)\s+url\s*=` —— 变量名是 **`vid`** 不是 `url`
-     *  2. `"url"\s*:\s*"..."` —— 这里是 `url: vid`，值不是字面量
-     *  3. `["'`](/[^"'`\s]*\.m3u8...)` —— 要求以 `/` 开头，而这里是**完整 URL**
-     *
-     * 修正后的覆盖策略（按可靠度排序）：
-     *  1. **任意变量名**赋值为含媒体扩展名的完整 URL 或路径
-     *  2. 引号里的完整媒体 URL（含 `http`）
-     *  3. JSON 风格的 `"url":"..."`
-     *  4. 以 `/` 开头的相对媒体路径
-     *
-     * 关键是**不再假设变量名**，而是直接找"引号里以媒体扩展名结尾的 URL"——
-     * 这个特征与变量名、引号种类、是否 JSON 都无关。
-     *
-     * @return 解析出的绝对地址；提取不到时返回**入参原值**
+     * @return 解析出的绝对地址；无法提取时原样返回入参地址
      */
     suspend fun resolveSharePage(url: String): String {
         val html = fetchText(url)
@@ -90,18 +58,14 @@ object HlsUtil {
         val origin = originOf(url)
 
         val patterns = listOf(
-            // 1) 任意变量名 = 'http...m3u8|mp4|flv'（真机页面的形态）
             Regex(
                 "(?:const|var|let)\\s+[A-Za-z_$][\\w$]*\\s*=\\s*[\"'`]\\s*" +
                     "(https?://[^\"'`\\s]+?\\.(?:m3u8|mp4|flv|ts)(?:\\?[^\"'`\\s]*)?)\\s*[\"'`]"
             ),
-            // 2) 引号里的完整媒体 URL（不限变量名、不限是否赋值）
             Regex(
                 "[\"'`](https?://[^\"'`\\s]+?\\.(?:m3u8|mp4|flv)(?:\\?[^\"'`\\s]*)?)[\"'`]"
             ),
-            // 3) JSON 风格："url":"..."
             Regex("\"url\"\\s*:\\s*\"([^\"]+)\""),
-            // 4) 相对路径："/xxx.m3u8"
             Regex("[\"'`](/[^\"'`\\s]*\\.(?:m3u8|mp4|flv)[^\"'`\\s]*)[\"'`]"),
         )
         val real = patterns.firstNotNullOfOrNull { re ->
@@ -117,13 +81,7 @@ object HlsUtil {
         }
     }
 
-    /**
-     * 分享页的结构诊断：**只报"有没有这类线索"，不报内容**（SEC-004 口径）。
-     *
-     * 存在的理由：真机实测遇到过"分享页三级正则都提取不到"的情形，
-     * 需要区分「正则覆盖不够」与「页面需要执行 JS 才能拿到地址」——
-     * 后者靠静态抓取永远解不了，必须换方案（WebView 嗅探）。
-     */
+    /** 分享页结构诊断结果，仅记录各类地址线索的存在性而不包含实际内容。 */
     data class SharePageFacts(
         val htmlLen: Int,
         val hasM3u8: Boolean,
@@ -148,27 +106,18 @@ object HlsUtil {
         )
     }
 
-    /**
-     * 把 master playlist 下钻到媒体列表。
-     *
-     * 若 url 指向主列表（含 `EXT-X-STREAM-INF`），则取**带宽最高**的变体；否则原样返回。
-     *
-     * FR-412：改动前固定取**第一个**变体。HLS 规范没有规定变体顺序，
-     * 站点常把最低码率放前面，于是默认播的是最糊那档。
-     */
+    /** 将 HLS master playlist 下钻到带宽最高的子媒体列表；非 m3u8 或非主列表时原样返回原地址。 */
     suspend fun resolveMasterPlaylist(url: String): String {
         if (!isM3u8(url)) return url
         val text = fetchText(url)
         if (text.isEmpty()) return url
-        // 已是媒体列表（含分片）→ 直接用
         if (text.contains("#EXTINF")) return url
-        // 是主列表 → 取最高带宽的变体
         val best = HlsVariants.pickDefault(HlsVariants.parseVariants(text, url))
             ?: return url
         return best.url
     }
 
-    /** 解析结果：最终地址 + 该地址所属的主列表变体清单（FR-412） */
+    /** 播放地址解析结果，包含最终地址及其所属主列表的码率变体清单。 */
     data class ResolvedPlay(
         val url: String,
         /** `variants` 为空表示不支持多码率，调用方据此**不显示清晰度入口** */
@@ -177,12 +126,7 @@ object HlsUtil {
         val selected: String = "",
     )
 
-    /**
-     * 解析链的详细版：与 [resolvePlayUrl] 同一套流程，另外把变体清单带出来。
-     *
-     * 清单只在**最终地址的上一层**有意义——若解析链中途下钻过主列表，
-     * 记下那一层的变体；未下钻（直接就是媒体列表或非 m3u8）则为空。
-     */
+    /** 执行分享页提取与主列表下钻，并返回包含最终播放地址及上一层可用变体清单的 [ResolvedPlay]；未经过主列表下钻时变体列表为空。 */
     suspend fun resolvePlayUrlDetailed(url: String): ResolvedPlay {
         var cur = url
         if (isSharePage(cur)) cur = resolveSharePage(cur)
@@ -199,15 +143,9 @@ object HlsUtil {
     }
 
     /**
-     * 从**已确定的最终地址**加载变体清单（FR-412）。
+     * 从已确定的最终播放地址抓取并解析 HLS 码率变体清单。
      *
-     * **为什么要与解析链分开**：地址的来源不止解析链一条。适配器换出的地址
-     * 同样可能是 m3u8 主列表，但那条路径不走 [resolvePlayUrlDetailed]——
-     * 若只在解析链里解析变体，适配器源就永远拿不到清晰度入口。
-     *
-     * **判据按内容而非扩展名**：适配器换出的地址常无 `.m3u8` 后缀
-     * （token 型、`content.php?...` 之类）。扩展名判断会把这类主列表提前挡掉，
-     * 于是出现「探测按内容抓到 HLS、变体却为 0」这种自相矛盾的结果。
+     * 独立于解析链并依据响应内容而非 URL 扩展名判定主列表，以兼容无 `.m3u8` 后缀的动态地址。
      */
     suspend fun loadVariants(url: String): List<HlsVariants.Variant> {
         if (url.isEmpty()) return emptyList()
@@ -224,23 +162,15 @@ object HlsUtil {
     }
 
     /**
-     * 解析链的结果：地址 + **是否真的解析出来了**。
+     * 播放地址解析结果，包含输出地址与解析成败标记。
      *
-     * @property resolved `false` 表示"地址是分享页但提取不出媒体地址"。
-     *   调用方据此**直接换线**，而不是把这个 HTML 地址交给播放器——
-     *   那必然报 `code=3003 Source error`，白等一次失败再换线。
-     *   真机实测：这一步能省掉 2-3 秒的无效等待，也是"每部片第一次都失败"的成因之一。
+     * @property resolved 为 `false` 表示地址为分享页但未能提取出媒体地址，调用方应直接换线而非交给播放器
      */
     data class ResolveOutcome(val url: String, val resolved: Boolean)
 
     /** 解析链（带成败标记）：分享页 → m3u8 → 下钻主列表 */
     suspend fun resolvePlayUrlOrFail(url: String): ResolveOutcome {
         var cur = url
-        // 【无协议必败】token 型源换链失败时会把裸 ID 原样传进来（模拟器实测：
-        // tv189 VIP 内容 917 无试看流 → resolvePlay 空手 → raw="C47346905"）。
-        // 这种串连 URL 都不是，交给播放器必然 MalformedURLException
-        // （code=3003 "播放失败（解码错误或地址失效）"）。判解析失败，
-        // 让解析链走换源兜底、最终给出可读错误，而不是白等一次播放器报错。
         if (!cur.contains("://")) {
             return ResolveOutcome(cur, resolved = false)
         }
@@ -254,14 +184,7 @@ object HlsUtil {
         return ResolveOutcome(resolveMasterPlaylist(cur), resolved = true)
     }
 
-    /**
-     * 可达性诊断。
-     *
-     * 用 App 自身的网络栈探测 m3u8 与其首个分片是否可拉取。
-     * 用于区分「源不可达」与「播放器问题」。
-     *
-     * **必须以设备/模拟器的网络环境为准，PC 侧的连通性不代表设备侧。**
-     */
+    /** 基于当前设备网络栈探测 m3u8 列表及首个分片可达性的诊断结果，用于区分源不可达与播放器异常。 */
     data class ReachResult(
         val m3u8Ok: Boolean,
         val m3u8Status: Int,
@@ -278,7 +201,6 @@ object HlsUtil {
         val m3u8Ok = true
         val m3u8Status = 200
 
-        // 找首个分片
         for (raw in text.split('\n')) {
             val line = raw.trim()
             if (line.isEmpty() || line.startsWith("#")) continue
@@ -294,26 +216,10 @@ object HlsUtil {
             val ok = headOk(seg)
             return ReachResult(m3u8Ok, m3u8Status, ok, if (ok) 200 else -1, segHost)
         }
-        // 没有分片行（可能是主列表）：只报清单可达
         return ReachResult(m3u8Ok, m3u8Status, false, 0, "")
     }
 
-    /**
-     * 探测分片可达性。
-     *
-     * 【真机实测的误判，必须记录】初版只认 200/206，而带 `Range: bytes=0-1023`
-     * 的请求在部分 CDN 上会返回 **416（Range Not Satisfiable）** 或直接回 200 空体；
-     * 更常见的是 CDN 忽略 Range 但返回 200 全量。结果是**可播的分片被判成不可达**，
-     * 应用明明能播却反复走"自动换线"，用户看到的是长时间黑屏。
-     *
-     * 真机证据（vivo V2419A / jyzy 源）：
-     *   after-probe elapsed=3042 m3u8=true seg=false host=https://hd.kuktxu.com
-     * 而同一地址播放器实际能出画面 —— 即 `seg=false` 是误判。
-     *
-     * 故判定放宽为「**拿到 2xx 即视为可达**」，并且**不再带 Range 头**：
-     * 只要 CDN 愿意回数据，就说明这条线路可用；真正不可达会走 status=0 或 4xx/5xx。
-     * 代价是探测会多下一点数据——但 HLS 分片本身很小，且这一步本来就要发请求。
-     */
+    /** 通过不带 `Range` 头的 GET 请求探测分片可达性，收到任意 2xx 状态码即视为可达。 */
     private suspend fun headOk(url: String): Boolean {
         val r = HttpClient.get(
             url,

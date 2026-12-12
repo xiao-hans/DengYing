@@ -11,27 +11,9 @@ import com.dengying.player.platform.Clock
 import com.dengying.player.platform.UrlCodec
 
 /**
- * 适配器：文才（mw-movie 匿名接口）—— MD5 + SHA1 签名 JSON
+ * 文才（mw-movie 匿名接口）适配器，负责请求签名、时间戳生成与 HTTP 调用。
  *
- * 接口形态（AH 接口清单 §1.7）：
- *   GET {api}/mw-movie/anonymous/video/searchByWord?keyword=&pageNum=1&pageSize=8   header: t / sign
- *   GET {api}/mw-movie/anonymous/video/detail?id=                                   header: t / sign
- *   GET {api}/api/mw-movie/anonymous/v2/video/episode/url?clientType=3&id=&nid=      header: t / sign
- *
- * 签名：`sign = SHA1( MD5( "<参数串>&key=<共享密钥>&t=<毫秒时间戳>" ) )`。
- * 参数串按接口分别为 `keyword=&pageNum=1&pageSize=8``id=`、`clientType=3&id=&nid=`。
- *
- * **注意签名里的 `keyword` 用原文（未 URL 编码），URL 里才编码**——
- * 这一条搞错会得到「签名错误」，但 URL 看起来完全正常，极难排查。
- *
- * 实测（2026-10-04）：搜索「流浪地球」返回 `code:200`、107 条；详情签名被接受
- * （`code:900404` 表示 id 不存在，不是签名错误）。
- *
- * ## 本文件只留什么（KMP P3 批 C-4）
- *
- * 响应解析全部移到 commonMain 的 [WencaiParser]；这里只剩签名、时间戳与 HTTP 控制流。
- * 签名留在这里，因为 `SourceSecrets` 的密钥常量仍在 `:app`。`HttpClient` 与参数编码
- * 已分别随批 D、批 F 跨平台化（[com.dengying.player.platform.UrlCodec]）。
+ * 签名算法为 `SHA1(MD5("<参数串>&key=<共享密钥>&t=<毫秒时间戳>"))`，其中签名参数串的 `keyword` 需保持未 URL 编码原文；响应解析委托给 [WencaiParser]。
  */
 object WencaiAdapter {
 
@@ -42,13 +24,9 @@ object WencaiAdapter {
         UrlCodec.encode(s)
 
     /**
-     * 生成签名头：`t` = 毫秒时间戳，`sign` = SHA1(MD5(参数串))。
+     * 生成包含 `t`（墙钟毫秒时间戳）和 `sign`（`SHA1(MD5(参数串))`）的签名请求头。
      *
-     * 参数串里的 `{t}` 占位**哈希之前**替换成同一时间戳——
-     * 先哈希再替换会让服务端算出的摘要与提交的不一致。
-     *
-     * 时间源用 [Clock.nowMs] 而不是 `System.currentTimeMillis()`：后者在
-     * iOS/native 上不存在，且这里要的正是墙钟（签名要与服务端对齐）。
+     * 计算哈希前先将参数串中的 `{t}` 替换为 [Clock.nowMs] 时间戳。
      */
     private fun signHeaders(raw: String): Map<String, String> {
         val ts = Clock.nowMs().toString()

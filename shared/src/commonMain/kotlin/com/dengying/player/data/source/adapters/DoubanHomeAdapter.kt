@@ -19,16 +19,9 @@ import kotlinx.coroutines.sync.withPermit
 import kotlin.time.TimeSource
 
 /**
- * 豆瓣 frodo 首页适配器。
+ * 豆瓣 frodo 首页发现适配器，拉取热榜与四类 `recommend` 推荐片单（仅含元信息，不含播放地址）。
  *
- * 数据来自微信小程序「豆瓣」使用的 frodo 接口：三个实时热榜合成 Banner + 双列宫格，
- * 四个 `recommend` 端点分别出电视剧/电影/动漫/综艺 rail。只做元信息发现，
- * 不含播放地址；详情由 UI 层的「同名资源搜索」桥接。
- *
- * 设计约束（docs/20 D.2）：
- * - 只发 1 个热榜批次 + 4 个 rail 请求，不额外拉详情；
- * - 最多 2 个请求并发，超时 6s/8s；
- * - 单版块失败只隐藏该版块，全部失败返回空列表交给上层回退。
+ * 限制为 1 个热榜批次加 4 个版块请求、最大并发 2、超时 6s/8s；单版块失败时隐藏该版块，全部失败则返回空列表。
  */
 internal object DoubanHomeAdapter {
 

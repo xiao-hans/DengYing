@@ -7,12 +7,6 @@ const DOMAIN = 0x0000;
 const TAG = 'DY/ProbeN';
 let ctorSeq: number = 0;
 
-// v4：三组并排对照
-//  A) 纯 ArkTS 建的 RenderNode（对照组，已验证能 draw，绿色）
-//  B) nativeCreateRootNode() 建出来的节点（被 draw 次数恒 0 的那个，红色）
-//  C) ArkTS 建的 RenderNode，但在它自己的 draw(context) 里把 canvas 转发给 B 的
-//     原生节点（entry.nativeOHRenderNodeDraw）—— 若这条路能出画面，
-//     说明「原生绘制能力没问题，只是节点进不了 ArkUI 绘制树」，可作绕行方案。
 class ProbeRenderNode extends RenderNode {
   private seq: number = 0;
   private drawCount: number = 0;
@@ -69,13 +63,11 @@ class ProbeNativeController extends NodeController {
       return this.rootNode;
     }
 
-    // A) 对照组：纯 ArkTS 节点
     this.arktsNode = new ProbeRenderNode();
     this.arktsNode.frame = { x: 0, y: 0, width: 1308, height: 882 };
     rn.appendChild(this.arktsNode);
     hilog.warn(DOMAIN, TAG, 'A) arkts child appended');
 
-    // B) 实验组：native 建的节点
     entry.nativeRegisterNodeConstructor(ProbeRenderNode);
     entry.nativeSetPixelRatio(vp2px(1));
     const created = entry.nativeCreateRootNode();
@@ -84,13 +76,11 @@ class ProbeNativeController extends NodeController {
     rn.appendChild(this.nativeNode);
     hilog.warn(DOMAIN, TAG, 'B) native child appended');
 
-    // B 的关键判据：appendChild 是否真的把它挂进去了
     const c0 = rn.getChild(0);
     const c1 = rn.getChild(1);
     hilog.warn(DOMAIN, TAG, 'B) probe child0IsArkts=%{public}s child1IsNative=%{public}s child1Null=%{public}s',
       String(c0 === this.arktsNode), String(c1 === this.nativeNode), String(c1 === null));
 
-    // C) 转发组：ArkTS 节点托管绘制
     this.forwardNode = new ProbeRenderNode();
     this.forwardNode.setNativeChild(this.nativeNode);
     this.forwardNode.frame = { x: 0, y: 1764, width: 1308, height: 882 };

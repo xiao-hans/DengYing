@@ -16,13 +16,9 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
- * 桔子（Juzhi）解析层长期守卫。
+ * 桔子（Juzhi）解析层的协议契约测试，基于按协议构造的 protobuf 字节样本。
  *
- * 上游 `http://103.36.167.27:18004` 实测 502，拿不到真实响应，
- * 因此全部样本都是**按协议手工构造的 protobuf 字节**（等价于原实现逆向出的结构）。
- *
- * 断言的取值来自批 C-7 的 `JuzhiDumpTest` 实测输出，不是脑补；
- * 涉及随机填充的地方（RSA 密文、随机串）只断言长度/可解密性，不断言字面量。
+ * 对固定字段校验精确解析值，对含随机填充的 RSA 密文与随机串仅校验长度和可解密性。
  */
 class JuzhiGoldenTest {
 
@@ -40,8 +36,6 @@ class JuzhiGoldenTest {
         protocol = SourceProtocol.Juzhi,
         caps = SourceCaps(search = true, category = false, detail = false, token = true),
     )
-
-    // ---------------------------------------------------------------- 构造样本
 
     /** DramaItem：f3=id(varint), f5=name, f2=pic(bytes), f13=remarks, f14=num */
     private fun dramaItem(id: Long, name: String, pic: String, remarks: String, num: Long): ByteArray {
@@ -72,8 +66,6 @@ class JuzhiGoldenTest {
 
     private fun hdr(k: String, v: String): ByteArray =
         Protobuf.Writer().stringField(1, k).stringField(2, v).toBytes()
-
-    // ---------------------------------------------------------------- 请求头 / 设备参数
 
     @Test
     fun v_app_and_random_helpers() {
@@ -111,9 +103,6 @@ class JuzhiGoldenTest {
         val raw = JuzhiParser.v5Headers(SourceSecrets.JUZHI_PRIMARY_PUBLIC_KEY, 1700000000000L, "abc123", uuid)["publicParams"] ?: ""
         val pd = JsonX.str(JsonX.parseObject(raw), "paramsData", "")
 
-        // key 与 iv 同为 JUZHI_PUBLIC_PARAMS_KEY（协议如此），解出来必须是设备参数 JSON。
-        // 注意：v5Headers 内部自行计算 sig/sig2/sig3（含 RSA 随机填充），故不能与手工
-        // deviceParamsJson(..., "SIG", ...) 的返回值逐字相等 —— 这里校验结构与可变字段。
         val plain = Digest.utf8String(
             Aes.cbcDecrypt(
                 "AES128",
@@ -127,7 +116,6 @@ class JuzhiGoldenTest {
         assertTrue(plain.contains("\"random_str\":\"abc123\""), "明文须含 random_str")
         assertTrue(plain.contains("\"uuid\":\"$uuid\""), "明文须含 uuid")
         assertTrue(plain.endsWith("}"), "明文须是完整 JSON 对象")
-        // 键序与手工构造版一致（服务端按序验签）
         assertEquals(
             JsonX.keys(JsonX.parseObject(JuzhiParser.deviceParamsJson(1700000000000L, "abc123", "0123456789abcdef", "S", "3023", uuid))!!),
             JsonX.keys(JsonX.parseObject(plain)!!),
@@ -159,8 +147,6 @@ class JuzhiGoldenTest {
         assertEquals(34, JsonX.keys(JsonX.parseObject(params)!!).size)
     }
 
-    // ---------------------------------------------------------------- zone 二级公钥
-
     @Test
     fun zone_request_bytes() {
         val zf = Protobuf.readFields(JuzhiParser.zoneRequestBytes(1700000000000L, "abc123"))
@@ -187,13 +173,10 @@ class JuzhiGoldenTest {
             .toBytes()
         val ok = Protobuf.Writer().varintField(1, 200L).bytesField(3, inner).toBytes()
 
-        // f1..f5 文本顺序拼接，跳过 f1
         assertEquals("MIGfMA0GCSqGSIb3", JuzhiParser.zoneKeyOf(ok))
         assertEquals("", JuzhiParser.zoneKeyOf(Protobuf.Writer().varintField(1, 500L).bytesField(3, inner).toBytes()))
         assertEquals("", JuzhiParser.zoneKeyOf(ByteArray(0)))
     }
-
-    // ---------------------------------------------------------------- 业务请求体
 
     @Test
     fun request_body_roundtrip() {
@@ -212,13 +195,10 @@ class JuzhiGoldenTest {
         assertEquals(20, f1.length)
         assertEquals(20, Digest.utf8String(Protobuf.bytesOf(bf, 3)).length)
 
-        // mixed = random8 + Base64(密文)，f1 取前 20，f2 取余下
         val mixed = f1 + f2
         assertTrue(mixed.startsWith("RND8RND8"), "mixed 必须以 random8 开头：$mixed")
         assertEquals(20 + f2.length, mixed.length, "mixed = f1(20 字符) + f2")
 
-        // mixed = random8 + Base64(AES-256-ECB(pairs + ts))；f1 只取前 20 字符，
-        // 故 f2 是**被截断的 Base64 片段**，必须从拼回的 mixed 里剥掉 random8 再解码。
         val plain = Digest.utf8String(
             Aes.ecbDecrypt(
                 "AES256",
@@ -243,8 +223,6 @@ class JuzhiGoldenTest {
         assertNull(JuzhiParser.apiDataOf(ByteArray(0)))
     }
 
-    // ---------------------------------------------------------------- 搜索
-
     @Test
     fun search_two_items() {
         val page = searchPage(
@@ -260,7 +238,6 @@ class JuzhiGoldenTest {
         assertEquals(1001L, r.items[0].vod_id)
         assertEquals("庆余年 第二季", r.items[0].vod_name)
         assertEquals("https://p/1.jpg", r.items[0].vod_pic)
-        // num > 0 时拼在备注后面
         assertEquals("全36集 36", r.items[0].vod_remarks)
         assertEquals("全46集 46", r.items[1].vod_remarks)
         assertEquals("ah_juzhi", r.items[0]._source)
@@ -272,7 +249,6 @@ class JuzhiGoldenTest {
         assertEquals(RequestOutcome.RequestFailed, empty.outcome)
         assertEquals("响应为空", empty.err)
 
-        // 有响应但 f1（行数组）为空 → 空结果，不是失败
         val noRows = JuzhiParser.parseSearch(src, Protobuf.Writer().varintField(2, 1L).toBytes())
         assertEquals(RequestOutcome.SuccessNoData, noRows.outcome)
         assertEquals(0, noRows.items.size)
@@ -291,11 +267,9 @@ class JuzhiGoldenTest {
 
     @Test
     fun search_id_text_fallback() {
-        // f3 是文本时按数字解析
         val textId = Protobuf.Writer().stringField(3, "1234").stringField(5, "T").toBytes()
         assertEquals(1234L, JuzhiParser.parseSearch(src, searchPage(textId)).items.firstOrNull()?.vod_id)
 
-        // 解析不出数字 → 整行跳过
         val badId = Protobuf.Writer().stringField(3, "abc").stringField(5, "T").toBytes()
         assertEquals(0, JuzhiParser.parseSearch(src, searchPage(badId)).items.size)
     }
@@ -309,12 +283,9 @@ class JuzhiGoldenTest {
 
     @Test
     fun search_remarks_with_non_positive_num() {
-        // num <= 0 时不拼数字
         val page = searchPage(dramaItem(7L, "N", "P", "", -1L))
         assertEquals("", JuzhiParser.parseSearch(src, page).items[0].vod_remarks)
     }
-
-    // ---------------------------------------------------------------- 详情
 
     private fun fullDetail(): ByteArray = Protobuf.Writer()
         .stringField(9, "庆余年 第二季")
@@ -338,7 +309,6 @@ class JuzhiGoldenTest {
         assertEquals("张若昀,李沁", d.vod_actor)
         assertEquals("全36集", d.vod_remarks)
         assertEquals("2024", d.vod_year)
-        // f7 优先，f6 兜底
         assertEquals("简介A", d.vod_content)
         assertEquals(1001L, d.vod_id)
         assertEquals("ah_juzhi", d._source)
@@ -347,7 +317,6 @@ class JuzhiGoldenTest {
     @Test
     fun detail_line_grouping_by_f9() {
         val d = JuzhiParser.parseDetail(src, fullDetail(), 1001L)!!
-        // 线路名用 f10 中文，三组按 f9 归并
         assertEquals("蓝光1" + D + D + D + "蓝光2" + D + D + D + "蓝光3", d.vod_play_from)
 
         val url = d.vod_play_url!!
@@ -358,45 +327,36 @@ class JuzhiGoldenTest {
         assertEquals(1, lines[1].split("#").size)
         assertEquals(1, lines[2].split("#").size)
 
-        // 第一集：名字 + token，token 能解回路径与线路标识
         val first = lines[0].split("#")[0]
         assertEquals("第1集", first.substringBefore(D))
         val p = JuzhiParser.playParamsOf(first.substringAfter(D), "?")!!
         assertEquals("/vodplay/1-1-1", p.playUrl)
         assertEquals("Ksvideo", p.vodPlayFrom)
 
-        // 缺标题时回退成「第N集」；这里第三组只有一集，标题是「第1集」
         assertEquals("第1集", lines[1].split("#")[0].substringBefore(D))
 
-        // 已是媒体地址时直接存原地址，不包 token
         assertEquals("第1集" + D + "https://v/3.m3u8", lines[2])
     }
 
     @Test
     fun detail_degraded_states() {
         assertNull(JuzhiParser.parseDetail(src, ByteArray(0), 1L))
-        // 无 f9（名称）→ null
         assertNull(JuzhiParser.parseDetail(src, Protobuf.Writer().stringField(26, "x").toBytes(), 1L))
 
-        // 无剧集：from 与 url 都是空串
         val noEps = JuzhiParser.parseDetail(src, Protobuf.Writer().stringField(9, "N").toBytes(), 1L)!!
         assertEquals("", noEps.vod_play_from)
         assertEquals("", noEps.vod_play_url)
 
-        // 年份 0 → 空串（不是 "0"）
         val yearZero = JuzhiParser.parseDetail(
             src, Protobuf.Writer().stringField(9, "N").varintField(18, 0L).toBytes(), 1L,
         )!!
         assertEquals("", yearZero.vod_year)
 
-        // f7 为空时用 f6
         val contentFallback = JuzhiParser.parseDetail(
             src, Protobuf.Writer().stringField(9, "N").stringField(6, "B").toBytes(), 1L,
         )!!
         assertEquals("B", contentFallback.vod_content)
     }
-
-    // ---------------------------------------------------------------- token 解码
 
     @Test
     fun token_decode() {
@@ -407,18 +367,14 @@ class JuzhiGoldenTest {
         assertEquals("/vodplay/1-1-1", p.playUrl)
         assertEquals("Ksvideo", p.vodPlayFrom)
 
-        // 不是 Base64 JSON → null（由调用方回落成原 token）
         assertNull(JuzhiParser.playParamsOf("!!!notb64!!!", "dflt"))
         assertNull(JuzhiParser.playParamsOf("https://v/x.m3u8", "dflt"))
 
-        // 缺 vodPlayFrom 时用调用方传入的 from 兜底
         val noFrom = Digest.base64Encode(Digest.utf8Bytes("{\"playUrl\":\"/p\"}"))
         val p2 = JuzhiParser.playParamsOf(noFrom, "dflt")!!
         assertEquals("/p", p2.playUrl)
         assertEquals("dflt", p2.vodPlayFrom)
     }
-
-    // ---------------------------------------------------------------- 换链
 
     @Test
     fun play_ok_with_headers() {
@@ -436,30 +392,24 @@ class JuzhiGoldenTest {
 
     @Test
     fun play_degraded_states() {
-        // 无头：headers 是 "{}"（不是 ""），与 org.json 版字节形态一致
         val noHdr = Protobuf.Writer().stringField(1, "https://v/2.m3u8").toBytes()
         assertEquals("{}", JuzhiParser.parsePlay(noHdr).headers)
 
-        // f9 = 失败原因：f1 是回显的入参 token，绝不能当播放地址
         val fail = Protobuf.Writer()
             .stringField(1, "Ksvideo-abc")
             .stringField(9, "找不到视频源对应的解析配置")
             .toBytes()
         assertEquals("", JuzhiParser.parsePlay(fail).url)
 
-        // 非 http 开头 → 空
         assertEquals("", JuzhiParser.parsePlay(Protobuf.Writer().stringField(1, "ftp://x").toBytes()).url)
         assertEquals("", JuzhiParser.parsePlay(ByteArray(0)).url)
 
-        // key 为空的自定义头被跳过
         val emptyKey = Protobuf.Writer()
             .stringField(1, "https://v/3.m3u8")
             .bytesField(6, hdr("", "V"))
             .toBytes()
         assertEquals("{}", JuzhiParser.parsePlay(emptyKey).headers)
     }
-
-    // ---------------------------------------------------------------- 工具函数
 
     @Test
     fun is_media_url() {

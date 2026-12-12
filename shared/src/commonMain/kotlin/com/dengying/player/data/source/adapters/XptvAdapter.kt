@@ -9,11 +9,9 @@ import com.dengying.player.data.net.HttpClient
 import com.dengying.player.platform.UrlCodec
 
 /**
- * XPTV csp 脚本型站点适配器（当前落地：橙果短剧）。
+ * XPTV 脚本型站点适配器，统一通过 [HttpClient] 携带移动端 UA 请求分类、搜索、详情与播放页面。
  *
- * 统一走 [HttpClient]，按 JS 脚本 `chengguo.js` 的契约请求 HTML 页面：
- * 分类 `/{tid}`、搜索 `/search?keyword=`、详情 `/drama/{slug}`、播放 `/play/{slug}/{n}`。
- * 数据解析在 [XptvParser]，本文件只负责拼 URL、带移动端 UA、判状态码。
+ * 本适配器负责 URL 拼装与 HTTP 状态校验，HTML 解析委托给 [XptvParser]。
  */
 object XptvAdapter {
 

@@ -22,7 +22,6 @@ class HomeFeedComposerTest {
         assertEquals(5, sections.size)
         assertEquals(HOME_HOT_TITLE, sections.first().title)
         assertEquals(12, sections.first().items.size)
-        // 轮转取样：每个分类各贡献 3 条
         assertEquals(
             mapOf("电影" to 3, "电视剧" to 3, "综艺" to 3, "动漫" to 3),
             sections.first().items.groupingBy { it.type_name.orEmpty() }.eachCount(),
@@ -52,7 +51,6 @@ class HomeFeedComposerTest {
 
     @Test
     fun oneCategoryAlreadyProducesRenderableHotSection() {
-        // 首个分类到货时先上屏：只要一个分类就能凑出 Banner + 双列宫格。
         val sections = HomeFeedComposer.compose(linkedMapOf("电影" to videos(1, 12)))
 
         assertEquals(1, sections.size)

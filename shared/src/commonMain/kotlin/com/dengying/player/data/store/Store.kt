@@ -22,33 +22,9 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 
 /**
- * 本地存储 —— 收藏 / 历史 / 设置 / 源覆盖层
+ * 本地键值存储，负责收藏、历史、设置与源覆盖层的读写，就绪状态由 [StoreGate] 管理。
  *
- * FR-507（P0）：本地存储未就绪时，写操作**不得静默丢弃**。
- *
- * 就绪判定与状态迁移委托 [StoreGate]（纯状态机，可脱设备单测）；本类负责
- * 键值存储的实际读写。
- *
- * 契约：所有写函数返回 `Boolean`，`true` = 已落盘，`false` = 未落盘（原因已记录日志）。
- * 写路径**不抛异常**——异常在此归类为 `false`，避免调用方协程中断。
- * 读路径保持返回空集合的既有语义（首帧渲染允许空）。
- *
- * 【为什么用键值存储而不是 Room】
- * 数据量小（收藏 ≤100、历史 ≤200、搜索历史 ≤20），且产品契约要求**整体重写**
- * （用户资产以列表为单位，不需要按行查询/事务）。键值存储的同步写
- * （`sync = true`，Android 侧即 `SharedPreferences.commit()`）同步返回布尔值，
- * 正好对应 FR-507 的「是否已落盘」契约；引入 Room 会为一个不需要数据库的问题
- * 加一个数据库。
- *
- * ## KMP P3 批 E：平台细节全部换到门面后面
- *
- * | 迁移前 | 迁移后 | 语义是否变 |
- * |---|---|---|
- * | `SharedPreferences` 构造参数 | [KeyValueStore] 接口 | 否：`SharedPrefsStore` 逐条直通 |
- * | `Dispatchers.IO` | [ioDispatcher] | 否：Android/JVM 上就是同一个对象 |
- * | `ConcurrentHashMap.newKeySet()` | [PlatformLock] + `HashSet` | 否：原本只做 add/remove/判空 |
- * | `System.currentTimeMillis()` | [Clock.nowMs] | 否：同一个值 |
- * | `org.json.JSONObject/JSONArray` | [JsonX]（kotlinx 语义门面） | 否：见 docs/04 §13.12 |
+ * 所有写操作同步落盘并返回是否成功，`false` 表示未落盘且已记录日志，内部不向上抛出异常；读路径在异常或未就绪时返回空集合。
  */
 class Store(private val store: KeyValueStore) {
 
@@ -58,8 +34,6 @@ class Store(private val store: KeyValueStore) {
         this.scope = this@Store.scope
         bind { openStore() }
     }
-
-    // ---------------- 键名（原工程一致，换端后数据密钥不变便于对照） ----------------
 
     private companion object {
         const val KEY_FAV = "favorites"
@@ -73,12 +47,8 @@ class Store(private val store: KeyValueStore) {
         const val MAX_SEARCH_HISTORY = 20
     }
 
-    // ---------------- 初始化（FR-507） ----------------
-
     /** 初始化动作：把键值存储读一遍，失败即抛出 */
     private suspend fun openStore() {
-        // 自检必须真的读一次：`getSharedPreferences` 本身不触盘，
-        // 文件损坏要到读时才发现。`allKeys()` 在 Android 侧就是 `prefs.all`。
         store.allKeys()
         loadOverrideCache()
     }
@@ -88,7 +58,7 @@ class Store(private val store: KeyValueStore) {
         gate.start()
     }
 
-    /** FR-507 重试入口：失败态下重新初始化 */
+    /** 在存储初始化失败态下重新触发初始化，已就绪时直接返回 `true`。 */
     suspend fun retryInit(): Boolean {
         if (gate.state() == StoreGate.State.Ready) return true
         return gate.retry()
@@ -98,27 +68,16 @@ class Store(private val store: KeyValueStore) {
 
     fun storeFailReason(): String = gate.reason()
 
-    /**
-     * 等待初始化收敛后取「可写」判定。
-     *
-     * FR-507「可重试」的落点：失败态下写入前重试一次（由闸门判定，同一调用内不叠加）。
-     */
+    /** 等待存储初始化收敛并获取可写状态，失败态下由 [StoreGate] 触发单次重试。 */
     private suspend fun ensure(): Boolean = gate.acquire()
 
-    /** 写失败留痕（FR-507：写操作不得静默丢弃） */
+    /** 记录写操作未落盘的警告日志。 */
     private fun warnWrite(op: String, e: Throwable? = null) {
         val why = e?.message ?: "store ${gate.state()}${if (gate.reason().isEmpty()) "" else ":" + gate.reason()}"
         Log.w("DY/Store", "write $op not persisted: $why")
     }
 
-    // ---------------- FR-508 版本信封读写 ----------------
-
-    /**
-     * 由更高版本应用写入的键（读返回空集合，写被拒绝，需向用户提示）
-     *
-     * 迁移前是 `ConcurrentHashMap.newKeySet()`；这里换成普通 `HashSet` + [PlatformLock]，
-     * 因为三处访问都只是 add / remove / 判空，不需要并发容器。
-     */
+    /** 记录由更高版本数据格式写入的键集合（读返回空集合且拒绝覆盖写），访问受 [newerLock] 保护。 */
     private val newerLock = PlatformLock()
     private val newerKeys = HashSet<String>()
 
@@ -130,11 +89,11 @@ class Store(private val store: KeyValueStore) {
         newerLock.withLock { newerKeys.remove(key) }
     }
 
-    /** FR-509：最近一次 addFavorite 淘汰掉的收藏条数（供页面提示，读后清零） */
+    /** 最近一次添加收藏时因容量上限淘汰的条目数，供页面提示后清零。 */
     @kotlin.concurrent.Volatile
     private var lastFavoriteDrop: Int = 0
 
-    /** 读一个列表键（FR-508）：损坏 → 原始串留到诊断键；更高版本 → 记待提示且不清空 */
+    /** 读取指定列表键；数据损坏时保留原始串至诊断键，遇到更高版本格式时记录待提示标记且不清空原数据。 */
     private fun readListRaw(key: String): String = store.getString(key, "")
 
     private inline fun <T> readList(key: String, parse: (JsonArray) -> List<T>): List<T> {
@@ -142,7 +101,6 @@ class Store(private val store: KeyValueStore) {
         val d = StoreEnvelope.decodePayload(raw)
         when (d.kind) {
             StoreEnvelope.Kind.Corrupt -> {
-                // 单键损坏不连带他键：保留原始串供排查，本轮按空集合处理
                 runCatching { store.putString(StoreEnvelope.KEY_CORRUPT, raw, sync = true) }
                 Log.w("DY/Store", "key $key corrupt; raw preserved")
                 return emptyList()
@@ -161,10 +119,9 @@ class Store(private val store: KeyValueStore) {
     }
 
     /**
-     * 写一个列表键（FR-508）。
+     * 将列表写入指定存储键；若检测到更高版本格式数据则拒绝覆盖。
      *
-     * 更高版本写入的数据**拒绝**被旧结构覆盖——否则会抹掉用户数据。
-     * @return 是否已落盘（FR-507）
+     * @return 是否已成功落盘
      */
     private fun writeList(key: String, jsonArray: JsonArray, op: String): Boolean {
         val raw = readListRaw(key)
@@ -173,26 +130,23 @@ class Store(private val store: KeyValueStore) {
             Log.w("DY/Store", "write $op blocked: key holds newer-version data")
             return false
         }
-        // sync = true 而非 false：异步写拿不到「是否真的写成功」，
-        // 而 FR-507 的契约就是返回这个布尔值
         val ok = store.putString(key, StoreEnvelope.encodePayload(jsonArray.toString()), sync = true)
         if (ok) {
             unmarkNewer(key)
         } else {
-            // FR-507：写失败不得静默丢弃，调用方靠返回值给用户提示
             Log.w("DY/Store", "write $op not persisted: putString returned false")
         }
         return ok
     }
 
-    /** FR-508：是否有键由更高版本应用写入（页面在列表为空时可据此显示提示） */
+    /** 判断是否存在由更高版本应用写入的本地数据键。 */
     fun hasNewerVersionData(): Boolean = newerLock.withLock { newerKeys.isNotEmpty() }
 
-    /** FR-508 提示文案（无待提示时为空串） */
+    /** 返回高版本本地数据的提示文案，无待提示时返回空字符串。 */
     fun newerVersionNotice(): String =
         if (newerLock.withLock { newerKeys.isEmpty() }) "" else "本地数据由更高版本的应用写入，请升级后再使用"
 
-    /** FR-509 淘汰提示文案（无淘汰时为空串）；读后清零 */
+    /** 读取并消费收藏淘汰提示文案，无淘汰时返回空字符串；调用后清零计数。 */
     fun takeFavoriteDropNotice(): String = FavoritePrune.prunedNotice(takeFavoriteDropCount())
 
     fun takeFavoriteDropCount(): Int {
@@ -200,8 +154,6 @@ class Store(private val store: KeyValueStore) {
         lastFavoriteDrop = 0
         return n
     }
-
-    // ---------------- 收藏 ----------------
 
     suspend fun getFavorites(): List<FavoriteItem> {
         if (!ensure()) return emptyList()
@@ -226,7 +178,11 @@ class Store(private val store: KeyValueStore) {
     suspend fun isFavorite(vodId: Long, source: String): Boolean =
         getFavorites().any { it.vod_id == vodId && it.source == source }
 
-    /** @return 是否已落盘（FR-507）；更高版本数据存在时拒写（FR-508） */
+    /**
+     * 添加收藏条目，若存在更高版本数据则拒绝写入。
+     *
+     * @return 是否已成功落盘
+     */
     suspend fun addFavorite(item: FavoriteItem): Boolean {
         if (!ensure()) {
             warnWrite("addFavorite")
@@ -237,7 +193,6 @@ class Store(private val store: KeyValueStore) {
                 val list = getFavorites().toMutableList()
                 if (list.any { it.vod_id == item.vod_id && it.source == item.source }) return@withContext true
                 list.add(0, item)
-                // FR-509：超容量按 addTime 最旧整条淘汰，并记录条数供页面提示
                 val pruned = FavoritePrune.pruneFavorites(
                     list.map { FavoritePruneEntry(it.vod_id, it.source, it.addTime, it) }
                 )
@@ -250,7 +205,11 @@ class Store(private val store: KeyValueStore) {
         }
     }
 
-    /** @return 是否已落盘（FR-507）；更高版本数据存在时拒写（FR-508） */
+    /**
+     * 移除指定收藏条目，若存在更高版本数据则拒绝写入。
+     *
+     * @return 是否已成功落盘
+     */
     suspend fun removeFavorite(vodId: Long, source: String): Boolean {
         if (!ensure()) {
             warnWrite("removeFavorite")
@@ -268,11 +227,11 @@ class Store(private val store: KeyValueStore) {
     }
 
     /**
-     * 收藏翻转（FR-507）。
+     * 切换收藏状态并持久化。
      *
-     * 返回值是「是否已落盘」，不是翻转后的收藏态：
-     * 调用方必须在 `true` 时才翻转界面，`false` 时保持原状并给可见失败，
-     * 否则会出现「界面显示已收藏、重启后消失」。
+     * 返回值表示是否已落盘而非切换后的收藏状态；仅在返回 `true` 时更新界面状态。
+     *
+     * @return 是否已成功落盘
      */
     suspend fun toggleFavorite(item: FavoriteItem): Boolean {
         return if (isFavorite(item.vod_id, item.source)) {
@@ -304,8 +263,6 @@ class Store(private val store: KeyValueStore) {
         val item: FavoriteItem,
     ) : FavoritePrune.Entry
 
-    // ---------------- 历史 ----------------
-
     suspend fun getHistory(): List<HistoryItem> {
         if (!ensure()) return emptyList()
         return withContext(ioDispatcher) {
@@ -332,10 +289,9 @@ class Store(private val store: KeyValueStore) {
         }
 
     /**
-     * 保存播放历史。
+     * 保存播放历史记录，按影片、线路与集数去重。
      *
-     * 去重键 = 影片 + 线路 + 集数（同一部剧的每一集单独记进度）。
-     * @return 是否已落盘（FR-507）
+     * @return 是否已成功落盘
      */
     suspend fun saveHistory(item: HistoryItem): Boolean {
         if (!ensure()) {
@@ -351,7 +307,6 @@ class Store(private val store: KeyValueStore) {
                     }
                     .toMutableList()
                 next.add(0, item)
-                // FR-504：按片分组淘汰，保证每部在看的剧至少留最新一集
                 val pruned = LedgerPrune.pruneLedger(
                     next.map { LedgerEntry(it) }, MAX_HISTORY
                 ).map { it.item }
@@ -371,14 +326,11 @@ class Store(private val store: KeyValueStore) {
     }
 
     /**
-     * 同步保存历史 —— **仅供 `ViewModel.onCleared` 使用**。
+     * 同步保存播放历史，仅供 `ViewModel.onCleared` 在协程作用域取消后调用。
      *
-     * 那里协程作用域已被取消，而 FR-408 要求"离开页面立即落盘"。
-     * 键值存储的 `sync = true` 写本身是同步的（Android 侧即 `commit()`），
-     * 故这里直接调用；读现有列表也是同步读（Android 侧 `getString` 是内存读，不触盘）。
+     * 通过同步键值写入直接落盘，会在调用线程执行 IO，不应在常规页面交互中调用。
      *
-     * 不把这套同步路径开放给页面：它会在主线程做 IO，只适合"最后一次写入"
-     * 这种不可避免的场景。
+     * @return 是否已成功落盘
      */
     fun saveHistoryBlocking(item: HistoryItem): Boolean {
         return try {
@@ -422,7 +374,11 @@ class Store(private val store: KeyValueStore) {
         getHistory().filter { it.vod_id == vodId && it.source == source }
             .maxByOrNull { it.updateTime }
 
-    /** @return 是否已落盘（FR-507）；更高版本数据存在时拒写（FR-508） */
+    /**
+     * 清空播放历史，若存在更高版本数据则拒绝写入。
+     *
+     * @return 是否已成功落盘
+     */
     suspend fun clearHistory(): Boolean {
         if (!ensure()) {
             warnWrite("clearHistory")
@@ -456,13 +412,10 @@ class Store(private val store: KeyValueStore) {
             }
         )
 
-    // ---------------- 搜索历史 ----------------
-
     suspend fun getSearchHistory(): List<String> {
         if (!ensure()) return emptyList()
         return withContext(ioDispatcher) {
             readList(KEY_SEARCH) { arr ->
-                // 只保留字符串项：混入非字符串的历史载荷不应污染调用方
                 (0 until JsonX.len(arr)).mapNotNull { i ->
                     val e = arr[i]
                     if (JsonX.isString(e)) JsonX.textOf(e) else null
@@ -472,9 +425,9 @@ class Store(private val store: KeyValueStore) {
     }
 
     /**
-     * 记录一次搜索关键词（自动写入，非用户显式动作）。
-     * 去重（最新在前）、上限 20 条。
-     * @return 是否已落盘（FR-507）；失败不阻断搜索本身
+     * 自动记录搜索关键词，按最新优先去重并保留最多 20 条；写入失败不阻断搜索。
+     *
+     * @return 是否已成功落盘
      */
     suspend fun addSearchHistory(keyword: String): Boolean {
         val kw = keyword.trim()
@@ -496,7 +449,11 @@ class Store(private val store: KeyValueStore) {
         }
     }
 
-    /** @return 是否已落盘（FR-507）；更高版本数据存在时拒写（FR-508） */
+    /**
+     * 移除指定搜索历史关键词，若存在更高版本数据则拒绝写入。
+     *
+     * @return 是否已成功落盘
+     */
     suspend fun removeSearchHistory(keyword: String): Boolean {
         if (!ensure()) {
             warnWrite("removeSearchHistory")
@@ -513,7 +470,11 @@ class Store(private val store: KeyValueStore) {
         }
     }
 
-    /** @return 是否已落盘（FR-507） */
+    /**
+     * 清空全部搜索历史记录。
+     *
+     * @return 是否已成功落盘
+     */
     suspend fun clearSearchHistory(): Boolean {
         if (!ensure()) {
             warnWrite("clearSearchHistory")
@@ -529,13 +490,10 @@ class Store(private val store: KeyValueStore) {
         }
     }
 
-    // ---------------- 播放设置 ----------------
-
     /**
-     * FR-410：自动连播开关（跨会话持久，默认开）。读失败回落默认值。
+     * 读取自动连播开关状态，默认开启，读取失败时回落为 `true`。
      *
-     * FR-508：本键是布尔而非列表，故不经列表信封；载荷用 `v1:` 前缀标版本，
-     * 无前缀视为旧值——这样同一存储文件里不存在「有版本 / 无版本」两套规则。
+     * 存储载荷使用 `v1:` 前缀标识版本，无前缀值按旧版数据兼容处理。
      */
     suspend fun getAutoNext(): Boolean {
         if (!ensure()) return true
@@ -546,7 +504,11 @@ class Store(private val store: KeyValueStore) {
         }
     }
 
-    /** @return 是否已落盘（FR-507） */
+    /**
+     * 保存自动连播开关状态。
+     *
+     * @return 是否已成功落盘
+     */
     suspend fun setAutoNext(on: Boolean): Boolean {
         if (!ensure()) {
             warnWrite("setAutoNext")
@@ -562,8 +524,6 @@ class Store(private val store: KeyValueStore) {
         }
     }
 
-    // ---------------- FR-601 源覆盖层 ----------------
-
     @kotlin.concurrent.Volatile
     private var overrideCache: SourceOverrideRules.Payload = SourceOverrideRules.emptyPayload()
 
@@ -571,7 +531,6 @@ class Store(private val store: KeyValueStore) {
     private fun loadOverrideCache() {
         try {
             val raw = store.getString(KEY_SRC_OVERRIDE, "")
-            // 存储内容是版本信封（FR-508），故先用同一套解码
             val dec = StoreEnvelope.decodePayload(raw)
             overrideCache = if (dec.needsUpgrade) {
                 markNewer(KEY_SRC_OVERRIDE)
@@ -580,20 +539,20 @@ class Store(private val store: KeyValueStore) {
                 SourceOverrideCodec.normalizePayload(dec.payload)
             }
         } catch (e: Exception) {
-            // 读失败按"无覆盖"处理——不因为读不到偏好就阻断聚合
             overrideCache = SourceOverrideRules.emptyPayload()
             warnWrite("loadSourceOverride", e)
         }
     }
 
-    /** FR-601：同步取当前覆盖层。供聚合层的同步源过滤使用。 */
+    /** 同步获取当前的源启用状态覆盖配置，供聚合层过滤源时使用。 */
     fun getSourceOverride(): SourceOverrideRules.Payload = overrideCache
 
     /**
-     * FR-601：设定某源的启用状态并持久化。
+     * 设定指定源的启用状态并持久化。
      *
-     * 缓存**立即**更新（用户的下一次搜索就该看到效果），落盘同步进行；
-     * 落盘失败返回 false，调用方据此提示。
+     * 内存缓存会立即更新，随后同步写入存储。
+     *
+     * @return 是否已成功落盘
      */
     suspend fun setSourceEnabled(key: String, enabled: Boolean, baselineEnabled: Boolean): Boolean {
         val next = SourceOverrideRules.setEnabled(
@@ -621,7 +580,7 @@ class Store(private val store: KeyValueStore) {
         }
     }
 
-    /** FR-601：清空全部覆盖（「恢复默认」） */
+    /** 清空全部源启用状态覆盖配置以恢复默认状态。 */
     suspend fun clearSourceOverride(): Boolean {
         overrideCache = SourceOverrideRules.clearAll(overrideCache)
         if (!ensure()) {
@@ -632,8 +591,6 @@ class Store(private val store: KeyValueStore) {
             writeList(KEY_SRC_OVERRIDE, JsonX.buildArray(emptyList()), "clearSourceOverride")
         }
     }
-
-    // ---------------- 分类表磁盘缓存（FR-103） ----------------
 
     /** 供分类缓存读取（同一个键值存储） */
     suspend fun readClassCache(): Map<String, Pair<List<CmsClass>, Long>> {

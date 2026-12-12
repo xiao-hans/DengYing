@@ -1,21 +1,9 @@
 package com.dengying.player.playback.cast.dlna
 
 /**
- * DIDL-Lite 元数据与 AVTransport SOAP 报文 —— 投屏下发阶段的两份「信封」。
+ * DLNA 投屏所需的 DIDL-Lite 元数据与 `AVTransport` SOAP 报文构造工具。
  *
- * ## 为什么要带元数据
- *
- * `SetAVTransportURI` 只给 URL 时，多数电视会把它当「未知媒体」——能播但不显示
- * 片名，个别机型直接拒绝。带上 DIDL-Lite 后电视上显示的是片名而不是一串 URL，
- * 这也是各家用投屏 App 的实际口径。
- *
- * ## 为什么要两层转义
- *
- * DIDL-Lite 是一段 XML，却要塞进 SOAP 的 `<CurrentURIMetaData>` 文本节点里，
- * 所以先按 XML 规则转义一次，再由 SOAP 外壳统一转义一次。片名里出现 `&`
- * （例如「A&B 合集」）时，少这一层就会让电视端解析报 402 错误。
- *
- * 纯字符串逻辑，全部可进 commonTest；收发在 `:app` 的 `DlnaCastController`。
+ * 生成报文时会先对 DIDL-Lite 元数据执行 XML 转义，再由外层 SOAP 文本节点二次转义，确保标题中的特殊字符被接收端正确解析。
  */
 object DlnaSoap {
 
@@ -131,12 +119,7 @@ object DlnaSoap {
         }
     }
 
-    /**
-     * SOAP 故障判定。
-     *
-     * 设备返回 500 + `<s:Fault>` 是「命令被拒」；返回 200 但缺动作响应字段，
-     * 也算失败——这种情况在老款电视上出现过，只看状态码会把失败当成功。
-     */
+    /** 判断 SOAP 响应是否表示调用失败：当 HTTP 状态码非 2xx 或响应体包含 `Fault` 节点时返回 true。 */
     fun isFault(statusCode: Int, body: String): Boolean {
         if (statusCode !in 200..299) return true
         return SOAP_FAULT.containsMatchIn(body)

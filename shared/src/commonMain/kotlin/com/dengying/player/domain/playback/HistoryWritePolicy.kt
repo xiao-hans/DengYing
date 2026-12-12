@@ -1,11 +1,9 @@
 package com.dengying.player.domain.playback
 
 /**
- * 观看历史的写入规则（FR-408 / DVP-PORT-PLAN-014 §0）。
+ * 观看历史的写入策略与最小进度阈值定义。
  *
- * 3 秒是「算看过」的门槛：低于它写历史只会让列表塞满误触记录，
- * 也会让下一次续播从片头附近无意义地做一次 seek。
- * 续播阈值 [ResumeRestore.HEAD_GUARD_MS] 与本值同源，但语义不同，勿合并。
+ * 播放进度达到门槛后才记录观看历史，避免误触产生无效记录；与 [ResumeRestore.HEAD_GUARD_MS] 语义不同，需独立维护。
  */
 object HistoryWritePolicy {
     const val MIN_POSITION_MS: Long = 3_000L

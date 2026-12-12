@@ -7,11 +7,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * 多路投屏通道合并器的事件路由契约。
+ * 多路投屏通道合并器的事件路由契约测试。
  *
- * 这几条都是线上踩过的坑：`endSession()` 提前清空 activeKey 会让通道随后
- * 回调的 `Disconnected` 落空，上层永远停在「正在断开投屏…」；而在没选中设备时
- * 放行任意通道的 `Connected`，又会让界面被残留会话误报成「已在投屏」。
+ * 确保 `endSession()` 不会因提前清除 `activeKey` 而丢弃后续 `Disconnected` 回调，且未选中设备时忽略任意通道的残留 `Connected` 事件。
  */
 class CompositeCastControllerTest {
 
@@ -118,7 +116,6 @@ class CompositeCastControllerTest {
             events.count { it is CastEvent.Disconnected },
         )
 
-        // 第二轮（迟到的）断开事件不能再触发一次回落，否则会重复 seek/play。
         dlna.emit(CastEvent.Disconnected(DisconnectCause.UserInitiated))
         assertEquals(1, events.count { it is CastEvent.Disconnected })
     }
@@ -131,7 +128,6 @@ class CompositeCastControllerTest {
         val composite = CompositeCastController(mapOf("dlna" to dlna, "gms" to gms))
         composite.startDiscovery(onDevices = {}, onState = { events += it })
 
-        // 没选设备：GMS 侧残留会话的 Connected 不能把界面误导成「已在投屏」。
         gms.emit(CastEvent.Connected())
         assertTrue(events.isEmpty())
         assertFalse(composite.load(CastMedia(url = "https://x/y.m3u8", title = "t")))
@@ -162,7 +158,6 @@ class CompositeCastControllerTest {
         dlna.publish("dev-a")
         composite.selectDevice("dlna:dev-a")
 
-        // 握手期点「重新搜索」：先 abort（通道负责取消 handOff 并对旧设备 Stop），再清列表。
         composite.startDiscovery(onDevices = {}, onState = {})
         assertEquals(1, dlna.abortCalls)
     }
@@ -183,11 +178,9 @@ class CompositeCastControllerTest {
         assertEquals("dev-b", dlna.selectedRawId)
         assertTrue("每次选择都要换新令牌", firstToken != dlna.lastToken)
 
-        // 第一台迟到的 HandoffStarted 不能把界面拉进「已投屏」。
         dlna.emit(CastEvent.HandoffStarted(sessionId = firstToken.orEmpty()))
         assertTrue("旧会话事件必须被令牌挡掉", events.isEmpty())
 
-        // 当前会话的事件正常转发。
         dlna.emit(CastEvent.HandoffStarted(sessionId = dlna.lastToken.orEmpty()))
         assertEquals(1, events.size)
     }
@@ -222,7 +215,6 @@ class CompositeCastControllerTest {
         assertEquals(1, dlna.resumeCalls)
         assertEquals(listOf(90_000L), dlna.seeks)
 
-        // 会话结束后不再落到任何通道
         composite.endSession()
         assertFalse(composite.pause())
         assertEquals(1, dlna.pauseCalls)
@@ -238,8 +230,6 @@ class CompositeCastControllerTest {
         assertTrue(composite.selectDevice("dlna:dev-a"))
         assertTrue("通道必须拿到非空令牌", dlna.lastToken?.isNotEmpty() == true)
 
-        // 三条空令牌事件都出自「同一个活动通道」，只按通道名匹配会全部放行，
-        // 界面就会被一个谁都不认识的会话误导成「已在投屏」。
         dlna.emit(CastEvent.Connected(sessionId = ""))
         dlna.emit(CastEvent.HandoffStarted(sessionId = ""))
         dlna.emit(CastEvent.Failed(CastUtil.Stage.Handoff, hasAddress = true, sessionId = ""))
@@ -255,7 +245,6 @@ class CompositeCastControllerTest {
         dlna.publish("dev-a")
         composite.selectDevice("dlna:dev-a")
 
-        // 断开是状态机出口：令牌缺失时也必须让界面回到本机。
         dlna.emit(CastEvent.Disconnected(DisconnectCause.LinkLost, sessionId = ""))
         assertEquals(
             "空令牌的 Disconnected 必须转发，否则 castConnected 不复位",

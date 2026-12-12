@@ -4,19 +4,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * 冷启动阶段的进程级「第一帧内容」信号。
+ * 冷启动阶段的进程级内容就绪信号，用于协调首页首帧与后台低优先级请求的出网时序。
  *
- * 【解决什么】冷启动时三件事同时发生在 t=0：首页/分类首批、发现页第一条可播
- * 地址、更新检查请求。它们都吃同一个 6 席出网闸（OUTBOUND_LIMIT=6），更新检查
- * 抢到席位就会把用户等的那张卡往后推 10-20s（计划 18 §12.2）。
- *
- * 【怎么用】界面线程在真正出现内容/首个可播地址时 [markFirstContent] /
- * [markFirstPlayableUrl]；后台工作（更新检查、发现页详情预取）用
- * [awaitFirstContent] / [awaitFirstPlayableUrl] 等一个带上限的信号。超时也放行，
- * 不能因为首页回包慢就把更新检查永久卡住。
- *
- * 信号只标记不重置：冷启动只有一次，第二次进首页时这些 Deferred 早已完成，
- * 等待立即返回，不会引入额外延迟。
+ * 首帧或首个可播地址就绪后触发 `[markFirstContent]` / `[markFirstPlayableUrl]`；等待方通过带超时的挂起函数让路，信号一旦完成不再重置。
  */
 internal object AppStartupSignals {
     private val firstContent = CompletableDeferred<Unit>()

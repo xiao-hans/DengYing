@@ -10,17 +10,9 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
- * 独播库解析守卫（批 C-5）。
+ * 独播库（`DubokuParser`）的金样本与异常输入解析测试。
  *
- * 上游 `api.dbokutv.com` 2026-10-04 实测可用，所以这里钉的是真实金样本
- * （`duboku_search` / `duboku_detail` / `duboku_play`）加一批破损体。
- *
- * 期望值来源：先用 org.json 原实现（`git show 3067bcf`）与 DubokuParser
- * 做 16 组 parity 比对全绿，再把同一批输入固化成断言。
- *
- * 本批 parity 抓到过一条真实语义缺陷：JsonX.textOf 曾把 null 字面量映射成
- * 字符串 "null"，而 org.json 的 optString 对 null 返回 fallback。修正后才使
- * Actor 数组的 null 元素、以及 Director/ReleaseYear 为 null 的用例对齐。
+ * 覆盖 `duboku_search`、`duboku_detail`、`duboku_play` 样本及破损输入，校验 `null` 字段等边界解析行为。
  */
 class DubokuGoldenTest {
 
@@ -54,8 +46,6 @@ class DubokuGoldenTest {
         return "[{\"Name\":\"N\",\"DId\":\"" + did + "\"}]"
     }
 
-    // ---------------- 真实金样本：搜索 ----------------
-
     @Test
     fun golden_search_shape() {
         val r = DubokuParser.parseSearch(src, Golden.text("duboku_search"))
@@ -76,8 +66,6 @@ class DubokuGoldenTest {
         assertEquals("庆余年", items[1].vod_name)
         assertTrue(items.all { it.vod_id > 0L })
     }
-
-    // ---------------- 真实金样本：详情 ----------------
 
     @Test
     fun golden_detail_basics() {
@@ -104,16 +92,12 @@ class DubokuGoldenTest {
         assertNull(DubokuParser.parseDetail(src, Golden.text("duboku_detail"), -1L))
     }
 
-    // ---------------- 真实金样本：换链 ----------------
-
     @Test
     fun golden_play_resolves_m3u8() {
         val r = DubokuParser.parsePlay(Golden.text("duboku_play"))
         assertEquals("https://vid.dbokutv.com/20240516/onRUDs6b/index.m3u8", r.url)
         assertEquals("", r.headers)
     }
-
-    // ---------------- 搜索：破损体 ----------------
 
     @Test
     fun search_broken_bodies() {
@@ -145,8 +129,6 @@ class DubokuGoldenTest {
         assertEquals(listOf(1L, 2L, 3L, 4L), r.items.map { it.vod_id })
     }
 
-    // ---------------- 搜索：备注回退 ----------------
-
     @Test
     fun search_remark_shapes() {
         assertEquals("全12集", DubokuParser.parseSearch(src, searchRow("/voddetail/1")
@@ -157,8 +139,6 @@ class DubokuGoldenTest {
         assertEquals("", DubokuParser.parseSearch(src, searchRow("/voddetail/1")
             .replace("\"Name\":\"N\"", "\"Name\":\"N\",\"Tag\":\"\",\"Rating\":null")).items[0].vod_remarks)
     }
-
-    // ---------------- 详情：破损体与字段形态 ----------------
 
     @Test
     fun detail_broken_bodies() {
@@ -215,8 +195,6 @@ class DubokuGoldenTest {
         assertEquals("", it.vod_play_url)
     }
 
-    // ---------------- 换链：破损体 ----------------
-
     @Test
     fun play_broken_bodies() {
         assertEquals("", DubokuParser.parsePlay("").url)
@@ -225,8 +203,6 @@ class DubokuGoldenTest {
         assertEquals("", DubokuParser.parsePlay("{\"HId\":null}").url)
         assertEquals("", DubokuParser.parsePlay("{\"HId\":\"\"}").url)
     }
-
-    // ---------------- 工具函数 ----------------
 
     @Test
     fun trailing_number_paths() {

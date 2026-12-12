@@ -5,13 +5,8 @@ import com.dengying.player.core.HOME_HOT_TITLE
 import com.dengying.player.core.VideoItem
 
 /**
- * 首页版块编排（纯函数，不发请求）。
- *
- * 输入是「分类名 → 该分类的条目」，输出是 AH 首页形的版块序列：
- *  1. 第一条固定 [HOME_HOT_TITLE]——多分类轮转取样，供首屏 Banner + 双列宫格；
- *  2. 其后每个分类一条横滑 rail，条目里剔除已进入热播池的片，避免首屏重复。
- *
- * 同片可能出现在不同源：按「源 key + vod_id + 片名」去重，保留先到的条目。
+ * 首页版块纯函数编排器，不发起网络请求。
+ * 将「分类名 → 条目列表」编排为首页版块序列：首条为固定 [HOME_HOT_TITLE]（多分类轮转取样），后续每个分类生成一条横滑栏并剔除已入热播池的条目；跨源按「源 key + vod_id + 片名」去重并保留先到项。
  */
 internal object HomeFeedComposer {
 

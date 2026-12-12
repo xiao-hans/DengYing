@@ -1,4 +1,3 @@
-// 声明与 compose.har 的 ArkUIViewController 结构兼容（d.ts 不能 import ArkTS 文件）。
 declare interface DengYingViewController {
   onPageShow(): void;
   onPageHide(): void;
@@ -39,10 +38,11 @@ declare const dengying: {
   /** ArkTS 窗口方向推送到 Kotlin（1=横屏，0=竖屏），驱动全屏控件分支。 */
   setLandscape(value: number): void;
   /**
-   * 反向通道：注册「Kotlin 请求转屏/收系统栏」的 sink。
-   * Kotlin 的 FullscreenState.enter/exit 经 libentry.so 的
-   * `dengy_request_orientation` 投递到这里，由 ArkTS 调 window 接口真正生效。
-   * @param sink 收到 1=进入全屏横屏（收系统栏），0=退出全屏（恢复竖屏+系统栏）
+   * 注册监听 Kotlin 侧屏幕方向与系统栏切换请求的回调 sink。
+   *
+   * 由 Kotlin `FullscreenState` 经 `dengy_request_orientation` 触发，ArkTS 侧调用窗口接口生效。
+   *
+   * @param sink 方向回调，`1` 为进入全屏横屏并隐藏系统栏，`0` 为退出全屏并恢复竖屏与系统栏。
    */
   registerOrientationSink(sink: (landscape: number) => void): void;
   /** 应用版本推送到 Kotlin（更新检查用）。 */
@@ -55,10 +55,6 @@ declare const dengying: {
   dispatchBack(): number;
   registerShellSink(sink: (op: number, arg: string) => void): void;
 
-  // ---- fusion 渲染后端（rendererBackend=fusion-renderer）----
-  // compose.har 的 modules.abc 按这 6 个裸名从 libentry.so 取 native 函数；
-  // 缺任一个会在 ArkTS 侧 import 阶段直接 SyntaxError。宿主 napi_init.cpp
-  // 逐个转发到 libdengyui.so 的 @CName 裸名（FusionShim.ohos.kt）。
   nativeCreateRootNode(): object;
   nativeOHRenderNodeDraw(canvas: object, node: object): void;
   nativeOHRenderNotifyRedraw(node: object): void;

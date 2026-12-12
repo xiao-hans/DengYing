@@ -7,34 +7,11 @@ import com.dengying.player.platform.Clock
 import com.dengying.player.platform.KeyValueStore
 import kotlin.concurrent.Volatile
 
-
 /**
- * AH 账号体系（`danmu.bmsp9.xyz`）的登录 / 注册 / 会话入口。
+ * AH 账号体系（`danmu.bmsp9.xyz`）的登录、注册与会话管理入口。
  *
- * 【接口契约】见 `D:\workspace\AHVideo\AH视频_账号体系登录注册接口文档.md`：
- * - `POST /auth/login`、`POST /auth/register` 的 JSON body 必须同时带 `ts`（秒级，
- *   字符串形态）与 `app_auth_token`（48 字节 base64）。二者放 query 或 header 会得到
- *   422；`ts` 偏差超出 −299…+300 秒得到 `Expired app_auth_token`；签名不匹配得到
- *   `Invalid app_auth_token`。校验顺序在账号字段之前，签名没通时账号根本不被判断。
- * - 服务端账号字段名是 `account`（不是 `username`）；只传 `username` 返回
- *   `422 Missing field: account`。
- * - `POST /auth/refresh` 只读 `refresh_token`，不校验 `ts` / `app_auth_token`，
- *   是当前唯一可用的登录态入口（文档 §8.3）。
- * - `GET /user` 需要 `Authorization: Bearer <access_token>`。
- *
- * 【为什么这里允许 HTTP 明文】账号服务只提供 `http://` 端点；应用已有的
- * `res/xml/network_security_config.xml` 为采集源保留了全局明文例外且仍校验 TLS
- * 证书链。这里沿用同一条出网通道 [HttpClient]，不新建 client、不引第三方 SDK；
- * 例外只限于这一个已文档化的账号域，不扩展到播放链路。
- *
- * 【签名未取得时的行为】静态分析只确认了算法输入，未提取到
- * `appAuthTokenSecret`；本实现**不猜密钥、不伪造成功**。未配置令牌时本地直接
- * 拦下并给出可操作提示，不向服务端发注定 422 的请求。真机抓到的令牌可用
- * [submitAppAuthToken] 落盘（300 秒内有效），密钥到手后只需替换
- * [appAuthToken] 的取用逻辑，页面与调用方不变。
- *
- * 【登录态】成功响应顶层与 `data` 嵌套两种形态都兼容（文档 §5.9 的实测是嵌在
- * `data` 里）。解不出 access_token 就不写登录态，不伪造成功。
+ * 登录/注册请求体需携带秒级 `ts`、48 字节 base64 `app_auth_token` 及 `account` 字段；未配置有效签名令牌时在本地拦截而不发请求。
+ * 基于统一 `[HttpClient]` 访问该 HTTP 端点，响应解析同时兼容顶层字段与 `data` 嵌套结构。
  */
 object AhAuth {
 
@@ -48,7 +25,6 @@ object AhAuth {
     private const val KEY_ACCOUNT = "ah_account_v1"
     private const val KEY_SESSION_RAW = "ah_session_raw_v1"
 
-    // 与原客户端 MMKV 键名对齐（auth_access_token_v1 等），方便对照抓包核对。
     private const val KEY_ACCESS_TOKEN = "auth_access_token_v1"
     private const val KEY_REFRESH_TOKEN = "auth_refresh_token_v1"
     private const val KEY_USER_JSON = "auth_user_v1"
@@ -118,18 +94,16 @@ object AhAuth {
     }
 
     /**
-     * 用已存的 access_token 拉一次 `GET /user` 并落盘。
+     * 使用已保存的 `access_token` 拉取 `GET /user` 并持久化资料。
      *
-     * 令牌过期时先走 `POST /auth/refresh` 换新再重试一次；刷新失败才清登录态，
-     * 避免一次 401 就把可用会话丢掉（文档 §9 的过期处理口径）。
+     * 令牌过期时先通过 `POST /auth/refresh` 刷新后重试一次，刷新失败才清除登录态。
      *
-     * @return 是否拿到了资料。
+     * @return 是否成功获取并保存用户资料。
      */
     suspend fun refreshProfile(): Boolean {
         if (accessToken().isEmpty()) return false
 
         if (accessTokenExpired()) {
-            // 刷新失败不阻断：旧令牌可能仍然有效（服务端时钟差异等），由下面的 401 分支兜底。
             refreshTokens()
         }
         var status = fetchProfileInto(accessToken())
@@ -156,9 +130,9 @@ object AhAuth {
     }
 
     /**
-     * 账号 / 邮箱 + 密码登录（文档 §6.2）。
+     * 使用账号或邮箱及密码登录。
      *
-     * 本地只做「非空 + 密码至少 6 位」的校验（对应文档 UI 文案）；其余交给服务端。
+     * 本地仅校验非空且密码长度不少于 6 位，其余校验由服务端处理。
      */
     suspend fun login(account: String, password: String): Outcome {
         val user = account.trim()
@@ -172,10 +146,9 @@ object AhAuth {
     }
 
     /**
-     * 创建账号（文档 §6.1）。
+     * 注册新账号。
      *
-     * 请求体按文档只发 `account` / `password` / `ts` / `app_auth_token`；
-     * 邀请码是客户端侧的进度功能（文档 §7.2），服务端未文档化该字段，仅在填写时附带。
+     * 请求体发送 `account`、`password`、`ts` 与 `app_auth_token`，邀请码仅在填写时作为可选字段附带。
      */
     suspend fun register(
         account: String,
@@ -196,14 +169,9 @@ object AhAuth {
     }
 
     /**
-     * 第三方（QQ）登录（文档 §5.9 实测契约）。
+     * 提交第三方（QQ）授权标识完成登录。
      *
-     * QQ 登录没有专用换取端点：客户端把 QQ 侧授权结果直接提交到 `POST /auth/login`，
-     * `account` 为 32 位十六进制标识，`password` 与 `account` 同值（服务端不比对），
-     * 并带 `is_third_party=true`、`nickname`、`avatar_url`。
-     *
-     * 本应用不引入 QQ SDK，所以「取 openid」这一步不在本函数内；调用方需要先拿到
-     * 那 32 位标识（例如从已登录设备的资料里读，或由用户粘贴）。
+     * 直接请求 `POST /auth/login` 并附带 `is_third_party=true`、`nickname` 与 `avatar_url`，`password` 与 32 位十六进制 `account` 保持同值；调用方需预先取得该 32 位标识。
      */
     suspend fun loginThirdParty(account: String, nickname: String, avatarUrl: String): Outcome {
         val id = account.trim().uppercase()
@@ -214,22 +182,15 @@ object AhAuth {
         return request(LOGIN_PATH, body, id, isLogin = true, success = "登录成功")
     }
 
-    /**
-     * QQ 登录的直接入口：授权取 openid 需要 QQ SDK，本应用不引入第三方 SDK。
-     *
-     * 后端契约已实测（[loginThirdParty]），缺的只有「拿到 32 位标识」这一步；
-     * 这里如实说明，不假装可用。
-     *
-     * 注意：登录页目前直接显示「QQ 登录暂未开放」，不渲染本方法的说明文字；
-     * 保留它是因为 [loginThirdParty] 的契约以后接线时还要用。
-     */
+    /** 返回 QQ 登录尚未就绪的错误结果，说明需通过授权获取 32 位账号标识且当前不引入第三方 SDK。 */
     fun qqLoginNotReady(): Outcome = Outcome.Error(
         "QQ 登录需要 QQ SDK 授权取得 32 位账号标识；本应用不引入第三方 SDK。可先用账号 / 邮箱登录，或粘贴会话令牌恢复登录",
     )
 
     /**
-     * 用 `refresh_token` 恢复登录（文档 §6.3 / §8.3）。该端点不校验签名，
-     * 是当前唯一不依赖 `app_auth_token` 的登录态入口。
+     * 使用 `refresh_token` 恢复登录态。
+     *
+     * 该接口不校验请求签名，不依赖 `app_auth_token`。
      */
     suspend fun submitRefreshToken(token: String): Outcome {
         val trimmed = token.trim()
@@ -245,8 +206,11 @@ object AhAuth {
     }
 
     /**
-     * 用已存的 refresh_token 换一对新令牌（文档 §6.3）。成功返回 true。
-     * 响应字段名文档标为待实测，这里同时认顶层与 `data` 两种形态。
+     * 使用本地已存的 `refresh_token` 刷新令牌对。
+     *
+     * 同时兼容顶层与 `data` 嵌套两种响应字段结构。
+     *
+     * @return 刷新成功返回 true
      */
     suspend fun refreshTokens(): Boolean {
         val stored = refreshToken()
@@ -270,10 +234,9 @@ object AhAuth {
     }
 
     /**
-     * 保存真机抓到的 `app_auth_token`（文档 §8.4）。
+     * 持久化保存 `app_auth_token`。
      *
-     * 注意：令牌与 `ts` 绑定且只有 300 秒有效，单独保存旧值不会让后续请求自动
-     * 通过；这是给真机复核用的落盘入口，不改写 [appAuthToken] 的取用时机。
+     * 该令牌与 `ts` 绑定且有效期为 300 秒，仅用于写入本地存储，不改变 [appAuthToken] 的读取时机。
      */
     fun submitAppAuthToken(token: String) {
         if (token.isBlank()) return
@@ -281,8 +244,6 @@ object AhAuth {
     }
 
     fun savedAppAuthToken(): String = kv()?.getString(KEY_APP_AUTH_TOKEN, "") ?: ""
-
-    // ---- 请求体（纯函数，见 AhAuthRequestBodyTest）----
 
     internal fun buildLoginBody(account: String, password: String, ts: String, token: String): String =
         JsonX.buildObject(
@@ -303,7 +264,6 @@ object AhAuth {
         return if (code.isEmpty()) {
             buildLoginBody(account, password, ts, token)
         } else {
-            // 服务端未文档化 invite_code；仅在用户填写时附带，不改变必需字段。
             JsonX.buildObject(
                 "account" to account,
                 "password" to password,
@@ -330,7 +290,7 @@ object AhAuth {
         "app_auth_token" to token,
     ).toString()
 
-    /** 注册账号格式：纯数字或邮箱（文档 §5.4 第 5 步）。 */
+    /** 判断账号字符串是否符合纯数字或邮箱格式。 */
     internal fun isNumericOrEmail(value: String): Boolean {
         if (value.isEmpty()) return false
         if (value.all { it.isDigit() }) return true
@@ -341,13 +301,14 @@ object AhAuth {
             !domain.startsWith('.') && !domain.endsWith('.')
     }
 
-    /** QQ 登录的账号标识：32 位十六进制（文档 §5.9 实测为 32 位大写十六进制）。 */
+    /** 判断字符串是否为合法的 32 位大写十六进制第三方账号标识。 */
     internal fun isThirdPartyAccount(value: String): Boolean =
         value.length == 32 && value.all { it.isDigit() || it in 'A'..'F' }
 
     /**
-     * 服务端错误 → 可读中文（文档 §5.5 的错误表）。
-     * @param isLogin 只用于兜底前缀（登录失败 / 注册失败）。
+     * 将服务端错误状态码与原始消息转换为可读的中文提示。
+     *
+     * @param isLogin 为 true 时兜底前缀为登录失败，否则为注册失败
      */
     internal fun friendlyError(status: Int, rawMessage: String, isLogin: Boolean): String {
         val msg = rawMessage.trim()
@@ -375,8 +336,6 @@ object AhAuth {
         }
     }
 
-    // ---- 内部实现 ----
-
     private suspend fun request(
         path: String,
         body: String,
@@ -387,14 +346,11 @@ object AhAuth {
         val reply = try {
             post(path, body)
         } catch (_: Exception) {
-            // 传输层异常（DNS / 超时 / 明文策略）由平台 actual 抛到这里；
-            // 不把异常原文塞进 UI，也不让登录按钮卡在 busy。
             return Outcome.Error("网络异常，请检查网络后重试")
         }
         if (reply.status == 0) return Outcome.Error("网络异常，请检查网络后重试")
 
         val json = JsonX.parseObject(reply.body)
-        // 响应带 code 且不是 0/200，按业务失败处理；没有 code 字段则只认 HTTP 2xx。
         val hasCode = json?.containsKey("code") == true
         val code = JsonX.int(json, "code")
         val logicalOk = reply.status in 200..299 && (!hasCode || code == 0 || code == 200)
@@ -413,7 +369,6 @@ object AhAuth {
         store?.putString(KEY_ACCOUNT, account, sync = true)
         store?.putString(KEY_SESSION_RAW, reply.body.take(4096), sync = true)
         storeExpires(json)
-        // 用户资料能从响应里直接拿到就用，拿不到再拉一次 GET /user（文档 §5.6）。
         val inlineUser = pickUser(json)
         val profile = inlineUser ?: fetchProfileObject(token)
         if (profile != null) store?.putString(KEY_USER_JSON, slimUser(profile), sync = true)
@@ -519,10 +474,6 @@ object AhAuth {
 
     private fun nowSec(): Long = Clock.nowMs() / 1000L
 
-    /**
-     * 签名令牌来源：真机抓到的值由 [submitAppAuthToken] 落盘；未配置时返回空串。
-     * 空串不是「假令牌」，它让调用方在本地就给出可操作提示，不发注定 422 的请求。
-     * 抓到密钥后按文档补 `signAppAuthToken(ts)`，只需替换这里的取用逻辑。
-     */
+    /** 读取本地保存的 `app_auth_token`，未配置时返回空串以便调用方在本地提前提示。 */
     private fun appAuthToken(): String = kv()?.getString(KEY_APP_AUTH_TOKEN, "") ?: ""
 }

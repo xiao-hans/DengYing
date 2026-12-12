@@ -1,21 +1,9 @@
 package com.dengying.player.domain.store
 
 /**
- * 观看记录淘汰策略（FR-504）—— 纯函数，不依赖 Android
+ * 观看记录的分组容量裁剪规则。
  *
- * 问题：原实现按「全局最近」整体淘汰（超容量即丢队尾）。
- * 长剧连看会以**集**为单位刷屏队列，把低频但仍在看的旧片唯一一条记录挤出容量，
- * 该片从此失去续播定位——用户回来「继续观看」找不到那部剧。
- *
- * 规则（可断言）：
- *
- * 1. **分组不变式**：每个 `(vod_id, source)` 分组至少保留其 `updateTime` 最新的一条。
- *    该片的续播定位永不因容量丢失。
- * 2. **淘汰顺序**：超容量时先淘汰「各组中非最新的记录里 `updateTime` 最旧者」；
- *    若各组只剩最新一条仍超容量，则按各组最新记录的 `updateTime` 从最旧**整组**淘汰。
- * 3. 容量与既有语义不变；本对象只决定「保留哪些记录」，不看内容。
- *
- * 淘汰顺序确定（同 `updateTime` 时按键值稳定排序），故可写确定性用例。
+ * 超限时优先淘汰各 `(vod_id, source)` 分组内非最新的最旧记录，确保每组至少保留最新一条续播定位；若仅剩各组最新记录仍超限，则按各组最新 `updateTime` 从最旧起整组淘汰（同时间戳按键值稳定排序）。
  */
 object LedgerPrune {
 
@@ -49,11 +37,11 @@ object LedgerPrune {
     }
 
     /**
-     * 按 FR-504 规则裁剪到容量上限。
+     * 按分组淘汰规则将观看记录裁剪至指定容量上限。
      *
-     * @param list 记录列表（调用方通常已把最新一条放在队首）
+     * @param list 观看记录列表
      * @param max 容量上限
-     * @return 新列表，按 `updateTime` 降序（最新在前），不修改入参
+     * @return 按 `updateTime` 降序排列的新列表（不修改入参）
      */
     fun <T : Entry> pruneLedger(list: List<T>, max: Int): List<T> {
         if (max <= 0) return emptyList()
@@ -62,13 +50,11 @@ object LedgerPrune {
             return list.sortedWith(byRecencyDesc)
         }
 
-        // 按分组聚合，组内最新在前
         val groups = LinkedHashMap<String, MutableList<T>>()
         for (e in list) {
             groups.getOrPut(groupKeyOf(e)) { ArrayList() }.add(e)
         }
 
-        // 规则 1：每组最新一条必留；其余进候选淘汰池
         val mustKeep = ArrayList<T>(groups.size)
         val spill = ArrayList<T>()
         for ((_, arr) in groups) {
@@ -80,15 +66,12 @@ object LedgerPrune {
         val roomForSpill = max - mustKeep.size
 
         if (roomForSpill < 0) {
-            // 规则 2 后半：分组数本身已超容量，按各组最新记录的 updateTime 从最旧整组淘汰。
-            // 被淘汰整组的续播定位无法保全——这是容量硬约束下的必然损失，属已知行为。
             mustKeep.sortWith(byOldestFirst)
             val survivors = mustKeep.subList(mustKeep.size - max, mustKeep.size).toMutableList()
             survivors.sortWith(byRecencyDesc)
             return survivors
         }
 
-        // 规则 2 前半：从非最新记录里淘汰最旧者，保留最近的 `roomForSpill` 条
         spill.sortWith(byOldestFirst)
         val keptSpill: List<T> =
             if (roomForSpill == 0) emptyList()

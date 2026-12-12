@@ -5,15 +5,9 @@ import platform.Foundation.NSProcessInfo
 import platform.Foundation.timeIntervalSince1970
 
 /**
- * [Clock] 的 iOS 实现（KMP P5-1）
+ * [Clock] 的 iOS 实现。
  *
- * - `nowMs` 走 `NSDate`（墙钟，与 JVM 的 `System.currentTimeMillis()` 同义）。
- * - `elapsedMs` 走 `NSProcessInfo.systemUptime`（**单调递增**，与 JVM 的
- *   `System.nanoTime()` 同义）。两者都只用于算差值，原点不同无影响。
- *
- * 【为什么不都用一个源】墙钟会被系统时间调整与 NTP 校正推动，
- * 拿它算耗时可能得到负数；反之 uptime 不能用于「记录某事件发生的时刻」。
- * 两个方法各有语义，调用方按需选（见 [Clock] Kdoc）。
+ * `nowMs` 基于 `NSDate` 提供受系统校时影响的墙钟时间；`elapsedMs` 基于 `NSProcessInfo.systemUptime` 提供单调递增时钟，仅用于计算时间差。
  */
 actual object Clock {
 

@@ -6,13 +6,9 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 
 /**
- * 液态玻璃光学 token —— 配合 `com.kyant.backdrop`（Kyant0/AndroidLiquidGlass 2.0.2）使用。
+ * 液态玻璃光学 Token 集合，配合 `com.kyant.backdrop` 分层材质使用。
  *
- * 严格遵循 Apple HIG Liquid Glass 分层口径：
- * - [regularSurface]：常规悬浮功能层（顶栏、搜索栏、Dock 底座、按钮、分段器）
- * - [thickSurface]：大段文字浮层（弹窗、选集抽屉、投屏面板），高可读性
- * - [clearSurface]：媒体/视频上方悬浮控件（对齐 HIG 35% 暗霜层，深浅统一）
- * - [fill] / [border]：静态内容卡片与轻量胶囊（保留历史属性名平滑兼容，彻底移除旧版黑框与深色刺眼白底 Bug）
+ * [regularSurface] 用于顶栏、搜索栏与 Dock 等常规悬浮层，[thickSurface] 用于弹窗与抽屉等高可读性大段文本浮层，[clearSurface] 用于视频上方 35% 暗霜控件，[fill] 与 [border] 用于静态卡片与轻量胶囊。
  */
 @Immutable
 data class GlassScheme(
@@ -32,13 +28,13 @@ data class GlassScheme(
     val dialogDim: Color,
     /** 静态内容卡/兼容层底色（浅色纯白、深色黑曜抬升面） */
     val fill: Color,
-    /** 强可读玻璃面板底色（修复旧版深色 0xC7FFFFFF 刺眼白底缺陷） */
+    /** 高可读性玻璃面板底色。 */
     val fillStrong: Color,
     /** 视频上方暗玻璃底色（深浅同值） */
     val darkFill: Color,
     /** 液态采样叠色别名（等价 [regularSurface]） */
     val liquidTint: Color,
-    /** 极细光学边线（告别旧版 43% 脏黑描边） */
+    /** 玻璃表面的极细光学描边颜色。 */
     val border: Color,
     /** 主动作按钮强调底色（琥珀灯影） */
     val actionFill: Color,

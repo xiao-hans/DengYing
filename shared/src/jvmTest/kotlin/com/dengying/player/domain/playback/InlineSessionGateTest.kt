@@ -5,11 +5,9 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /**
- * 内嵌位的历史写入 / 续播恢复门禁（[InlineSessionGate]）。
+ * 验证内嵌播放位历史写入与续播恢复门禁（[InlineSessionGate]）的会话归属判定。
  *
- * 回归的问题形态：单会话架构下引擎与监听器是进程级单例，详情页在全屏播放页之下
- * 仍然收 `onPlaying/onPaused`。没有这道门禁时会写出「详情页集号 + 播放页进度」的历史，
- * 并把播放页已经推进的位置 seek 回详情页记的旧位置。
+ * 防止全屏播放期间底层详情页误收进程级播放器回调而覆盖历史集号或回退播放进度。
  */
 class InlineSessionGateTest {
 

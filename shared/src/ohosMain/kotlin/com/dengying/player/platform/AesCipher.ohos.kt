@@ -33,24 +33,9 @@ import platform.CryptoArchitectureKit.CryptoSymKeyApi.OH_CryptoSymKeyGenerator_D
 import platform.CryptoArchitectureKit.CryptoSymKeyApi.OH_CryptoSymKey_Destroy
 
 /**
- * [AesCipher] 的 OHOS 实现
+ * [AesCipher] 的 OHOS 实现，基于 `CryptoArchitectureKit` 的 `OH_CryptoSymCipher` 完成对称加解密。
  *
- * 【选型：CryptoArchitectureKit 的 OH_CryptoSymCipher（cinterop 真实现，已实测编通）】
- *
- * ## 与 JVM actual 的逐条对齐
- * - **密钥截断**：JVM 用 `SecretKeySpec` 取前 `bits/8` 字节（协议要求，非容错）。
- *   这里在 [prepKey] 里同样 `copyOf(need)`，行为一致。
- * - **密钥不足**：JVM `require` 抛 `IllegalArgumentException`。OHOS 侧同样抛
- *   `IllegalArgumentException`（见 [prepKey]），不用平台返回码静默降级——
- *   静默降级会让「协议配错密钥长度」变成「拿到错误密文」，排查成本高得多。
- * - **填充**：JVM 写 `PKCS5Padding`；OHOS 的算法串写 `PKCS7`。**这不是差异**——
- *   AES 块长 16 字节下 PKCS5 与 PKCS7 等价（JVM 的 `PKCS5Padding` 在 16 字节块上
- *   实为 PKCS7）。commonMain 的 Kdoc 已写明这个等价关系。
- * - **算法名**：OHOS 用 `"AES128|CBC|PKCS7"` 这种组合串，keyBits 决定选 128/256。
- *
- * ## 失败口径
- * 任一步失败返回空数组（不抛）。这与 JVM 侧「初始化失败抛异常」不同，但调用点
- * （`JuzhiAdapter` / `GuapiAdapter`）拿到空数组后同样会走到「源不可用」分支。
+ * 通过 [prepKey] 校验密钥长度不足时抛出 `IllegalArgumentException` 并按需截断，`PKCS7` 填充与 AES 16 字节块下的 `PKCS5Padding` 等价；加解密步骤失败时返回空数组。
  */
 @OptIn(ExperimentalForeignApi::class)
 actual object AesCipher {

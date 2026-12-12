@@ -3,40 +3,20 @@ package com.dengying.player.playback.cast
 import com.dengying.player.domain.playback.CastUtil
 
 /**
- * 投屏通道的跨平台契约（FR-418..423）。
+ * 跨平台投屏通道契约，用于驱动设备发现、媒体下发与远端播放控制。
  *
- * ## 为什么是 interface 而不是 expect/actual
- *
- * 与 [com.dengying.player.player.PlayerEngineHost] 同理由：这是**装配关系**，
- * 不是「同一件事在各平台有不同实现」的平台服务。Android 用 GMS Cast 框架，
- * 其余平台目前没有投屏通道，注入空实现即可；差异只在「谁来注入」，
- * 由 `:app` 的 `UiDeps` 满足，方向保持 `:app → :ui → :shared`。
- *
- * ## 为什么放进 commonMain
- *
- * `PlayerViewModel`（`:ui/commonMain`）需要驱动发现设备、下发媒体、断开回落，
- * 但不允许认识 `android.content.Context` / GMS 类型。故这里只放**窄口子**：
- * 设备列表用字符串 id + 名称，媒体只传 [CastMedia]，状态只出 [CastEvent]。
- * 平台实现细节（CastContext / SessionManager / RemoteMediaClient）一律留在 `:app`。
- *
- * 契约里所有方法都允许在 JVM 单测里被 fake 替换，不依赖 Android 运行时。
+ * 定义在 `commonMain` 以便上层不依赖平台类型，无投屏能力的平台可注入空实现，所有方法均可在单测中替换为测试替身。
  */
 interface CastController {
 
-    /**
-     * 当前是否具备投屏能力（框架可用、登记完备）。
-     *
-     * 只表达「有没有通道」，不表达「此刻有没有发现设备」——设备列表由
-     * [startDiscovery] 的 `onDevices` 单独给。没有设备时 UI 显示「正在搜索设备…」，
-     * 而不是把入口整个抹掉。
-     */
+    /** 返回当前平台是否具备可用的投屏通道能力（仅表示通道可用性，不代表当前已发现设备；设备列表由 [startDiscovery] 回调提供）。 */
     fun isAvailable(): Boolean
 
     /**
-     * 开始发现设备。
+     * 开始发现可投屏设备。
      *
-     * @param onDevices 设备列表回调（可能在任意线程触发，由 ViewModel 切回状态写入）
-     * @param onState 连接/断开/失败事件回调
+     * @param onDevices 设备列表更新回调（可能在任意线程触发，调用方需自行切换线程更新状态）
+     * @param onState 投屏会话连接、断开或失败事件回调
      */
     fun startDiscovery(onDevices: (List<CastDevice>) -> Unit, onState: (CastEvent) -> Unit)
 
@@ -44,30 +24,21 @@ interface CastController {
     fun stopDiscovery()
 
     /**
-     * 选中设备并建立会话。
+     * 选中目标设备并建立投屏会话。
      *
-     * @param sessionToken 本次会话的令牌，由合并层（`CompositeCastController`）生成。
-     *   通道必须把它原样带进后续每一个 [CastEvent]：握手期的「重新搜索 / 换设备」
-     *   会让旧会话的迟到事件与新会话同时存在，只靠通道名无法区分，会误清新会话。
-     * @return false 表示当前无该设备或无法发起连接（调用方据此分流「设备不可达」）。
+     * @param sessionToken 本次会话令牌，实现方须将其原样透传至后续所有 [CastEvent]，用于区分并发或切设备时的旧会话事件
+     * @return 若设备不存在或无法发起连接则返回 false
      */
     fun selectDevice(deviceId: String, sessionToken: String = ""): Boolean
 
     /**
-     * 放弃「尚未完成握手」的会话：取消在途下发，并对已经接管的接收端补一条 Stop。
+     * 中止尚未完成握手的投屏会话，取消在途下发并向已接管的接收端发送停止指令。
      *
-     * 与 [endSession] 的区别是**不发事件**：调用方（ViewModel）在重新搜索 / 换设备时
-     * 自己掌握状态，不需要再走一次「断开 → 回落本机」的流程。
+     * 与 [endSession] 不同，本方法不触发断连回调事件，适用于重新搜索或切换设备时由调用方直接接管状态。
      */
     fun abortPendingSession() = Unit
 
-    /**
-     * 只解绑回调，不销毁通道资源。
-     *
-     * 页面销毁时调用：控制器是进程级单例（`DengYingApp` 里 `by lazy`），
-     * 若在页面销毁时 [release] 掉执行器，下次进播放页再点投屏就会对着已关闭的
-     * 线程池 `submit`，直接抛 `RejectedExecutionException`。
-     */
+    /** 仅解绑发现与状态回调而不销毁底层通道资源（如进程级单例持有的线程池），供页面销毁时调用。 */
     fun detach() {
         stopDiscovery()
     }
@@ -80,14 +51,9 @@ interface CastController {
     fun load(media: CastMedia): Boolean
 
     /**
-     * 暂停远端播放。
+     * 暂停远端接收端播放；投屏期间控制指令应路由至远端而非本地引擎。
      *
-     * 【为什么要有这三个方法】投屏期间本机引擎是暂停的，界面上的播放/暂停、
-     * 拖动进度条都还在。若把这些操作照旧打到本机引擎，结果是「电视在播、手机也在播」
-     * （两端同时出声），或者进度条拖动只改了本机、电视毫无反应。三个薄转发让
-     * 控件在投屏态下仍然可用，且只作用于正在播的那一端。
-     *
-     * @return false 表示这一路通道没有实现远端控制，调用方应把控件禁用
+     * @return 若当前通道不支持远端播放控制则返回 false，调用方可据此禁用对应控件
      */
     fun pause(): Boolean = false
 
@@ -97,12 +63,7 @@ interface CastController {
     /** 把远端播放位置跳到 [positionMs]。语义见 [pause]。 */
     fun seekTo(positionMs: Long): Boolean = false
 
-    /**
-     * 断开当前会话并回落到本机播放。
-     *
-     * 断开后本机播放器必须继续从当前进度起播——这条语义由
-     * `PlayerViewModel.onCastDisconnected()` 完成，本方法只负责结束远端会话。
-     */
+    /** 结束当前远端投屏会话，由上层协调回落并续接本机播放。 */
     fun endSession()
 
     /** 释放资源（注销 SessionManagerListener 等）。与 [stopDiscovery] 成对。 */
@@ -112,12 +73,7 @@ interface CastController {
 /** 一台可投设备。只暴露选择与显示所需的最小信息。 */
 data class CastDevice(val id: String, val name: String)
 
-/**
- * 待下发的媒体。
- *
- * 接收端自己拉流，不经过本应用的请求头注入链路；因此 [CastUtil] 判定为
- * 「需要专属请求头」的源会在 UI 层被禁用，根本不会走到这里。
- */
+/** 待下发至远端接收端的媒体信息；因接收端直接拉流而不经过本地请求头注入链路，需专属请求头的媒体应在调用前过滤。 */
 data class CastMedia(
     val url: String,
     val title: String,
@@ -138,13 +94,10 @@ sealed interface CastEvent {
     data class Connected(val sessionId: String = "") : CastEvent
 
     /**
-     * 媒体已被接收端接受（进入远端播放阶段）。
+     * 表示媒体已被接收端接受并进入远端播放阶段。
      *
-     * @param sessionId 会话令牌
-     * @param remoteStartMs 远端**实际**起播位置：`-1` 表示未知（沿用本机位置），
-     *   `0` 表示远端从头开始（`Seek` 被拒绝或被忽略时就是这种）。
-     *   续播点必须按这个值建基准，否则「本机以为在 12:00、电视其实在 0:00」，
-     *   断开后会把用户续到一个没看过的位置。
+     * @param sessionId 对应的会话令牌
+     * @param remoteStartMs 远端实际起播位置（毫秒）；`-1` 表示未知并沿用本机进度，`0` 表示从头起播，上层应据此校准续播基准
      */
     data class HandoffStarted(
         val sessionId: String = "",
@@ -178,13 +131,7 @@ enum class DisconnectCause {
 /** 引用纯判定，避免契约层重复定义分类口径。 */
 typealias CastFailureKind = CastUtil.FailureKind
 
-/**
- * 无投屏通道时的空实现（JVM 单测、iOS / 鸿蒙壳）。
- *
- * 「空实现」在这里是合法的**装配缺省**，不是伪造的投屏功能：
- * `isAvailable()` 恒 false，UI 层据此把入口置为不可用并给出理由；
- * Android 壳永远注入真的 [CastController] 实现，不会落到这个对象。
- */
+/** 无投屏通道时的默认空实现（用于未接入投屏能力的平台与单测）；[isAvailable] 恒返回 false。 */
 object NoopCastController : CastController {
     override fun isAvailable(): Boolean = false
     override fun startDiscovery(onDevices: (List<CastDevice>) -> Unit, onState: (CastEvent) -> Unit) {}

@@ -28,10 +28,9 @@ import platform.posix.remove
 import platform.posix.write
 
 /**
- * 鸿蒙下载存储：ArkTS 壳把 `filesDir` 传给 `dengy_app_init`，这里拼出
- * `<filesDir>/downloads`。文件能力使用 POSIX，与 `FileKeyValueStore` 同一条通路。
+ * 鸿蒙下载目录存储实现，基于 `dengy_app_init` 传入的 `filesDir` 拼接 `<filesDir>/downloads` 路径。
  *
- * 真机写入与播放尚未验证；该实现不改变现有播放/网络链路。
+ * 底层通过 POSIX 文件接口进行读写，不改变现有播放与网络链路。
  */
 @OptIn(ExperimentalForeignApi::class)
 actual object DownloadStorage {
@@ -106,7 +105,6 @@ actual object DownloadStorage {
         return writeAll(path, bytes)
     }
 
-
     actual fun appendBytes(relPath: String, bytes: ByteArray): Boolean {
         val path = pathOf(relPath) ?: return false
         val parent = path.substringBeforeLast('/', "")
@@ -146,7 +144,6 @@ actual object DownloadStorage {
         val parent = dst.substringBeforeLast('/', "")
         if (parent.isNotEmpty()) ensureDir(parent)
         if (exists(to)) remove(dst)
-        // OHOS C 库无 rename 绑定时退回 拷贝+删除
         val inFd = open(src, O_RDONLY)
         if (inFd < 0) return@memScoped false
         val outFd = open(dst, O_CREAT or O_WRONLY or O_TRUNC, 420.convert<UInt>())
@@ -209,7 +206,6 @@ actual object DownloadStorage {
                 if (name == "." || name == "..") continue
                 val child = "$path/$name"
                 if (!deleteTree(child.substringAfter("$root/", ""))) {
-                    // 目录删不掉时按文件再试一次
                     remove(child)
                 }
             }
@@ -241,4 +237,3 @@ actual object DownloadStorage {
         return "file://$path"
     }
 }
-

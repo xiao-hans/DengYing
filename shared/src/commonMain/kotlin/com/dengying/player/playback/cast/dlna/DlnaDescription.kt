@@ -1,42 +1,19 @@
 package com.dengying.player.playback.cast.dlna
 
 /**
- * 设备描述（Device Description）解析 —— 从 SSDP 给的 LOCATION 里挖出两样东西：
- * 电视的显示名，以及 AVTransport 服务的控制地址。
+ * UPnP/DLNA 设备描述 XML 解析器，用于从设备描述中提取显示名称及 `AVTransport` 服务控制地址。
  *
- * ## 为什么不用现成解析器
- *
- * `commonMain` 不能出现 `javax.xml` / `org.w3c`（Kotlin/Native 没有），而设备描述
- * 的结构在 UPnP 里是固定的 `<device><friendlyName>` +
- * `<serviceList><service><serviceType><controlURL>`。为这点结构引一个 XML 库
- * 或写 expect/actual，成本远大于收益。故这里用「按本地名取标签」的最小实现，
- * 并且在 `commonTest` 里用真实厂商的报文片段覆盖命名空间前缀、单双引号、
- * 相对 controlURL 这几种变体。
- *
- * ## 为什么要校验 AVTransport
- *
- * 只应答 `MediaRenderer` 不等于能投 —— 有的音箱/相框只带 RenderingControl，
- * 没有 AVTransport。抓到描述后必须确认 AVTransport 的控制地址存在，否则
- * 用户选中后必然在 `SetAVTransportURI` 阶段失败。
+ * 在跨平台层按标签本地名轻量解析，不依赖 JVM XML 库，并强制校验 `AVTransport` 控制地址存在以过滤不支持投屏的渲染器。
  */
 object DlnaDescription {
 
-    /**
-     * 一台可投设备的关键信息。
-     *
-     * [controlUrl] 必须是**绝对**地址：接收端给的多半是相对路径（`/AVTransport/control`），
-     * 拼错的后果是 SOAP 请求发到本机而不是电视，表现为「点了没反应」。
-     */
+    /** 解析后的可投屏 DLNA 设备信息；其中的 [controlUrl] 须为已解析的绝对控制地址。 */
     data class Device(
         val friendlyName: String,
         val modelName: String,
         val controlUrl: String,
         /**
-         * 设备自报的 AVTransport 服务类型，例如 `urn:schemas-upnp-org:service:AVTransport:2`。
-         *
-         * 【为什么必须原样留着】`SOAPACTION` 头里的服务类型要和设备描述逐字一致。
-         * 恒用 `:1` 时，只声明 `:2` 的设备（部分索尼/松下机型）会回
-         * `UPnPError 401 Invalid Action`，表现为「设备能搜到、点了投不上去」。
+         * 设备声明的 `AVTransport` 服务类型（如 `urn:schemas-upnp-org:service:AVTransport:2`）；后续 `SOAPACTION` 请求头须原样使用该值而非硬编码版本。
          */
         val serviceType: String,
     )
@@ -52,12 +29,11 @@ object DlnaDescription {
     )
 
     /**
-     * 解析设备描述。
+     * 解析 DLNA 设备描述 XML。
      *
-     * @param xml LOCATION 返回的 XML 原文
-     * @param location 该 XML 的地址，相对 controlURL 以它为基准
-     * @return 缺 friendlyName 或缺 AVTransport 控制地址时返回 null —— 宁可不出现在
-     *         设备列表里，也不要给用户一个必然失败的入口
+     * @param xml 设备 `LOCATION` 返回的 XML 原文
+     * @param location 设备描述文档地址，用作相对 `controlURL` 的解析基准
+     * @return 缺少 `friendlyName` 或有效 `AVTransport` 控制地址时返回 null
      */
     fun parse(xml: String, location: String): Device? {
         val name = text(xml, "friendlyName")?.takeIf { it.isNotBlank() } ?: return null
@@ -71,13 +47,7 @@ object DlnaDescription {
         )
     }
 
-    /**
-     * 取出 AVTransport 的控制地址与**它自己的服务类型**。
-     *
-     * 必须「同一个 service 块内」同时匹配 serviceType 与 controlURL：设备描述里
-     * 常有多个服务（ConnectionManager / RenderingControl / AVTransport），
-     * 跨块取值会拼出一个不存在的地址，服务版本号也会张冠李戴。
-     */
+    /** 在设备描述 XML 中查找 `AVTransport` 服务，在同一 `<service>` 块内同时提取服务类型与控制地址，避免与其他服务混用。 */
     fun findAvTransportService(xml: String, location: String): AvTransportService? {
         for (match in SERVICE_BLOCK.findAll(xml)) {
             val block = match.groupValues[1]
@@ -86,7 +56,6 @@ object DlnaDescription {
             val raw = text(block, "controlURL")?.takeIf { it.isNotBlank() } ?: continue
             return AvTransportService(
                 controlUrl = resolveUrl(location, raw),
-                // 少数老设备的 serviceType 不带 urn 前缀，这种报文按通用口径兜底。
                 serviceType = type.takeIf { it.startsWith("urn:", ignoreCase = true) }
                     ?: DlnaSoap.AV_TRANSPORT_SERVICE,
             )
@@ -108,15 +77,7 @@ object DlnaDescription {
         return unescape(raw.trim())
     }
 
-    /**
-     * 把接收端给的相对地址解析成绝对地址（RFC 3986 的够用子集）。
-     *
-     * 覆盖 4 种实际会遇到的形态：
-     *  - 绝对：`http://192.168.1.5:8080/x` 直接用；
-     *  - 协议相对：`//192.168.1.5/x` 补协议；
-     *  - 根相对：`/AVTransport/control` 补协议+主机；
-     *  - 路径相对：`AVTransport/control` 以 LOCATION 所在目录为基准。
-     */
+    /** 基于基准 URL 将设备描述中的控制路径解析为绝对 URL，支持绝对地址、协议相对、根相对与路径相对四种形式。 */
     fun resolveUrl(base: String, ref: String): String {
         val r = ref.trim()
         if (r.isEmpty()) return base
@@ -196,13 +157,7 @@ object DlnaDescription {
         }
     }
 
-    /**
-     * 数字实体转字符。
-     *
-     * 【为什么要处理辅助平面】`&#x1F600;` 这类超过 U+FFFF 的码点不能直接
-     * `toChar()`——那会被截成半个代理项，拼出来的片名是乱码。
-     * 必须按 UTF-16 规则拆成高低代理两个 char。
-     */
+    /** 将 Unicode 码点转换为字符串；对超过 `U+FFFF` 的辅助平面码点按 UTF-16 规则拆分为高低代理对。 */
     private fun codePointToString(code: Int): String? {
         if (code !in 0..0x10FFFF) return null
         if (code <= 0xFFFF) return code.toChar().toString()

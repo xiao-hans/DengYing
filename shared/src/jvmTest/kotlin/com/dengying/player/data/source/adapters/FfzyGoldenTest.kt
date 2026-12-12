@@ -9,21 +9,9 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
- * 非凡资源（key `hulu_ffzy`）解析层守卫 —— 2026-11-21 复核后的金样本
+ * 非凡资源（`hulu_ffzy`）CMS 解析层的金样本测试。
  *
- * 样本见 `shared/src/jvmTest/resources/golden/`（`_meta.json` 登记字节数）：
- * `ffzy_catlist` = `ac=list&pg=1`、`ffzy_detail100474` = `ac=detail&ids=100474`、
- * `ffzy_search_qyn` = `ac=detail&wd=庆余年`，均为 api.ffzyapi.com 的真实响应。
- *
- * 本测试钉住换源依据：
- *
- * 1. **标准 CMS 三端点可用**——total=99215 / pagecount=4961 / 31 分类；
- * 2. **播放串是 https 分享页或直连 m3u8，不再是加密 token**——这就是
- *    旧源 `playGap` 被删除、`direct` 改 false 的依据；
- * 3. **搜索走默认 `ac=detail&wd=`**——`searchUrl` 必须为空，不能再打旧
- *    `search/index` 非标端点。
- *
- * 旧的 token 形态回归留在 `Ap2233GoldenTest`（样本是改源前的响应）。
+ * 校验 `ffzy_catlist`、`ffzy_detail100474`、`ffzy_search_qyn` 三端点的响应结构、直连/分享页播放串格式以及默认 `ac=detail&wd=` 搜索配置。
  */
 class FfzyGoldenTest {
 
@@ -31,8 +19,6 @@ class FfzyGoldenTest {
 
     /** Kotlin 字符串里 `$` 是模板起始符，紧跟中文还是合法标识符——故用常量拼接 */
     private val D = "$"
-
-    // ---------------- 源配置 ----------------
 
     @Test
     fun source_config_points_at_ffzy_standard_cms() {
@@ -44,8 +30,6 @@ class FfzyGoldenTest {
         assertTrue(src.caps.search && src.caps.detail, "搜索与详情可用")
         assertTrue(!src.caps.home, "首页推荐位仍归蓝光4k，本源只做换源来源")
     }
-
-    // ---------------- 分类表（ac=list） ----------------
 
     @Test
     fun catlist_classes_count_and_top_level() {
@@ -67,12 +51,7 @@ class FfzyGoldenTest {
         )
     }
 
-    /**
-     * 叶子分类与顶层分类的父子关系（换源/分类页可用的守卫）。
-     *
-     * 2026-11-21 复盘：首页 rail 已回到蓝光4k 的顶层 `t=1..4`，不再用叶子 id；
-     * 但叶子分类仍是详情页换源与分类浏览的落点，这里钉住父级表，防止对面改表静默跑偏。
-     */
+    /** 验证叶子分类 ID 与顶层分类的父子映射关系，保障详情页换源与分类浏览稳定。 */
     @Test
     fun catlist_leaf_ids_still_map_to_top_level_parents() {
         val classes = CmsParser.classes(Golden.text("ffzy_catlist"))
@@ -100,8 +79,6 @@ class FfzyGoldenTest {
         assertNull(r.err)
     }
 
-    // ---------------- 详情（ac=detail&ids=） ----------------
-
     @Test
     fun detail_fields_and_two_lines() {
         val item = CmsParser.detail(Golden.text("ffzy_detail100474"), src, 100474L)
@@ -111,7 +88,6 @@ class FfzyGoldenTest {
         assertEquals("2026", item.vod_year)
         assertTrue(item.vod_pic?.startsWith("https://") == true, "封面走 https")
         assertEquals("hulu_ffzy", item._source)
-        // 两条线路：feifan（分享页）$$$ ffm3u8（直连），各 6 集
         val lines = item.vod_play_url!!.split("$D$D$D")
         assertEquals(2, lines.size, "两行播放链")
         assertEquals(6, lines[0].split("#").size)
@@ -150,8 +126,6 @@ class FfzyGoldenTest {
         assertTrue(!url.contains("NBY-"), "不再下发 NBY 密文")
         assertTrue(!url.contains("http://"), "全样本无明文 HTTP")
     }
-
-    // ---------------- 搜索（ac=detail&wd=） ----------------
 
     @Test
     fun search_returns_same_title_variants() {

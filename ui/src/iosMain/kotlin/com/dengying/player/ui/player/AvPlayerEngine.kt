@@ -39,43 +39,9 @@ import platform.Foundation.NSURL
 import platform.darwin.NSEC_PER_SEC
 
 /**
- * iOS 的 [PlayerEngine] 真实现（AVPlayer）。
+ * 基于 [AVPlayer] 的 iOS 端 [PlayerEngine] 实现，在主线程单线程运行并通过 250ms 周期观察者同步状态与进度。
  *
- * ## 与 Android 侧的对应关系
- *
- * | Android（Media3） | iOS（AVFoundation） |
- * |---|---|
- * | `ExoPlayer` | [AVPlayer] |
- * | `HlsMediaSource` / `ProgressiveMediaSource` 按内容选 | AVPlayer 自己按 URL 推断，**不需要**选 |
- * | `Player.Listener` | 周期时间观察者 + 状态比对（见下） |
- * | `MediaCodecVideoRenderer` 出画面 | [AVPlayerLayer] 出画面，由 `VideoSurface` 承载 |
- * | `setPlaybackSpeed` | `AVPlayer.rate`（与播放/暂停共用一个字段） |
- *
- * ## 为什么状态用「周期观察者 + 比对」而不是 KVO
- *
- * AVFoundation 的标准做法是 KVO `AVPlayerItem.status` / `playbackBufferEmpty`。
- * 在 Kotlin/Native 上做 KVO 需要在 `observeValueForKeyPath` 里区分 keyPath 字符串、
- * 自己维护 context 指针，且**观察者必须在 `release()` 里成对注销**，漏一个就是
- * 崩溃级缺陷。而本引擎本来就要装周期时间观察者（进度条要有数），间隔 250ms，
- * 与播放状态迁移的时间尺度相比足够细。故让同一个观察者顺带比对状态并派发回调 ——
- * 少一套生命周期，就少一类缺陷。
- *
- * 代价：`onReady` / `onError` 最迟有 250ms 延迟。两者都是「一次性、用户感知不到
- * 250ms」的事件，可以接受。
- *
- * ## 契约照守（commonMain `PlayerEngine`）
- *
- * 1. 所有方法都在**主线程**被调用，实现内部不切线程：本类全程单线程模型，无锁、
- *    无自己的队列。周期观察者的 `queue = null` 即「主队列」。
- * 2. `currentPosition` / `duration` / `isPlaying` 是属性读取，随时可读。
- * 3. `viewHandle()` 返回 [AVPlayerLayer]，调用方据此挂到 `UIView.layer`。
- *
- * ## 已知能力降级（`docs/09` §3 记录在案，非本文件决定）
- *
- * **不注入自定义 HTTP 头**：`setMedia` 收了 `headersJson`，但 AVPlayer 的公开 API
- * 没有请求头入口（能用的 `AVURLAssetHTTPHeaderFieldsKey` 是私有键）。
- * `docs/09-KMP多平台迁移方案.md` 已就「headers 相关源在 iOS 侧降级」记录在案，故这里
- * 不擅自改用私有键 —— 那是产品/架构决策，属 `docs/11-Mac待办清单.md` 的 M-15 项。
+ * `viewHandle()` 返回用于渲染的 [AVPlayerLayer]；受平台公开 API 限制，`setMedia` 暂不注入自定义 HTTP 请求头。
  */
 @OptIn(ExperimentalForeignApi::class)
 class AvPlayerEngine : PlayerEngine {
@@ -120,8 +86,6 @@ class AvPlayerEngine : PlayerEngine {
         }
     }
 
-    // ------------------------------------------------------------------ 媒体
-
     override fun setMedia(url: String, headersJson: String, startPositionMs: Long) {
         val nsUrl = NSURL.URLWithString(url)
         if (nsUrl == null) {
@@ -131,7 +95,6 @@ class AvPlayerEngine : PlayerEngine {
             }
             return
         }
-        // headersJson 有意不消费，见类 Kdoc「已知能力降级」
         if (headersJson.isNotEmpty()) {
             PlaybackProbe.note("engine-headers-dropped", "len=${headersJson.length}")
         }
@@ -176,8 +139,6 @@ class AvPlayerEngine : PlayerEngine {
     }
 
     override fun setSpeed(speed: Float) {
-        // AVPlayer 没有独立的「速度」字段：rate 同时表达「是否在播」。
-        // 故只在正在播放时改 rate，暂停态保持 0 —— 否则调速度会自动起播。
         if (player.rate != 0f) player.setRate(speed)
     }
 
@@ -192,8 +153,6 @@ class AvPlayerEngine : PlayerEngine {
         listeners.clear()
         PlaybackProbe.note("engine-release", "")
     }
-
-    // ------------------------------------------------------------------ 状态
 
     override val currentPosition: Long
         get() = (CMTimeGetSeconds(player.currentTime()) * 1000).toLong().coerceAtLeast(0L)
@@ -212,13 +171,10 @@ class AvPlayerEngine : PlayerEngine {
     }
 
     override fun removeListener(listener: PlayerListener) {
-        // 与 add 的 contains 守卫对称；未注册过时 remove 返回 false，不抛异常。
         listeners.remove(listener)
     }
 
     override fun viewHandle(): Any? = layer
-
-    // ------------------------------------------------------------------ 内部
 
     private fun secondsToTime(seconds: Double) =
         CMTimeMakeWithSeconds(seconds, NSEC_PER_SEC.toInt())
@@ -226,7 +182,6 @@ class AvPlayerEngine : PlayerEngine {
     private fun installTimeObserver() {
         timeObserver = player.addPeriodicTimeObserverForInterval(
             interval = secondsToTime(0.25),
-            // 主队列：契约要求回调在主线程，故不传自定义队列
             queue = null,
         ) { _ -> onTick() }
     }
@@ -256,7 +211,6 @@ class AvPlayerEngine : PlayerEngine {
                     listeners.toList().forEach { it.onReady(lastDurationMs) }
                 }
                 val size = item.presentationSize
-                // CGSize 以 CValue<CGSize> 返回：借 useContents 读出结构字段
                 val w = size.useContents { width }.toInt()
                 val h = size.useContents { height }.toInt()
                 if (readyFired && w > 0 && h > 0 && (w != lastVideoW || h != lastVideoH)) {
@@ -282,21 +236,13 @@ class AvPlayerEngine : PlayerEngine {
             if (playing) {
                 listeners.toList().forEach { it.onPlaying() }
             } else if (surfaceAttached) {
-                // 只有「本该在播却停住」才算暂停；无画面时的停是 host 主动 pause
                 listeners.toList().forEach { it.onPaused() }
             }
         }
     }
 
     /**
-     * AVFoundation 错误码 → [PlaybackErrorKind]。
-     *
-     * `NSURLErrorDomain` 的负数码是 `NSURLError.h` 里稳定的公开常量。其中 **-1022
-     * 是 ATS 拒绝**，在 iOS 上极常见，归到 [PlaybackErrorKind.Network] 但探针单独
-     * 记录，便于与 `docs/11` 的 M-7 ATS 清单对账。
-     *
-     * [PlaybackErrorKind.Network] 的语义是「应用不介入、由底层重试」，故这里不把
-     * `-1022` 归入 `SourceGone`：ATS 拒绝是配置问题，不是源失效，切线路没有意义。
+     * 将 AVFoundation / `NSURLErrorDomain` 错误码映射为统一的 [PlaybackErrorKind]，其中网络与 ATS 错误（`-1022`）归类为 [PlaybackErrorKind.Network]。
      */
     private fun classify(code: Long, domain: String?): PlaybackErrorKind = when {
         domain == null -> PlaybackErrorKind.Unknown
@@ -325,15 +271,9 @@ class AvPlayerEngine : PlayerEngine {
 }
 
 /**
- * iOS 的 [PlayerEngineHost] 真实现。
+ * iOS 端 [PlayerEngineHost] 单例实现，维护全局唯一的 [AvPlayerEngine] 实例。
  *
- * 语义与 Android 的
- * `app/src/main/java/com/dengying/player/playback/PlaybackEngineHolder.kt` 逐条对齐：
- *
- *  - 全应用单例引擎，只构造一次；
- *  - `surfaceCount` 是**正在显示画面的视图数量**，归零时**只暂停不释放**
- *    （释放会丢掉缓冲与播放位置，回列表再进来就要重头缓冲）；
- *  - `peek()` 不创建引擎（详情页组合时就会调它，创建引擎会白起一个 AVPlayer）。
+ * `surfaceCount` 归零时仅暂停播放而不释放缓冲与进度；`peek()` 仅在已初始化时返回实例。
  */
 object IosPlayerEngineHost : PlayerEngineHost {
 
@@ -341,14 +281,7 @@ object IosPlayerEngineHost : PlayerEngineHost {
 
     private var surfaces = 0
 
-    /**
-     * 发现页 → 详情交接窗口。
-     *
-     * 交接期间发现页表面先归零、详情页表面后挂上，中间有几帧「无表面」。
-     * 这段时间不能暂停引擎，否则详情页拿到的是停住的流，要等会话重新 play
-     * 才动——用户看到的就是「卡一下再播」。语义与 Android
-     * `PlaybackEngineHolder.handoffInProgress` 一致。
-     */
+    /** 页面交接窗口标志，为 `true` 时允许绑定表面计数短暂归零而不触发引擎暂停。 */
     @Volatile
     private var handoffInProgress = false
 
@@ -362,13 +295,7 @@ object IosPlayerEngineHost : PlayerEngineHost {
 
     override fun peek(): PlayerEngine? = instance
 
-    /**
-     * 发现页预览用的就是这台主引擎。
-     *
-     * iOS 只有一条 AVPlayer 链路：再建第二台不会更快，只会多一路解码与音频。
-     * 交接靠「同一个实例 + currentUrl 判据」完成，与 Android 的双实例方案
-     * 效果一致（不 setMedia、不清 totalTime）。
-     */
+    /** 返回供发现页预览复用的主引擎实例，通过复用同一 [AvPlayerEngine] 与当前地址匹配实现无缝交接。 */
     override fun previewEngine(): PlayerEngine = engine()
 
     /** 已经装过媒体的主引擎可以当作预览引擎交回会话；没装过就返回 null。 */
@@ -378,7 +305,6 @@ object IosPlayerEngineHost : PlayerEngineHost {
     override fun isHandoffInProgress(): Boolean = handoffInProgress
 
     override fun setHandoffInProgress(inProgress: Boolean) {
-        // 详情页每次状态刷新都会调一次（每秒），只在真正变化时记日志
         if (handoffInProgress == inProgress) return
         handoffInProgress = inProgress
         PlaybackProbe.note("host-handoff", "inProgress=$inProgress")

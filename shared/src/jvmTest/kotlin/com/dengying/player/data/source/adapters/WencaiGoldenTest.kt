@@ -11,17 +11,9 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
- * 文才守卫测试（批 C-4）。
+ * 文才影视解析层的金样本测试，覆盖搜索、详情及播放响应样本。
  *
- * 与山楂不同，这一批**有真实金样本**（2026-10-04 实测上游可用）：
- * - `wencai_search.txt`：搜「流浪地球」，`code:200` / `totalCount:108` / 8 条
- * - `wencai_detail.txt`：`vodId=125224`，1 集，`nid=1050147`
- * - `wencai_play.txt`：`data.list` 3 条，第 0 条是 1080P m3u8
- *
- * 录制脚本用的签名与 `WencaiAdapter.signHeaders` 完全一致
- * （`SHA1(MD5("<参数串>&key=<KEY>&t=<ms>"))`），所以样本与线上真实响应同形。
- *
- * 时间戳随时间变化不影响样本内容（服务端只校验签名，不把 `t` 回写进响应）。
+ * 样本使用与 `WencaiAdapter.signHeaders` 一致的签名规则获取，时间戳变化不影响响应体校验。
  */
 class WencaiGoldenTest {
 
@@ -46,14 +38,11 @@ class WencaiGoldenTest {
     /** `$` 在 Kotlin 字符串里是模板起始符，紧跟中文会被当标识符；用常量隔离。 */
     private val D = "$"
 
-    // ---------------- 搜索：金样本 ----------------
-
     @Test
     fun golden_search_outcome_and_counts() {
         val r = WencaiParser.parseSearch(src, Golden.text("wencai_search"))
         assertEquals(RequestOutcome.SuccessWithData, r.outcome)
         assertEquals(8, r.items.size)
-        // totalCount 是「全网命中数」，与当页条数无关
         assertEquals(108, r.total)
         assertEquals(1, r.page)
         assertEquals(1, r.pageCount)
@@ -70,7 +59,6 @@ class WencaiGoldenTest {
             "https://obs.3688baihuo.com/upload/movie/20240821/vod35267208.webp",
             it.vod_pic,
         )
-        // 该片的 vodRemarks 是空串，不是 null
         assertEquals("", it.vod_remarks)
         assertEquals("ah_wencai", it._source)
     }
@@ -80,20 +68,14 @@ class WencaiGoldenTest {
         val ids = WencaiParser.parseSearch(src, Golden.text("wencai_search")).items.map { it.vod_id }
         assertEquals(8, ids.size)
         assertTrue(ids.all { it > 0 }, "所有 id 都应为正：$ids")
-        // 服务端返回顺序原样保留（第一条就是 125224）
         assertEquals(vodId, ids[0])
     }
 
     @Test
     fun golden_search_tolerates_extra_fields() {
-        // 搜索行有 27 个字段，解析只取 5 个；多出的字段不能引起失败
-        // （Json 配置的 ignoreUnknownKeys 在这里不起作用——JsonX 是遍历式取值，
-        //  这条测试只是钉住「多字段不影响」这一行为本身）
         val r = WencaiParser.parseSearch(src, Golden.text("wencai_search"))
         assertEquals(RequestOutcome.SuccessWithData, r.outcome)
     }
-
-    // ---------------- 详情：金样本 ----------------
 
     @Test
     fun golden_detail_basic_fields() {
@@ -120,7 +102,6 @@ class WencaiGoldenTest {
         assertTrue(c.isNotEmpty(), "简介不应为空")
         assertTrue(!c.contains("<p>"), "不应残留 <p>：${c.take(60)}")
         assertTrue(!c.contains("</p>"), "不应残留 </p>：${c.take(60)}")
-        // 原文以「在并不遥远的未来」开头
         assertTrue(c.startsWith("在并不遥远的未来"), "开头不符：${c.take(40)}")
     }
 
@@ -130,18 +111,14 @@ class WencaiGoldenTest {
             WencaiParser.parseDetail(src, Golden.text("wencai_detail"), vodId),
         )
         assertEquals("文采蓝光", it.vod_play_from)
-        // 该片只有 1 集，集名是「蓝光」，token 是纯数字 nid
         assertEquals("蓝光${D}${nid}", it.vod_play_url)
     }
-
-    // ---------------- 换链：金样本 ----------------
 
     @Test
     fun golden_play_picks_first_url() {
         val r = WencaiParser.parsePlay(Golden.text("wencai_play"))
         assertTrue(r.url.startsWith("https://ppvod01.kqgfbs.com/splitOut/"), "实际：${r.url}")
         assertTrue(r.url.contains("/index.m3u8?"), "实际：${r.url}")
-        // 文才的 m3u8 是直连，不需要请求头
         assertEquals("", r.headers)
     }
 
@@ -153,12 +130,9 @@ class WencaiGoldenTest {
 
     @Test
     fun golden_play_uses_first_of_three_resolutions() {
-        // 样本里 list 有 3 条（1080/720/…），原实现固定取 [0]
         val r = WencaiParser.parsePlay(Golden.text("wencai_play"))
         assertTrue(r.url.contains("1043397"), "应取第 0 条（1080P），实际：${r.url}")
     }
-
-    // ---------------- nid 双态 ----------------
 
     @Test
     fun nid_accepts_number_and_string() {
@@ -168,8 +142,6 @@ class WencaiGoldenTest {
 
     @Test
     fun nid_truncates_float_like_org_json_number_branch() {
-        // 原实现 `is Number -> toLong().toString()`：1234.9 → "1234"，
-        // 若误用 textOf 会得到 "1234.9"。这是本批唯一需要显式处理的语义差。
         assertEquals("1234", nidIn("""{"nid":1234.9}"""))
     }
 
@@ -187,14 +159,11 @@ class WencaiGoldenTest {
             "abc123",
             WencaiParser.nidOfToken("https://example.com/play/abc123"),
         )
-        // 以 http 开头但只有域名时，最后一个 / 之后是域名本身（非空），不回落到原串
         assertEquals(
             "example.com",
             WencaiParser.nidOfToken("https://example.com"),
         )
     }
-
-    // ---------------- 详情：多集与集名回退 ----------------
 
     @Test
     fun detail_episode_name_fallbacks() {
@@ -223,7 +192,6 @@ class WencaiGoldenTest {
             ]}}
         """.trimIndent()
         val it = assertNotNull(WencaiParser.parseDetail(src, body, 1L))
-        // nid=0 会经 longOf 变成 "0"（非空）→ 保留；只有缺失与 null 被跳过
         assertEquals("零${D}0#有${D}7", it.vod_play_url)
     }
 
@@ -242,8 +210,6 @@ class WencaiGoldenTest {
         assertNull(WencaiParser.parseDetail(src, "not json", 1L))
         assertNull(WencaiParser.parseDetail(src, null, 1L))
     }
-
-    // ---------------- 搜索：破损与四态 ----------------
 
     @Test
     fun search_fails_on_bad_code_with_message() {
@@ -264,7 +230,6 @@ class WencaiGoldenTest {
 
     @Test
     fun search_missing_code_defaults_to_200() {
-        // optInt("code", 200)：缺字段按成功处理
         val body = """{"data":{"result":{"list":[{"vodId":1,"vodName":"A"}]}}}"""
         val r = WencaiParser.parseSearch(src, body)
         assertEquals(RequestOutcome.SuccessWithData, r.outcome)
@@ -281,7 +246,6 @@ class WencaiGoldenTest {
 
     @Test
     fun search_missing_result_block_degrades_to_empty() {
-        // optJSONObject 类型不符返回 null → 容器链落空 → 空列表，不抛
         for (body in listOf(
             """{"code":200}""",
             """{"code":200,"data":{}}""",
@@ -325,8 +289,6 @@ class WencaiGoldenTest {
         assertEquals(2, WencaiParser.parseSearch(src, body).total)
     }
 
-    // ---------------- 换链：破损 ----------------
-
     @Test
     fun play_returns_empty_on_malformed_bodies() {
         for (body in listOf(
@@ -341,8 +303,6 @@ class WencaiGoldenTest {
             assertEquals("", WencaiParser.parsePlay(body).url, "body=$body")
         }
     }
-
-    // ---------------- 去 HTML ----------------
 
     @Test
     fun strip_html_handles_br_and_p() {
@@ -364,10 +324,8 @@ class WencaiGoldenTest {
     @Test
     fun strip_html_is_case_insensitive() {
         assertEquals("a\nb", WencaiParser.stripHtml("a<BR>b"))
-        // 单独的 </P> 只有一个换行且落在末尾，被 trim() 吃掉
         assertEquals("a", WencaiParser.stripHtml("a</P>"))
         assertEquals("a\nb", WencaiParser.stripHtml("a<BR/>b"))
-        // 注意：`</p>`→"\n" 与 `<br/>`→"\n" 是两次独立替换，相邻时会得到两个换行
         assertEquals("a\n\nb", WencaiParser.stripHtml("a</P><BR/>b"))
         assertEquals("a b", WencaiParser.stripHtml("a&NBSP;b"))
     }
@@ -378,12 +336,9 @@ class WencaiGoldenTest {
         assertEquals("", WencaiParser.stripHtml("   "))
     }
 
-    // ---------------- 小工具 ----------------
-
     private fun nidIn(row: String): String {
         val body = """{"code":200,"data":{"vodName":"X","episodeList":[$row]}}"""
         val it = WencaiParser.parseDetail(src, body, 1L) ?: return "<null>"
-        // play_url 形如 "集名$nid"，取最后一个 $ 之后
         return (it.vod_play_url ?: "").substringAfterLast(D)
     }
 }

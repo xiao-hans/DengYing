@@ -34,17 +34,9 @@ import com.dengying.player.ui.theme.Glass
 import com.dengying.player.ui.theme.Palette
 
 /**
- * 大屏左侧导航 rail（宽屏专用，手机仍用 [BottomDock]）。
+ * 宽屏设备使用的左侧常驻导航栏，复用 [BottomDock] 的液态玻璃面板与高光样式并改为竖向排布。
  *
- * 【为什么不用 Material3 NavigationRail】它的 80dp 宽度、indicator 与自带 inset
- * 语义跟本工程的玻璃体系对不上；这里沿用 [BottomDock] 的玻璃面板与高光语言，
- * 只把排布从横排换成竖排。
- *
- * 【为什么不跟 chrome 一起隐藏】底部 dock 不隐藏会挡住内容底边，侧栏不挡内容；
- * 大屏常驻可预期，避免用户下滑看书时导航消失。
- *
- * 【避让】顶部只用 statusBars；底部沿用 [BottomDock] 的 56dp 钳制，不用
- * `navigationBarsPadding()` —— ohos compose-arkui 可能回报异常大的 nav inset。
+ * 顶部仅避让状态栏，底部沿用 56dp 钳制策略而非 `navigationBarsPadding()`，且不随页面栏自动隐藏以免大屏浏览时导航丢失。
  */
 @Composable
 fun SideRail(
@@ -84,7 +76,6 @@ fun SideRail(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        // 56dp ≥ 大屏 48dp 触控下限；图标 + 文字的竖排本身也需要这个高度。
                         .heightIn(min = 56.dp)
                         .clip(shape)
                         .background(if (selected) Glass.DockHighlight else Color.Transparent)
