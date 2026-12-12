@@ -74,9 +74,9 @@ harmony/  鸿蒙壳工程（DevEco Studio / hvigor），不参与 Gradle 构建
 
 ## 当前状态
 
-当前版本 **1.6.0 / 1000600**（Android / iOS / 鸿蒙三端版本声明一致）。
+当前版本 **1.7.0 / 1000700**（Android / iOS / 鸿蒙三端版本声明一致）。
 
-- **Android**：全站 11 页与播放器浮层完成液态玻璃（`:backdrop`，Kyant0/AndroidLiquidGlass 2.0.2 Apache-2.0）视觉重构、深浅双主题重构、设置页 6 组 WCAG AA 主题色选择（晴空蓝 / 琥珀金 / 翡翠绿 / 绯樱红 / 暮光紫 / 极简墨）及顶栏「灯影」Logo 岛「光影棱镜放映厅」互动彩蛋；2026-12-10 实测 `:shared:jvmTest` 805 例、`:ui:testDebugUnitTest` 188 例、`:app:testDebugUnitTest` 55 例全绿，`:app:assembleRelease` 成功（固定 `CN=DengYing` 证书签名）；物理真机 vivo V2419A（Android 17 / API 37）已完成 Debug 与 Release 包覆盖安装、首页与液态玻璃折射实机核验（DLNA + GMS 投屏链路未在本版单独复验）。
+- **Android**：全站完成流体物理动效与触感反馈体系升级（全局 `DyMotion` 物理弹簧、零重组空间转场 `NavTransitionSheet`、Android 14–17 预测返回、深色切页零闪白修复、单实例内嵌↔全屏连续变形播放器、播放波浪进度条与钟摆滑块、拖动 16:9 剧照预览浮卡、左/右双击 `±10s` 快进/快退、选集抽屉与弹窗滑动关闭弹回、`BottomDock` 双向液滴拉伸与 `3.5dp` 清晰玻璃及状态机同步修复），并完成全仓 442 个源码文件注释标准化（仅保留标准 KDoc / JDoc / TSDoc / DocC 与开源协议头）；2026-12-12 实测 `:shared:jvmTest` 805 例、`:ui:testDebugUnitTest` 199 例、`:app:testDebugUnitTest` 55 例（共 1,059 例）全绿，`:app:assembleRelease` 成功（固定 `CN=DengYing` 证书签名）；物理真机 vivo V2419A（Android 17 / API 37）已完成 Debug 与 Release 包覆盖安装与实机体验核验（DLNA + GMS 投屏链路未在本版单独复验）。
   - DLNA 投屏通道：SSDP 发现、设备描述解析、AVTransport 播放控制与状态轮询；与 GMS Cast 由 `CompositeCastController` 合并成一路，协议判定逻辑可离线单测，socket 与 HTTP 留在 `:app`。
 - **iOS**：已并入本工程，Windows 侧验证 `:ui:compileKotlinIosArm64` 与 `:ui:compileKotlinIosSimulatorArm64`（klib 级编译）通过；framework 链接、Xcode 构建、模拟器与真机运行未验证，需 macOS。
 - **鸿蒙**：`:ui:linkDebugSharedOhosX64` 与 `:ui:linkDebugSharedOhosArm64` 链接通过，可打未签名 HAP；首页分类与搜索经 NAPI 接入并实测，详情、播放、收藏、发现/排行尚未接入 ArkTS 壳，当前运行的是 NAPI 探针页。
