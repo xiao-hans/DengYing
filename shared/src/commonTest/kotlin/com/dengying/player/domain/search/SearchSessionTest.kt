@@ -80,4 +80,19 @@ class SearchSessionTest {
         assertTrue(s.isRunning())
         assertFalse(s.shouldSkip("如懿传", hasResults = false), "换词必须打断旧搜索、开新会话")
     }
+
+    @Test
+    fun `取消新词后即使页面仍保留旧词结果也不能跳过重搜`() {
+        val s = SearchSession()
+        val tokenA = s.begin("甄嬛传")
+        assertTrue(s.shouldAdopt(tokenA, "甄嬛传"))
+        s.finish(tokenA)
+
+        val tokenB = s.begin("如懿传")
+        s.cancel()
+
+        assertFalse(s.isRunning())
+        assertFalse(s.shouldAdopt(tokenB, "如懿传"), "已取消会话的迟到结果必须被丢弃")
+        assertFalse(s.shouldSkip("如懿传", hasResults = true), "取消新词后再次搜同一新词绝不能被跳过")
+    }
 }
