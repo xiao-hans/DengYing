@@ -89,6 +89,12 @@ kotlin {
         ohosArm64Main.get().dependsOn(ohosMain)
         ohosX64Main.get().dependsOn(ohosMain)
 
+        val ohosTest by creating {
+            dependsOn(commonTest.get())
+        }
+        ohosArm64Test.get().dependsOn(ohosTest)
+        ohosX64Test.get().dependsOn(ohosTest)
+
         // K/N 中间源集：iOS 真机与模拟器共用同一份 Apple framework actual
         // （DownloadStorage / HttpTransport / MemoryKeyValueStore 等）。
         // 默认层级模板被 gradle.properties 关闭，必须手工接线，否则 expect 缺 actual。
@@ -97,6 +103,12 @@ kotlin {
         }
         iosArm64Main.get().dependsOn(iosMain)
         iosSimulatorArm64Main.get().dependsOn(iosMain)
+
+        val iosTest by creating {
+            dependsOn(commonTest.get())
+        }
+        iosArm64Test.get().dependsOn(iosTest)
+        iosSimulatorArm64Test.get().dependsOn(iosTest)
 
         commonMain.dependencies {
             // 跨平台逻辑只依赖 -core；-android 是 -core 的 Android 附加件，由 :app 自己引。

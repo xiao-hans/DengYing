@@ -117,6 +117,12 @@ kotlin {
         ohosArm64Main.get().dependsOn(ohosMain)
         ohosX64Main.get().dependsOn(ohosMain)
 
+        val ohosTest by creating {
+            dependsOn(commonTest.get())
+        }
+        ohosArm64Test.get().dependsOn(ohosTest)
+        ohosX64Test.get().dependsOn(ohosTest)
+
         // iOS 中间源集：AVPlayer 引擎、VideoSurface、BackHandler、Fullscreen、GlassFx 的
         // Apple actual 都在这里。AVFoundation / AVKit / UIKit 由 K/N 平台库直接提供，
         // 不需要自建 cinterop。
@@ -125,6 +131,12 @@ kotlin {
         }
         iosArm64Main.get().dependsOn(iosMain)
         iosSimulatorArm64Main.get().dependsOn(iosMain)
+
+        val iosTest by creating {
+            dependsOn(commonTest.get())
+        }
+        iosArm64Test.get().dependsOn(iosTest)
+        iosSimulatorArm64Test.get().dependsOn(iosTest)
 
         // 导出契约第 2 条（api，不是 implementation）：ComposeHost.ohos.kt 要用
         // androidx.compose.ui.window.ComposeArkUIViewController，它来自这个构件。
