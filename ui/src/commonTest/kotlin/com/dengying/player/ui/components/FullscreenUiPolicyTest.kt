@@ -157,7 +157,7 @@ class FullscreenUiPolicyTest {
     }
 
     @Test
-    fun `double tap splits video surface into rewind, play-pause, and forward zones`() {
+    fun `double tap splits video surface into rewind play-pause and forward zones`() {
         assertEquals(DoubleTapZone.Rewind, resolveDoubleTapZone(tapX = 100f, viewWidth = 1000f))
         assertEquals(DoubleTapZone.Rewind, resolveDoubleTapZone(tapX = 299f, viewWidth = 1000f))
         assertEquals(DoubleTapZone.TogglePlay, resolveDoubleTapZone(tapX = 300f, viewWidth = 1000f))
@@ -176,7 +176,7 @@ class FullscreenUiPolicyTest {
     }
 
     @Test
-    fun `swipe dismiss respects distance threshold, flick velocity, and reverse cancel`() {
+    fun `swipe dismiss respects distance threshold flick velocity and reverse cancel`() {
         assertTrue(shouldDismissSwipe(dragOffsetPx = 110f, velocityPxPerSec = 0f, containerSizePx = 300f))
         assertTrue(shouldDismissSwipe(dragOffsetPx = 36f, velocityPxPerSec = 820f, containerSizePx = 300f))
         assertFalse(shouldDismissSwipe(dragOffsetPx = 70f, velocityPxPerSec = 100f, containerSizePx = 300f))
