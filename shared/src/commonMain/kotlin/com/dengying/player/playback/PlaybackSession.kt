@@ -357,8 +357,12 @@ object PlaybackSession {
                             headers = headers,
                             status =
                                 adoptedStatus
-                                    ?: if (preserveSettledState) previousStatus else Status.Buffering,
-                            buffering = !preserveSettledState,
+                                    ?: when {
+                                        !playIntent -> Status.Paused
+                                        preserveSettledState -> previousStatus
+                                        else -> Status.Buffering
+                                    },
+                            buffering = playIntent && !preserveSettledState,
                             isPreview = previewOnly,
                         )
                 }
@@ -493,6 +497,10 @@ object PlaybackSession {
         PlaybackProbe.note("session-pause", "eng=${engine?.hashCode()}")
         playIntent = false
         engine?.pause()
+        val cur = _state.value
+        if (cur.status == Status.Playing || cur.status == Status.Buffering) {
+            _state.value = cur.copy(status = Status.Paused)
+        }
     }
 
     fun resume() {
@@ -503,7 +511,7 @@ object PlaybackSession {
 
     fun togglePlay() {
         val e = engine ?: return
-        if (e.isPlaying) pause() else resume()
+        if (e.isPlaying || e.playWhenReady) pause() else resume()
     }
 
     fun seekTo(positionMs: Long) {
@@ -654,9 +662,11 @@ object PlaybackSession {
                     if (ignoreStaleCallback()) return
                     PlaybackProbe.note("session-ready", "dur=$durationMs")
                     failedUrl = ""
+                    val eng = engine
+                    val shouldPlay = playIntent && (eng == null || eng.isPlaying || eng.playWhenReady)
                     _state.value =
                         _state.value.copy(
-                            status = Status.Playing,
+                            status = if (shouldPlay) Status.Playing else Status.Paused,
                             totalTime = if (durationMs > 0) durationMs else _state.value.totalTime,
                             buffering = false,
                             errMsg = "",
@@ -669,8 +679,9 @@ object PlaybackSession {
                 }
 
                 override fun onPaused() {
-                    if (_state.value.status == Status.Playing) {
-                        _state.value = _state.value.copy(status = Status.Paused)
+                    val cur = _state.value
+                    if (cur.status == Status.Playing || (cur.status == Status.Buffering && !playIntent)) {
+                        _state.value = cur.copy(status = Status.Paused)
                     }
                 }
 
