@@ -474,6 +474,18 @@ object CmsSources {
             speed = 49, direct = false, enabled = true, tier = 3,
             note = "2026-11-21 实测：ac=list 60984 条 9.9s（较慢）；搜索「庆余年」3 条 71 集；首行 /share/ 分享页，第二行直连 m3u8",
         ),
+        CmsSource(
+            key = "hulu_qilin", name = "麒麟资源",
+            api = "https://www.qlys.cc/api.php/provide/vod/",
+            speed = 50, direct = true, enabled = true, tier = 3,
+            note = "2026-12-13 中国大陆直连实测（220.203.175.44）：ac=list 24 分类/59758 条（0 违规分类）；搜索「庆余年」1.33s 出 4 条，直连 svip.xgplay7.com m3u8 实拉 0x47 TS 分片（海外出口不可达）",
+        ),
+        CmsSource(
+            key = "hulu_freeok", name = "FreeOK",
+            api = "https://www.freeokk.pro/api.php/provide/vod/",
+            speed = 51, direct = true, enabled = true, tier = 3,
+            note = "2026-12-13 中国大陆直连实测（220.203.175.44）：ac=list 4 分类（电影/剧集/综艺/动漫）/93235 条（0 违规分类）；搜索「庆余年」4.37s 出 7 条，直连 s3.bfllvip.com m3u8（2739s 完整剧集）实拉 0x47 TS 分片（海外出口不可达）",
+        ),
     )
 
     /**
@@ -601,6 +613,51 @@ object CmsSources {
             key = "live_hulu_anhui", name = "安徽卫视",
             url = "http://222.223.41.27:8888/hls/30/index.m3u8",
             group = "卫视",
+        ),
+        DirectSource(
+            key = "live_hulu_heilongjiang", name = "黑龙江卫视",
+            url = "https://idclive.hljtv.com:4430/live/hljws_own.m3u8",
+            group = "卫视",
+        ),
+        DirectSource(
+            key = "live_hulu_yanbian", name = "延边卫视",
+            url = "https://srs.iyb983.cn:443/video/CYS/index.m3u8",
+            group = "卫视",
+        ),
+        DirectSource(
+            key = "live_hulu_cctvplus1", name = "CCTV+ 1",
+            url = "https://cd-live-stream.news.cctvplus.com/live/smil:CHANNEL1.smil/playlist.m3u8",
+            group = "国际",
+        ),
+        DirectSource(
+            key = "live_hulu_cctvplus2", name = "CCTV+ 2",
+            url = "https://cd-live-stream.news.cctvplus.com/live/smil:CHANNEL2.smil/playlist.m3u8",
+            group = "国际",
+        ),
+        DirectSource(
+            key = "live_hulu_cgtn_biz", name = "CGTN Global Biz",
+            url = "https://fastlive.cctvplus.com/out/v1/2b3d8a0c805d437f9dc85b764c2ac599/index.m3u8",
+            group = "国际",
+        ),
+        DirectSource(
+            key = "live_hulu_cgtn_doc", name = "CGTN 纪录",
+            url = "https://english-livetx.cgtn.com/hls/yypdjlctzb_hd.m3u8",
+            group = "国际",
+        ),
+        DirectSource(
+            key = "live_hulu_hlj_dushi", name = "黑龙江都市",
+            url = "https://idclive.hljtv.com:4430/live/dushi_hd.m3u8",
+            group = "地方",
+        ),
+        DirectSource(
+            key = "live_hulu_hlj_wenti", name = "黑龙江文体",
+            url = "https://idclive.hljtv.com:4430/live/hljwy_hd.m3u8",
+            group = "地方",
+        ),
+        DirectSource(
+            key = "live_hulu_changli", name = "昌黎综合",
+            url = "https://jwcdnqx.hebyun.com.cn/live/clzhpd/1500k/tzwj_video.m3u8?zhebd",
+            group = "地方",
         ),
     )
 

@@ -12,13 +12,14 @@ class HululuSourceCatalogTest {
 
     @Test
     fun `Hululu 源使用 CMS 协议且全部启用`() {
-        assertEquals(9, huluSources.size)
+        assertEquals(11, huluSources.size)
         assertTrue(huluSources.all { it.enabled })
         assertTrue(huluSources.all { it.protocol == SourceProtocol.Cms })
         assertTrue(huluSources.all { it.caps == CAPS_CMS })
         assertTrue(huluSources.all { it.tier == 3 })
         assertTrue(huluSources.filter { it.note?.contains("2026-11-20") == true }.all { it.direct })
         assertTrue(huluSources.filter { it.note?.contains("2026-11-21") == true }.all { !it.direct })
+        assertTrue(huluSources.filter { it.note?.contains("2026-12-13") == true }.all { it.direct })
     }
 
     @Test
@@ -27,8 +28,15 @@ class HululuSourceCatalogTest {
         assertEquals(huluSources.size, huluSources.map { it.api }.toSet().size)
         assertTrue(huluSources.all { it.api.contains("provide/vod") })
         assertTrue(huluSources.all {
-            it.note?.contains("2026-11-20") == true || it.note?.contains("2026-11-21") == true
+            it.note?.contains("2026-11-20") == true ||
+                it.note?.contains("2026-11-21") == true ||
+                it.note?.contains("2026-12-13") == true
         })
+        listOf("hulu_qilin", "hulu_freeok").forEach { key ->
+            val entry = huluSources.first { it.key == key }
+            assertTrue(entry.api.startsWith("https://"), "$key 应使用 HTTPS")
+            assertTrue(UrlGuard.checkPlayUrl(entry.api, emptyList()).allowed, "$key 应通过 UrlGuard")
+        }
     }
 }
 
@@ -37,7 +45,7 @@ class HululuLiveCatalogTest {
     @Test
     fun `直播频道清单非空且 key 唯一`() {
         val live = CmsSources.DIRECT
-        assertEquals(24, live.size)
+        assertEquals(33, live.size)
         assertEquals(live.size, live.map { it.key }.toSet().size)
         assertTrue(live.all { it.key.startsWith("live_hulu_") })
         assertTrue(live.all { it.url.startsWith("http") && ".m3u8" in it.url })
@@ -58,9 +66,19 @@ class HululuLiveCatalogTest {
             "live_hulu_cgtn",
             "live_hulu_zhejiang",
             "live_hulu_guangdong",
+            "live_hulu_heilongjiang",
+            "live_hulu_yanbian",
+            "live_hulu_cctvplus1",
+            "live_hulu_cctvplus2",
+            "live_hulu_cgtn_biz",
+            "live_hulu_cgtn_doc",
+            "live_hulu_hlj_dushi",
+            "live_hulu_hlj_wenti",
+            "live_hulu_changli",
         ).forEach { key ->
             val entry = live.first { it.key == key }
             assertTrue(entry.url.startsWith("https://"), "$key 应使用 HTTPS")
+            assertTrue(UrlGuard.checkPlayUrl(entry.url, emptyList()).allowed, "$key 应通过 UrlGuard")
         }
     }
 }
