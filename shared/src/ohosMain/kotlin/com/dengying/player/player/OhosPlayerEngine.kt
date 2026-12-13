@@ -392,6 +392,8 @@ class OhosPlayerEngine : PlayerEngine {
 
     override val isPlaying: Boolean get() = playing
 
+    override val playWhenReady: Boolean get() = wantPlay
+
     override val currentUrl: String? get() = loadedUrl
 
     override val supportsCustomHeaders: Boolean get() = false

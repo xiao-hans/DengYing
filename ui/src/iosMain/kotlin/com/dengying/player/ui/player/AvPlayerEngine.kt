@@ -186,6 +186,9 @@ class AvPlayerEngine : PlayerEngine {
     override val isPlaying: Boolean
         get() = player.rate != 0f
 
+    override val playWhenReady: Boolean
+        get() = wantPlay
+
     override var currentUrl: String? = null
         private set
 

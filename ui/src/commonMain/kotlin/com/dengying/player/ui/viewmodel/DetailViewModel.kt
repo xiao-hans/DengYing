@@ -1645,24 +1645,35 @@ class DetailViewModel(
         val sessionEngine =
             com.dengying.player.playback.PlaybackSession
                 .engineOrNull()
-        if (inlineState.isPlaying) {
+        val shouldPause = e.isPlaying || e.playWhenReady
+        if (shouldPause) {
             com.dengying.player.playback.PlaybackSession
                 .pause()
-            if (sessionEngine == null) e.pause()
+            if (sessionEngine !== e) e.pause()
+            inlineState = inlineState.copy(isPlaying = false)
         } else {
             com.dengying.player.playback.PlaybackSession
                 .resume()
-            if (sessionEngine == null) e.play()
+            if (sessionEngine !== e) e.play()
         }
         PlaybackProbe.note(
             "inline-toggle",
-            "via=session wasPlaying=${inlineState.isPlaying} sess=${sessionEngine?.hashCode()} eng=${e.hashCode()}",
+            "via=session shouldPause=$shouldPause uiPlaying=${inlineState.isPlaying} sess=${sessionEngine?.hashCode()} eng=${e.hashCode()}",
         )
     }
 
     fun seekInline(positionMs: Long) {
         if (inlineState.live) return
-        inlineEngine?.seekTo(positionMs)
+        val e = inlineEngine
+        val sessionEngine =
+            com.dengying.player.playback.PlaybackSession
+                .engineOrNull()
+        if (sessionEngine != null && (e == null || sessionEngine === e)) {
+            com.dengying.player.playback.PlaybackSession
+                .seekTo(positionMs)
+        } else {
+            e?.seekTo(positionMs)
+        }
         inlineState = inlineState.copy(curTime = positionMs)
     }
 
