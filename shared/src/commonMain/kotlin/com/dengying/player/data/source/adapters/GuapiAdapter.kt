@@ -8,6 +8,9 @@ import com.dengying.player.core.VideoItem
 import com.dengying.player.data.json.JsonX
 import com.dengying.player.data.net.HttpClient
 import com.dengying.player.platform.Clock
+import com.dengying.player.platform.PlatformLock
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.serialization.json.JsonPrimitive
 import com.dengying.player.platform.UrlCodec
 import kotlin.random.Random
@@ -21,6 +24,7 @@ object GuapiAdapter {
 
     private const val CONNECT_MS = 6000
     private const val READ_MS = 8000
+    private const val NEGATIVE_TTL_MS = 60_000L
 
     /** 设备身份（内存态；登录成功后可由上层落盘复用） */
     data class Session(
@@ -31,7 +35,26 @@ object GuapiAdapter {
         val tokenId: String,
     )
 
+    private data class PostOutcome(val body: String, val droppedAtGate: Boolean)
+
     private var session: Session? = null
+    private val loginFailAt = HashMap<String, Long>()
+    private val lock = PlatformLock()
+
+    /** 仅测试注入：固定当前时刻，生产为 null */
+    internal var nowMsForTest: (() -> Long)? = null
+
+    private fun now(): Long = nowMsForTest?.invoke() ?: Clock.nowMs()
+
+    /** 清空会话与负缓存，供单测隔离进程级 object 状态 */
+    internal fun resetForTest() {
+        lock.withLock {
+            session = null
+            loginFailAt.clear()
+            pinnedBase = ""
+        }
+        nowMsForTest = null
+    }
 
     /** 已验证可用的根域（5 个 base 历史上 DNS 反复横跳，首个成功者钉住，失败按序回退） */
     private var pinnedBase: String = ""
@@ -92,23 +115,40 @@ object GuapiAdapter {
      * 发一次 POST（签名表单 + 协议头全集），按钉住根域优先、失败按序回退；
      * 返回**原始信封**文本（信封可解析即视为该根域可用并钉住），全败返回空串。
      */
-    private suspend fun post(source: CmsSource, path: String, bizJson: String, sess: Session): String {
+    private suspend fun post(
+        source: CmsSource,
+        path: String,
+        bizJson: String,
+        sess: Session,
+    ): PostOutcome {
         val bases = buildList {
-            if (pinnedBase.isNotEmpty()) add(pinnedBase)
+            val pinned = lock.withLock { pinnedBase }
+            if (pinned.isNotEmpty()) add(pinned)
             add(source.api)
             addAll(source.mirrors)
         }.distinct()
         for (b in bases) {
+            if (!currentCoroutineContext().isActive) return PostOutcome("", false)
             val r = HttpClient.post(
                 "$b$path", buildForm(bizJson, sess), headers(b, sess.deviceId), CONNECT_MS, READ_MS,
             )
+            if (r.status == 0 && r.elapsedMs == 0L) {
+                return PostOutcome("", true)
+            }
+            if (r.status in 400..499) break
             if (r.status != 200 || r.body.isEmpty()) continue
             if (JsonX.parseObject(r.body) != null) {
-                pinnedBase = b
-                return r.body
+                lock.withLock { pinnedBase = b }
+                return PostOutcome(r.body, false)
             }
         }
-        return ""
+        return PostOutcome("", false)
+    }
+
+    private suspend fun rememberLoginFailure(source: CmsSource) {
+        if (!currentCoroutineContext().isActive) return
+        val at = now()
+        lock.withLock { loginFailAt[source.key] = at }
     }
 
     /** 请求并剥信封；业务码错误 / 解密失败 / 全根域失败都返回空串 */
@@ -117,10 +157,10 @@ object GuapiAdapter {
         path: String,
         bizJson: String,
         sess: Session,
-    ): String {
-        val body = post(source, path, bizJson, sess)
-        if (body.isEmpty()) return ""
-        return GuapiParser.unwrapEnvelope(body)
+    ): PostOutcome {
+        val outcome = post(source, path, bizJson, sess)
+        if (outcome.body.isEmpty()) return outcome
+        return PostOutcome(GuapiParser.unwrapEnvelope(outcome.body), outcome.droppedAtGate)
     }
 
     /**
@@ -129,7 +169,12 @@ object GuapiAdapter {
      * 优先尝试 `signIn`，未注册设备返回 403 时自动以随机 40 位大写 hex 作为 `new_key` 调用 `signUp` 完成注册。
      */
     suspend fun login(source: CmsSource): Session? {
-        session?.let { if (it.token.isNotEmpty()) return it }
+        lock.withLock { session }?.let { if (it.token.isNotEmpty()) return it }
+        val recentlyFailed = lock.withLock {
+            val at = loginFailAt[source.key] ?: 0L
+            at != 0L && now() - at < NEGATIVE_TTL_MS
+        }
+        if (recentlyFailed) return null
 
         val sess = Session(
             deviceId = newDeviceId(),
@@ -141,7 +186,9 @@ object GuapiAdapter {
             "new_key" to sess.deviceKey,
             "old_key" to SourceSecrets.GUAPI_OLD_KEY,
         ).toString()
-        var text = callRaw(source, "/App/Authentication/Device/signIn", signInBody, sess)
+        val signIn = callRaw(source, "/App/Authentication/Device/signIn", signInBody, sess)
+        if (signIn.droppedAtGate || !currentCoroutineContext().isActive) return null
+        var text = signIn.body
         if (text.isEmpty()) {
             val signUpBody = JsonX.buildObject(
                 "new_key" to sess.deviceKey,
@@ -149,15 +196,30 @@ object GuapiAdapter {
                 "phone_type" to 1,
                 "code" to "",
             ).toString()
-            text = callRaw(source, "/App/Authentication/Device/signUp", signUpBody, sess)
+            val signUp = callRaw(source, "/App/Authentication/Device/signUp", signUpBody, sess)
+            if (signUp.droppedAtGate || !currentCoroutineContext().isActive) return null
+            text = signUp.body
         }
-        if (text.isEmpty()) return null
+        if (text.isEmpty()) {
+            rememberLoginFailure(source)
+            return null
+        }
 
-        val parsed = JsonX.parseObject(text) ?: return null
+        val parsed = JsonX.parseObject(text)
+        if (parsed == null) {
+            rememberLoginFailure(source)
+            return null
+        }
         val token = JsonX.str(parsed, "token", "")
-        if (token.isEmpty()) return null
+        if (token.isEmpty()) {
+            rememberLoginFailure(source)
+            return null
+        }
         val out = Session(sess.deviceId, sess.deviceKey, token, appUserIdOf(parsed["app_user_id"]))
-        session = out
+        lock.withLock {
+            session = out
+            loginFailAt.remove(source.key)
+        }
         return out
     }
 
@@ -181,7 +243,7 @@ object GuapiAdapter {
             "order_val" to "1",
         ).toString()
 
-        val text = callRaw(source, "/App/Index/findMoreVod", biz, sess)
+        val text = callRaw(source, "/App/Index/findMoreVod", biz, sess).body
         return GuapiParser.parseSearch(source, text)
     }
 
@@ -200,14 +262,14 @@ object GuapiAdapter {
         ).toString()
 
         val info = GuapiParser.parseDetail(
-            source, callRaw(source, "/App/IndexPlay/playInfo", infoBiz, sess), vodId,
+            source, callRaw(source, "/App/IndexPlay/playInfo", infoBiz, sess).body, vodId,
         ) ?: return null
 
         val vurlBiz = JsonX.buildObject(
             "vurl_cloud_id" to "2",
             "vod_d_id" to vodId.toString(),
         ).toString()
-        val vurlText = callRaw(source, "/App/Resource/Vurl/show", vurlBiz, sess)
+        val vurlText = callRaw(source, "/App/Resource/Vurl/show", vurlBiz, sess).body
         if (vurlText.isEmpty()) return info
         return GuapiParser.parseVurl(source, vurlText, vodId, info.vod_name, info.vod_pic) ?: info
     }
@@ -222,7 +284,9 @@ object GuapiAdapter {
         val sess = login(source) ?: return PlayResolveResult()
         if (token.isEmpty()) return PlayResolveResult()
 
-        val text = callRaw(source, "/App/Resource/VurlDetail/showOne", GuapiParser.expandParam(token), sess)
+        val text =
+            callRaw(source, "/App/Resource/VurlDetail/showOne", GuapiParser.expandParam(token), sess)
+                .body
         val r = GuapiParser.parsePlay(text)
         if (r.url.isEmpty()) return r
         return PlayResolveResult(

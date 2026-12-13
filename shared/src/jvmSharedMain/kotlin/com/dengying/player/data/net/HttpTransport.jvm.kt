@@ -11,7 +11,6 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
-import java.net.InetAddress
 import java.net.URL
 import java.util.concurrent.atomic.AtomicReference
 
@@ -44,6 +43,12 @@ actual object HttpTransport {
         readMs: Int,
         binary: Boolean,
     ): RawResponse = withContext(Dispatchers.IO) {
+        val connRef = AtomicReference<HttpURLConnection?>(null)
+        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+            if (cause is CancellationException) {
+                runCatching { connRef.getAndSet(null)?.disconnect() }
+            }
+        }
         var conn: HttpURLConnection? = null
         var status = 0
         var text = ""
@@ -58,6 +63,8 @@ actual object HttpTransport {
                 useCaches = false
                 for ((k, v) in headers) setRequestProperty(k, v)
             }
+            connRef.set(conn)
+            coroutineContext.ensureActive()
             if (body != null) {
                 conn.doOutput = true
                 conn.outputStream.use { it.write(body) }
@@ -102,15 +109,20 @@ actual object HttpTransport {
                     "conn=${connectCost}ms read=${readCost}ms len=$bodyLen url=${url.take(40)}",
                 )
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: IOException) {
+            coroutineContext.ensureActive()
             status = 0
             logNetFail(method, url, e)
         } catch (e: Exception) {
+            coroutineContext.ensureActive()
             status = 0
             logNetFail(method, url, e)
         } finally {
+            cancelHandle?.dispose()
             try {
-                conn?.disconnect()
+                connRef.getAndSet(null)?.disconnect()
             } catch (e: Exception) {
             }
         }
@@ -213,21 +225,16 @@ actual object HttpTransport {
         RawResponse(status, "", ByteArray(0), respHeaders)
     }
 
-    /** 记录网络请求失败的诊断日志，并附带目标主机的当前 DNS 解析地址以辅助定位网络或分流异常。 */
+    /** 记录网络请求失败的诊断日志；不做阻塞式 DNS 反查，避免网络抖动时诊断本身拖慢线程。 */
     private fun logNetFail(method: String, url: String, e: Exception) {
         val host = try {
             URL(url).host
         } catch (e2: Exception) {
             "?"
         }
-        val addrs = try {
-            InetAddress.getAllByName(host).joinToString(",") { it.hostAddress ?: "?" }
-        } catch (e2: Exception) {
-            "dns-fail"
-        }
         Log.w(
             "DY/Net",
-            "$method $host ${e.javaClass.simpleName}: ${e.message ?: ""} ip=[$addrs]",
+            "$method $host ${e.javaClass.simpleName}: ${e.message ?: ""}",
         )
     }
 }

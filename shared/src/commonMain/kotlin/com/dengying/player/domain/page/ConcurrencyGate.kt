@@ -215,11 +215,11 @@ class ConcurrencyGate(limit: Int, reservedForForeground: Int = 0) {
     }
 
     companion object {
-        /** 全局出站并发上限（默认 `6`）。 */
-        const val OUTBOUND_LIMIT = 6
+        /** 全局出站并发上限。 */
+        const val OUTBOUND_LIMIT = 12
 
         /** 保留给前台请求的并发空位数，确保详情、搜索与翻页请求在后台预搜活跃时仍可优先执行。 */
-        const val FOREGROUND_RESERVED = 2
+        const val FOREGROUND_RESERVED = 3
 
         /** 离线下载独立出站并发上限：与 API 闸门隔离，支撑 3 任务 × 多分片全速并发。 */
         const val DOWNLOAD_LIMIT = 48

@@ -828,7 +828,7 @@ suspend fun resolvePlayChain(
     /**
      * 换源兜底最多试几个候选。详情页保持全量（默认）；发现页传小值——
      * 它是**批量预解析**场景，跨源搜索一条就要 1-3s，全量候选会把
-     * 出网闸（OUTBOUND_LIMIT=6）堵死，中心项的起播延迟被拉到 10s 级。
+     * 出网闸堵死，中心项的起播延迟被拉到 10s 级。
      */
     altLimit: Int = Int.MAX_VALUE,
     /**
