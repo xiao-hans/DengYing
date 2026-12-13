@@ -38,8 +38,11 @@ import com.dengying.player.ui.pages.DiscoverPlaybackRules
 import com.dengying.player.ui.pages.DiscoverUrlCache
 import com.dengying.player.ui.prefs.PlaybackPrefs
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -58,6 +61,8 @@ data class AltItem(
     val vodName: String,
     /** 该候选源的正片集数，`-1` 表示尚未探测，由 [DetailViewModel.prefetchAltDetails] 后台补全。 */
     val epCount: Int = -1,
+    /** 候选源声明的年份；0 = 未知。仅用于详情页年份隔离，不进入序列化链路。 */
+    val year: Int = 0,
 )
 
 /**
@@ -97,6 +102,8 @@ class DetailViewModel(
         val errMsg: String = "",
         val altSources: List<AltItem> = emptyList(),
         val altLoading: Boolean = false,
+        /** 跨源候选搜索是否已收口（成功、失败或超时兜底），true 后不再显示「查找中」。 */
+        val altComplete: Boolean = false,
         /** 正在切换的目标源名称；非空时页面保留当前影片信息，仅选集区等待新源就绪。 */
         val switchingTo: String = "",
         val descOrder: Boolean = false,
@@ -146,6 +153,16 @@ class DetailViewModel(
     /** 标记跨源候选搜索是否已全部完成（区别于超时截断的阶段快照），供 [maybeAutoPickBestSource] 判定选源时机。 */
     private var altListFinal = false
 
+    /** 候选搜索是否已收口，防止迟到的 onBatch 把加载态重新点亮。 */
+    private var altComplete = false
+
+    /** 全页唯一的候选详情预拉闸门，跨批次复用，避免每批都新建信号量造成并发翻倍。 */
+    private val altPrefetchGate = Semaphore(ALT_PREFETCH_CONCURRENCY)
+    private val altPrefetchSeen = HashSet<String>()
+    private val altPrefetchLate = HashSet<String>()
+    private var altPrefetchGapCount = 0
+    private var altFinalWatchdog: Job? = null
+
     /** 导航副作用：需要跳到播放页 */
     var pendingPlayerRoute by mutableStateOf<String?>(null)
         private set
@@ -169,6 +186,16 @@ class DetailViewModel(
     private var curPic = pic
     private var curVodUri = vodUri
     private var resumeEp = resumeEpisode
+
+    /** 入口标题与年份：海报/搜索/发现页的原始名，作为本页身份基准。 */
+    private val homeTitle = name.trim()
+    private val homeYear = bridgeYear
+
+    /** 已启动候选搜索的身份（不是布尔），同身份重放不再重复起搜。 */
+    private var altsLaunchedFor: String? = null
+
+    /** 当前候选发布链路接受的身份；换身份后旧航班的迟到回调据此丢弃。 */
+    private var altExpectedIdentity: String? = null
 
     /** 详情请求序号：换源会并发起第二次 [loadDetail] 而旧协程仍在跑，旧结果不得覆盖新状态 */
     private var detailSeq = 0
@@ -234,7 +261,9 @@ class DetailViewModel(
                 state = state.copy(loading = false, errMsg = "片名为空，无法匹配片源")
                 return@start
             }
-            val keyword = TitleKey.searchKeyword(title)
+            val keyword =
+                TitleKey.altQueryPlan(title, bridgeYear).firstOrNull()?.text
+                    ?: TitleKey.searchKeyword(title)
 
             val cached = HomeBridgeCache.get(title, bridgeYear)
             val repository = repo
@@ -276,17 +305,6 @@ class DetailViewModel(
         PlaybackProbe.note("detail-open", "key=${UiDeps.detailCacheKey(curSource, curVodId)}")
         state = state.copy(loading = true, errMsg = "")
         viewModelScope.launch {
-            var altsLaunched = false
-            fun launchAltsIfNeeded() {
-                if (altsLaunched) return
-                altsLaunched = true
-                if (refetchAlts) {
-                    viewModelScope.launch { loadAltSources() }
-                } else {
-                    PlaybackProbe.note("detail-sources-refetch", "skip=true")
-                }
-            }
-
             try {
                 val src = CmsSources.byKey(curSource)
                 if (src == null) {
@@ -302,8 +320,13 @@ class DetailViewModel(
                             errMsg = "${src.name} 仅支持搜索，未开放详情。请从其他源打开同一部片",
                             loading = false,
                         )
-                    launchAltsIfNeeded()
+                    launchAltsIfNeeded(refetch = refetchAlts)
                     return@launch
+                }
+
+                // 详情能力校验通过后立即并行搜候选，不等详情网络返回。
+                if ((state.item?.vod_name ?: curName).isNotBlank()) {
+                    launchAltsIfNeeded(refetch = refetchAlts)
                 }
 
                 val cacheKey = UiDeps.detailCacheKey(curSource, curVodId)
@@ -336,7 +359,7 @@ class DetailViewModel(
                     if (hasCachedPlayable) {
                         state = state.copy(loading = false)
                         launchLocalIo()
-                        launchAltsIfNeeded()
+                        launchAltsIfNeeded(refetch = refetchAlts)
                         tryAutoPlay()
                     }
                 }
@@ -384,7 +407,7 @@ class DetailViewModel(
             }
             if (seq != detailSeq) return@launch
 
-            launchAltsIfNeeded()
+            launchAltsIfNeeded(refetch = refetchAlts)
 
             state = state.copy(loading = false)
             refreshEpState()
@@ -406,6 +429,7 @@ class DetailViewModel(
                 chooseDefaultLineIndex(lines)
             }
         state = state.copy(item = item, lines = lines, lineIdx = picked, switchingTo = "")
+        pruneAltSourcesByYear()
         refreshEpState()
         if (!contentShown) {
             contentShown = true
@@ -419,6 +443,19 @@ class DetailViewModel(
             preResolveSlot.resolved == null && !preResolveSlot.resolving
         ) {
             startPreResolve()
+        }
+    }
+
+    /** 详情年份到达后清掉不兼容候选；早先按 y0 启动的航班可能带回任意年份。 */
+    private fun pruneAltSourcesByYear() {
+        val year = altYear()
+        if (year <= 0) return
+        val before = state.altSources
+        val kept =
+            before.filter { it.year <= 0 || TitleKey.yearCompatible(year, it.year) }
+        if (kept.size != before.size) {
+            state = state.copy(altSources = kept)
+            PlaybackProbe.note("alt-year-prune", "n=${before.size - kept.size}")
         }
     }
 
@@ -464,18 +501,90 @@ class DetailViewModel(
     /** 当前源是否声明了播放链缺口（非空 = 该源当前不可播，见 PlaybackSession 门禁） */
     private fun currentSourceHasPlayGap(): Boolean = !CmsSources.byKey(curSource)?.playGap.isNullOrEmpty()
 
+    /** 当前页面的目标年份：入口年份优先，其次详情年份。 */
+    private fun altYear(): Int =
+        homeYear.takeIf { it > 0 } ?: state.item?.let { TitleKey.yearOf(it) } ?: 0
+
+    /** 本页仍有效的身份；用于只释放无关航班，保留入口名与当前源名的写法变体。 */
+    private fun pageIdentities(): Set<String> =
+        setOfNotNull(
+            TitleKey.altIdentity(homeTitle, homeYear),
+            TitleKey.altIdentity(curName, altYear()),
+            state.item?.vod_name?.let { TitleKey.altIdentity(it, altYear()) },
+        )
+
+    /**
+     * 按身份启动候选搜索；同一身份只启动一次，标题写法变化不重复起搜。
+     */
+    private fun launchAltsIfNeeded(
+        titleOverride: String? = null,
+        refetch: Boolean = true,
+    ) {
+        if (!refetch) {
+            PlaybackProbe.note("detail-sources-refetch", "skip=true")
+            return
+        }
+        val title =
+            titleOverride?.takeIf { it.isNotBlank() }
+                ?: state.item?.vod_name?.takeIf { it.isNotBlank() }
+                ?: curName.takeIf { it.isNotBlank() }
+                ?: return
+        val id = TitleKey.altIdentity(title, altYear()) ?: return
+        if (altsLaunchedFor == id) {
+            PlaybackProbe.note("detail-sources-refetch", "skip=true identity=$id")
+            return
+        }
+        // 先占位，避免两个调用在协程真正启动前重复起搜。
+        altsLaunchedFor = id
+        viewModelScope.launch { loadAltSources(title) }
+    }
+
     /**
      * 加载当前影片的跨源候选列表。
      *
-     * 与 [loadDetail] 并发启动并优先复用进程级缓存，命中缓存时不重复发起搜索。
+     * 与 [loadDetail] 并发启动并优先复用进程级缓存；只接受当前页面身份的回调。
      */
-    suspend fun loadAltSources() {
-        val title = state.item?.vod_name ?: curName
-        if (title.isEmpty() || curSource.isEmpty()) return
+    suspend fun loadAltSources(titleOverride: String? = null) {
+        val title =
+            titleOverride?.takeIf { it.isNotBlank() }
+                ?: state.item?.vod_name?.takeIf { it.isNotBlank() }
+                ?: curName
+        val year = altYear()
+        val expected =
+            TitleKey.altIdentity(title, year)
+                ?: run {
+                    state = state.copy(altLoading = false, altComplete = true)
+                    return
+                }
+        if (curSource.isEmpty()) return
 
-        state = state.copy(altLoading = true)
-        val expectedTitle = title
         val mySeq = ++altSeq
+        val identityChanged = altExpectedIdentity != expected
+        altsLaunchedFor = expected
+        altExpectedIdentity = expected
+        if (identityChanged || state.altSources.isEmpty()) {
+            altListFinal = false
+            altComplete = false
+            altPrefetchSeen.clear()
+            altPrefetchLate.clear()
+            altPrefetchGapCount = 0
+            state =
+                state.copy(
+                    altSources = if (identityChanged) emptyList() else state.altSources,
+                    altLoading = true,
+                    altComplete = false,
+                )
+        }
+        altFinalWatchdog?.cancel()
+        if (!altComplete) {
+            altFinalWatchdog = viewModelScope.launch {
+                delay(ALT_FINAL_WATCHDOG_MS)
+                if (mySeq == altSeq && !altComplete) {
+                    altComplete = true
+                    altLoadingUiComplete()
+                }
+            }
+        }
         try {
             val t0 = Clock.nowMs()
 
@@ -484,62 +593,99 @@ class DetailViewModel(
                 final: Boolean,
             ) {
                 if (mySeq != altSeq) return
-                if (state.item?.vod_name != expectedTitle && curName != expectedTitle) return
+                if (altComplete && !final) return
+                if (altExpectedIdentity != expected) return
+                val filtered =
+                    alts.filter { c ->
+                        year <= 0 || c.year <= 0 || TitleKey.yearCompatible(year, c.year)
+                    }
+                if (filtered.size != alts.size) {
+                    PlaybackProbe.note(
+                        "alt-year-drop",
+                        "title=${title.take(40)} n=${alts.size - filtered.size}",
+                    )
+                }
                 val probed = state.altSources.associate { (it.sourceKey to it.vodId) to it.epCount }
-                val mapped = ArrayList<AltItem>(alts.size)
-                for (a in alts) {
+                val merged = LinkedHashMap<String, AltItem>(filtered.size)
+                for (a in filtered) {
                     val s = CmsSources.byKey(a.sourceKey) ?: continue
-                    mapped +=
+                    val oldEp = probed[a.sourceKey to a.vodId] ?: -1
+                    val epCount =
+                        oldEp.takeIf { it > 0 }
+                            ?: if (a.sourceKey == curSource) currentEpCount().takeIf { it > 0 } ?: -1 else -1
+                    merged[a.sourceKey] =
                         AltItem(
                             sourceKey = a.sourceKey,
                             sourceName = s.name,
                             vodId = a.vodId,
                             vodName = a.vodName,
-                            epCount =
-                                probed[a.sourceKey to a.vodId]
-                                    ?: if (a.sourceKey == curSource) currentEpCount().takeIf { it > 0 } ?: -1 else -1,
+                            epCount = epCount,
+                            year = a.year,
                         )
                 }
+                // 阶段快照绝不回退已上屏的更大集合（乱序/缩水 batch 与 6s 快照共用此规则）。
+                for (old in state.altSources) {
+                    if (!merged.containsKey(old.sourceKey)) merged[old.sourceKey] = old
+                }
+                val mapped = merged.values.toList()
                 if (mapped.isEmpty() && !final) return
-                com.dengying.player.player.PlaybackProbe.note(
+                PlaybackProbe.note(
                     if (final) "alt-final" else "alt-batch",
-                    "title=$expectedTitle n=${mapped.size}",
+                    "title=$title n=${mapped.size}",
                 )
-                val hasAltCandidate = final || mapped.any { it.sourceKey != curSource }
-                state = state.copy(altSources = mapped, altLoading = !hasAltCandidate)
-                prefetchAltDetails(mapped)
+                state = state.copy(altSources = mapped, altLoading = !final, altComplete = final)
                 if (final) {
+                    altComplete = true
                     altListFinal = true
+                    altFinalWatchdog?.cancel()
                     viewModelScope.launch { maybeAutoPickBestSource() }
-                } else if (pickPhase == PickPhase.None && mapped.any { it.epCount > 0 }) {
+                } else if (pickPhase == PickPhase.None && mapped.any { it.sourceKey != curSource }) {
                     viewModelScope.launch { maybeAutoPickBestSource() }
                 }
+                prefetchAltDetails(mapped, final)
             }
 
             fun onBatch(alts: List<com.dengying.player.data.source.SourceRepository.AltCandidate>) {
-                applyAlts(alts, final = false)
+                if (!viewModelScope.isActive) return
+                viewModelScope.launch { applyAlts(alts, final = false) }
             }
 
             fun onFinal(alts: List<com.dengying.player.data.source.SourceRepository.AltCandidate>) {
+                if (!viewModelScope.isActive) return
                 viewModelScope.launch { applyAlts(alts, final = true) }
             }
 
+            repo.releaseAltSearch(pageIdentities())
             val alts =
                 repo.findAltSources(
                     repo.allSources(),
                     curSource,
                     title,
+                    year,
                     onBatch = ::onBatch,
                     onFinal = ::onFinal,
                 )
-            onBatch(alts)
-            com.dengying.player.player.PlaybackProbe.note(
+            applyAlts(alts, final = false)
+            PlaybackProbe.note(
                 "alt-sources-loaded",
                 "title=$title n=${alts.size} elapsed=${Clock.nowMs() - t0}",
             )
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
+            PlaybackProbe.note("alt-sources-error", "title=$title ${e::class.simpleName}")
+            if (mySeq == altSeq && !altComplete) {
+                altComplete = true
+                altLoadingUiComplete()
+            }
         }
-        if (mySeq == altSeq) state = state.copy(altLoading = false)
+    }
+
+    private fun altLoadingUiComplete() {
+        altFinalWatchdog?.cancel()
+        altListFinal = true
+        state = state.copy(altLoading = false, altComplete = true)
+        viewModelScope.launch { maybeAutoPickBestSource() }
     }
 
     /**
@@ -547,17 +693,34 @@ class DetailViewModel(
      *
      * 在主详情加载之后以最多 3 路并发执行，避免与主请求争抢带宽。
      */
-    private fun prefetchAltDetails(alts: List<AltItem>) {
+    private fun prefetchAltDetails(alts: List<AltItem>, final: Boolean) {
+        if (!viewModelScope.isActive) return
+        val currentHasGap = currentSourceHasPlayGap()
         val targets =
             alts.filter {
-                it.epCount < 0 && it.sourceKey != curSource &&
-                    CmsSources.byKey(it.sourceKey)?.let { s -> capsOf(s).detail } == true
+                if (it.epCount >= 0 || it.sourceKey == curSource) return@filter false
+                val src = CmsSources.byKey(it.sourceKey) ?: return@filter false
+                if (!capsOf(src).detail) return@filter false
+                val key = "${it.sourceKey}:${it.vodId}"
+                if (altPrefetchSeen.contains(key)) return@filter false
+                if (!final && altPrefetchLate.contains(key)) return@filter false
+                val eligible =
+                    final ||
+                        (currentHasGap && src.playGap == null &&
+                            altPrefetchGapCount < ALT_PREFETCH_GAP_EARLY)
+                if (!eligible) {
+                    altPrefetchLate.add(key)
+                    return@filter false
+                }
+                altPrefetchLate.remove(key)
+                altPrefetchSeen.add(key)
+                if (!final && currentHasGap && src.playGap == null) altPrefetchGapCount++
+                true
             }
         if (targets.isEmpty()) return
-        viewModelScope.launch(NetPriority.Background) {
-            val gate = Semaphore(ALT_PREFETCH_CONCURRENCY)
-            for (a in targets) {
-                launch { gate.withPermit { prefetchOne(a) } }
+        for (a in targets) {
+            viewModelScope.launch(NetPriority.Background) {
+                altPrefetchGate.withPermit { prefetchOne(a) }
             }
         }
     }
@@ -773,6 +936,8 @@ class DetailViewModel(
         pickSeq++
         pendingPlaySeq++
         preResolveSlot.invalidate()
+        val targetId = TitleKey.altIdentity(target.vodName, altYear())
+        val identityChanged = targetId != null && targetId != altsLaunchedFor
         curSource = target.sourceKey
         curVodId = target.vodId
         refreshDownloadsNow()
@@ -792,7 +957,15 @@ class DetailViewModel(
                 resumeNotice = "",
                 switchingTo = CmsSources.byKey(target.sourceKey)?.name ?: target.sourceKey,
             )
-        loadDetail(refetchAlts = false)
+        if (identityChanged) {
+            state =
+                state.copy(
+                    altSources = emptyList(),
+                    altComplete = false,
+                )
+            altPrefetchSeen.clear()
+        }
+        loadDetail(refetchAlts = identityChanged)
     }
 
     /** 切换当前影片的收藏状态，仅在本地持久化写入成功后更新界面状态。 */
@@ -1377,14 +1550,18 @@ class DetailViewModel(
 
     /** 并发检索同名资源的其他可用源作为内嵌播放兜底，返回首个解析成功的源与播放地址；无可用结果时返回 `null`。 */
     private suspend fun resolveInlineByAltSource(): Pair<String, String>? {
-        val vodName = state.item?.vod_name ?: curName
+        val vodName = state.item?.vod_name?.takeIf { it.isNotBlank() } ?: curName
         if (vodName.isEmpty() || curSource.isEmpty()) return null
+        val year = altYear()
 
         val alts =
             repo
-                .findAltSources(repo.allSources(), curSource, vodName)
+                .findAltSources(repo.allSources(), curSource, vodName, year)
                 .filter { it.sourceKey != curSource }
-        PlaybackProbe.note("inline-alt-sources", "n=${alts.size}")
+        PlaybackProbe.note(
+            "inline-alt-sources",
+            "n=${alts.size} id=${TitleKey.altIdentity(vodName, year)} y=$year",
+        )
         if (alts.isEmpty()) return null
 
         return kotlinx.coroutines.coroutineScope {
@@ -2035,6 +2212,7 @@ class DetailViewModel(
 
     /** ViewModel 销毁时兜底保存内嵌播放进度并清理资源；遵守 3 秒最小记录门槛，写入失败仅记录日志不弹窗提示。 */
     override fun onCleared() {
+        altFinalWatchdog?.cancel()
         homeBridgeRequest?.let(HomeBridgeRequests::cancel)
         homeBridgeRequest = null
         super.onCleared()
@@ -2179,6 +2357,12 @@ internal class ScreenFullscreenState(
 
 /** 候选源详情预拉的最大并发数，用于避免与主详情请求争抢网络带宽。 */
 private const val ALT_PREFETCH_CONCURRENCY = 3
+
+/** 当前源不可播时，允许在 final 前早预拉的候选数（支撑 FR-317 自动逃逸） */
+private const val ALT_PREFETCH_GAP_EARLY = 2
+
+/** 候选搜索收口兜底：预算快照与硬截止都失效时，避免「查找中」永久悬挂 */
+private const val ALT_FINAL_WATCHDOG_MS = 20_000L
 
 /** 单条候选预拉超时：超时视为该源不参与自动选源（不影响它作为手动 chip） */
 private const val ALT_PREFETCH_TIMEOUT_MS = 6_000L

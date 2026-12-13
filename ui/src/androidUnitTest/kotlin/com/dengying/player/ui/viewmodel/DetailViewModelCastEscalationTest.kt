@@ -9,10 +9,14 @@ import com.dengying.player.playback.cast.NoopCastController
 import com.dengying.player.platform.KeyValueStore
 import com.dengying.player.player.PlayerEngine
 import com.dengying.player.player.PlayerEngineHost
+import androidx.lifecycle.viewModelScope
 import com.dengying.player.player.PlayerListener
 import com.dengying.player.ui.UiDeps
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.job
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
@@ -106,6 +110,9 @@ class DetailViewModelCastEscalationTest {
         override fun surfaceCount(): Int = 1
     }
 
+    private val createdVms = mutableListOf<DetailViewModel>()
+    private val createdRepos = mutableListOf<com.dengying.player.data.source.SourceRepository>()
+
     @BeforeTest
     fun setUp() {
         Dispatchers.setMain(UnconfinedTestDispatcher())
@@ -113,6 +120,12 @@ class DetailViewModelCastEscalationTest {
 
     @AfterTest
     fun tearDown() {
+        runBlocking {
+            createdVms.forEach { it.viewModelScope.coroutineContext.job.cancelAndJoin() }
+            createdRepos.forEach { it.releaseAltSearch(null) }
+        }
+        createdVms.clear()
+        createdRepos.clear()
         CastOpenIntent.clear()
         PlaybackSession.stop()
         PlaybackSession.cancelProgressTickerForTest()
@@ -164,6 +177,8 @@ class DetailViewModelCastEscalationTest {
             engineHost = host,
             deps = deps,
         )
+        createdRepos += repo
+        createdVms += vm
         PlaybackSession.play(
             repo = repo,
             rawUrl = "https://jyzy.test/ep1.m3u8",

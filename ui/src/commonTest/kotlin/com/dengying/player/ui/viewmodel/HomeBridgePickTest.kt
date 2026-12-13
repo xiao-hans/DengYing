@@ -70,10 +70,15 @@ private fun TestScope.runBridgeTerminalStateScenario(
 @OptIn(ExperimentalCoroutinesApi::class)
 class HomeBridgePickTest {
 
-    private fun playable(name: String, source: String = "jyzy") = VideoItem(
+    private fun playable(
+        name: String,
+        source: String = "jyzy",
+        year: String = "",
+    ) = VideoItem(
         vod_name = name,
         vod_play_url = "第1集\$https://example.test/1.m3u8",
         _source = source,
+        vod_year = year,
     )
 
     @Test
@@ -521,5 +526,73 @@ class HomeBridgePickTest {
         HomeBridgeRequests.cancel(current)
         runCurrent()
         assertTrue(newCancelled)
+    }
+
+    @Test
+    fun poster_season3_never_falls_back_to_earlier_season() {
+        val hits = listOf(playable("咒术回战 第一季", year = "2020"))
+        assertNull(pickHomeBridgeHit(hits, "咒术回战 第三季", 2026))
+        assertNull(pickHomeBridgeHit(listOf(playable("咒术回战 第一季")), "咒术回战 第三季", 0))
+    }
+
+    @Test
+    fun poster_season3_prefers_season3_over_earlier_seasons() {
+        val all =
+            listOf(
+                playable("咒术回战 第一季", year = "2020"),
+                playable("咒术回战 第二季", year = "2023"),
+                playable("咒术回战 第三季", year = "2026"),
+            )
+        assertEquals(
+            "咒术回战 第三季",
+            pickHomeBridgeHit(all, "咒术回战 第三季", 2026)?.vod_name,
+        )
+
+        val sameYear =
+            listOf(
+                playable("咒术回战 第一季", year = "2026"),
+                playable("咒术回战 第三季", year = "2026"),
+            )
+        assertEquals(
+            "咒术回战 第三季",
+            pickHomeBridgeHit(sameYear, "咒术回战 第三季", 2026)?.vod_name,
+        )
+    }
+
+    @Test
+    fun season3_spellings_all_select_the_same_season() {
+        val spellings = listOf("咒术回战 第三季", "咒术回战第三季", "咒术回战 第3季")
+        for (name in spellings) {
+            val hits = listOf(playable(name, year = "2026"))
+            assertEquals(name, pickHomeBridgeHit(hits, "咒术回战 第三季", 2026)?.vod_name)
+        }
+        val hits = spellings.map { playable(it, year = "2026") }
+        assertEquals(
+            "咒术回战 第三季",
+            pickHomeBridgeHit(hits, "咒术回战 第三季", 2026)?.vod_name,
+        )
+    }
+
+    @Test
+    fun remake_outside_year_window_is_not_a_bridge_hit() {
+        assertNull(pickHomeBridgeHit(listOf(playable("沙丘", year = "1984")), "沙丘", 2021))
+        assertEquals(
+            "沙丘",
+            pickHomeBridgeHit(listOf(playable("沙丘", year = "2020")), "沙丘", 2021)?.vod_name,
+        )
+    }
+
+    @Test
+    fun home_bridge_keyword_is_query_compact() {
+        fun keyword(title: String, year: Int = 0) =
+            com.dengying.player.domain.search.TitleKey
+                .altQueryPlan(title, year)
+                .firstOrNull()
+                ?.text
+                ?: com.dengying.player.domain.search.TitleKey.searchKeyword(title)
+
+        assertEquals("咒术回战第三季", keyword("咒术回战 第三季"))
+        assertEquals("Breaking Bad", keyword("Breaking Bad"))
+        assertEquals("ReZero第三季", keyword("Re:Zero 第三季"))
     }
 }

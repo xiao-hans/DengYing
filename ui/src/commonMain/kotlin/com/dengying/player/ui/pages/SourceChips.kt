@@ -21,6 +21,23 @@ internal fun altLabel(a: AltItem): String =
     if (a.epCount > 0) "${a.sourceName} · 全${a.epCount}集" else a.sourceName
 
 /**
+ * 候选区状态文案四态：查找中（尚无其它源）/ 已找到 N 个仍在查找 / 暂无其它源 / 另有 N 个。
+ */
+internal fun altStatusText(
+    alts: List<AltItem>,
+    currentSourceKey: String,
+    complete: Boolean,
+): String {
+    val others = alts.count { it.sourceKey != currentSourceKey }
+    return when {
+        !complete && others == 0 -> "查找中…"
+        !complete -> "已找到 $others 个 · 继续查找…"
+        others == 0 -> "暂无其他源"
+        else -> "另有 $others 个"
+    }
+}
+
+/**
  * 切分播放源 chip 展示数量，返回「直接铺出的候选数」与「折叠进更多的候选数」。
  *
  * 当候选总数不超过 [max] 时全部铺出，折叠数为 0。

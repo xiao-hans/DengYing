@@ -883,65 +883,54 @@ internal fun pickHomeBridgeHit(
     hits: List<VideoItem>,
     title: String,
     year: Int? = null,
-): VideoItem? =
-    pickHomeBridgeHitStrict(hits, title, year) ?: pickHomeBridgeHitByTitle(hits, title)
+): VideoItem? = pickPlayable(hits, title, year, strict = false)
+
 internal fun pickHomeBridgeHitStrict(
     hits: List<VideoItem>,
     title: String,
     year: Int? = null,
-): VideoItem? {
-    val wanted = TitleKey.bridgeKey(title, year)
-    val playable =
-        hits.filter {
-            !it.vod_play_url.isNullOrBlank() && !looksLikeTrailer(it.vod_name)
-        }
-    return playable.firstOrNull {
-        year != null && year > 0 &&
-            TitleKey.bridgeKey(it.vod_name, TitleKey.yearOf(it)) == wanted
-    }
-}
+): VideoItem? = pickPlayable(hits, title, year, strict = true)
 
 /** 只认精确同名正片；用于跨源搜索提前返回，不能拿近似结果抢跑。 */
 internal fun pickExactPlayable(
     hits: List<VideoItem>,
     title: String,
     year: Int? = null,
-): VideoItem? =
-    pickExactPlayableStrict(hits, title, year) ?: pickHomeBridgeHitByTitle(hits, title)
+): VideoItem? = pickPlayable(hits, title, year, strict = false)
+
 internal fun pickExactPlayableStrict(
     hits: List<VideoItem>,
     title: String,
     year: Int? = null,
+): VideoItem? = pickPlayable(hits, title, year, strict = true)
+
+/**
+ * 统一桥接挑选：严格模式只接受 rank 0；宽松模式按 0 → 1 → 2 取最优，
+ * 预告/花絮/括号装饰及错季候选由 [TitleKey.bridgeHitRank] 拒绝。
+ */
+internal fun pickPlayable(
+    hits: List<VideoItem>,
+    title: String,
+    year: Int? = null,
+    strict: Boolean = false,
 ): VideoItem? {
-    val wanted = TitleKey.bridgeKey(title, year)
-    return hits.firstOrNull {
-        !it.vod_play_url.isNullOrBlank() &&
-            !looksLikeTrailer(it.vod_name) &&
-            year != null && year > 0 &&
-            TitleKey.bridgeKey(it.vod_name, TitleKey.yearOf(it)) == wanted
+    val y = year ?: 0
+    var best: VideoItem? = null
+    var bestRank = Int.MAX_VALUE
+    for (item in hits) {
+        if (item.vod_play_url.isNullOrBlank()) continue
+        val rank = TitleKey.bridgeHitRank(title, y, item.vod_name, TitleKey.yearOf(item)) ?: continue
+        if (strict && rank != 0) continue
+        if (rank < bestRank) {
+            best = item
+            bestRank = rank
+            if (rank == 0) break
+        }
     }
-}
-/** 严格年轮无命中时只按精确片名兜底，不比较年份。 */
-private fun pickHomeBridgeHitByTitle(hits: List<VideoItem>, title: String): VideoItem? {
-    val playable = hits.filter {
-        !it.vod_play_url.isNullOrBlank() &&
-            !looksLikeTrailer(it.vod_name)
-    }
-    val wanted = TitleKey.bridgeKey(title)
-    val targetBase = TitleKey.bridgeBaseKey(title)
-    if (targetBase.isNotEmpty()) {
-        playable.firstOrNull { TitleKey.bridgeBaseKey(it.vod_name) == targetBase }?.let { return it }
-    }
-    return playable.firstOrNull { TitleKey.bridgeKey(it.vod_name) == wanted }
+    return best
 }
 
 internal const val HOME_BRIDGE_TIMEOUT_MS = 4000L
 
 internal val HOME_BRIDGE_FIRST_WAVE =
     setOf("jyzy", "huyazy", "hhzy", "baofeng", "tv189", "lzi", "ah_wencai", "ah_duboku")
-
-private fun looksLikeTrailer(name: String): Boolean =
-    listOf(
-        "预告", "花絮", "特辑", "解说", "片段", "抢先版", "枪版",
-        "幕后", "彩蛋", "番外", "短片", "第0集", "0集",
-    ).any(name::contains)

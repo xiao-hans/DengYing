@@ -597,7 +597,7 @@ private fun InfoBlock(item: VideoItem) {
 @Composable
 private fun AltSourceBlock(
     alts: List<AltItem>,
-    loading: Boolean,
+    complete: Boolean,
     currentSourceKey: String,
     switchingTo: String,
     onSwitch: (AltItem) -> Unit,
@@ -628,11 +628,12 @@ private fun AltSourceBlock(
                 color = Palette.TextPrimary,
             )
             Text(
-                text = when {
-                    switchingTo.isNotEmpty() -> "切换到 $switchingTo…"
-                    loading -> "查找中…"
-                    else -> "另有 ${alts.count { it.sourceKey != currentSourceKey }} 个"
-                },
+                text =
+                    if (switchingTo.isNotEmpty()) {
+                        "切换到 ${CmsSources.byKey(switchingTo)?.name ?: switchingTo}…"
+                    } else {
+                        altStatusText(alts, currentSourceKey, complete)
+                    },
                 style = MaterialTheme.typography.labelMedium,
                 color = Palette.TextSecondary,
                 modifier = Modifier.padding(start = 8.dp),
@@ -751,7 +752,7 @@ private fun DetailSecondaryBlock(
     if (s.altLoading || s.altSources.isNotEmpty()) {
         AltSourceBlock(
             alts = s.altSources,
-            loading = s.altLoading,
+            complete = s.altComplete,
             currentSourceKey = s.sourceKey,
             switchingTo = s.switchingTo,
             onSwitch = { vm.switchToSource(it) },
