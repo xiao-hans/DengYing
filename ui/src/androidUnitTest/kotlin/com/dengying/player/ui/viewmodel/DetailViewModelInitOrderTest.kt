@@ -9,9 +9,12 @@ import com.dengying.player.platform.KeyValueStore
 import com.dengying.player.player.NullPlayerEngine
 import com.dengying.player.player.PlayerEngine
 import com.dengying.player.player.PlayerEngineHost
+import androidx.lifecycle.viewModelScope
 import com.dengying.player.ui.UiDeps
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
@@ -54,8 +57,17 @@ class DetailViewModelInitOrderTest {
         override fun surfaceCount(): Int = 0
     }
 
+    private val createdVms = mutableListOf<DetailViewModel>()
+    private val createdRepos = mutableListOf<com.dengying.player.data.source.SourceRepository>()
+
     @AfterTest
     fun tearDown() {
+        runBlocking {
+            createdVms.forEach { it.viewModelScope.coroutineContext.job.cancelAndJoin() }
+            createdRepos.forEach { it.releaseAltSearch(null) }
+        }
+        createdVms.clear()
+        createdRepos.clear()
         Dispatchers.resetMain()
     }
 
@@ -124,6 +136,8 @@ class DetailViewModelInitOrderTest {
                 engineHost = deps.engineHost,
                 deps = deps,
             )
+            createdRepos += repo
+            createdVms += vm
 
             assertEquals("仙逆", vm.state.item?.vod_name)
             assertTrue(

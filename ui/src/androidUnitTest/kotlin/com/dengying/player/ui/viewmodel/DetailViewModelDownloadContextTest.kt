@@ -11,15 +11,20 @@ import com.dengying.player.platform.KeyValueStore
 import com.dengying.player.player.NullPlayerEngine
 import com.dengying.player.player.PlayerEngine
 import com.dengying.player.player.PlayerEngineHost
+import androidx.lifecycle.viewModelScope
 import com.dengying.player.ui.UiDeps
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestDispatcher
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeoutOrNull
@@ -58,6 +63,9 @@ class DetailViewModelDownloadContextTest {
     }
 
     private lateinit var kv: MemoryKv
+    private val createdVms = mutableListOf<DetailViewModel>()
+    private val createdRepos = mutableListOf<com.dengying.player.data.source.SourceRepository>()
+    private var testMainDispatcher: TestDispatcher? = null
 
     @BeforeTest
     fun setUp() {
@@ -70,6 +78,24 @@ class DetailViewModelDownloadContextTest {
 
     @AfterTest
     fun tearDown() {
+        val scheduler = testMainDispatcher?.scheduler
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        runBlocking {
+            createdVms.forEach { vm ->
+                val job = vm.viewModelScope.coroutineContext.job
+                job.cancel()
+                withTimeoutOrNull(5_000L) {
+                    while (!job.isCompleted) {
+                        scheduler?.runCurrent()
+                        delay(10)
+                    }
+                }
+            }
+            createdRepos.forEach { it.releaseAltSearch(null) }
+        }
+        testMainDispatcher = null
+        createdVms.clear()
+        createdRepos.clear()
         DownloadCenter.clearAll()
         DownloadStorage.deleteAll()
         Dispatchers.resetMain()
@@ -78,6 +104,7 @@ class DetailViewModelDownloadContextTest {
     @Test
     fun switchingSourceDuringResolveKeepsOriginalSourceAndVodId() = runBlocking {
         val mainDispatcher = StandardTestDispatcher()
+        testMainDispatcher = mainDispatcher
         Dispatchers.setMain(mainDispatcher)
 
         val store = Store(kv).also { it.init() }
@@ -129,6 +156,8 @@ class DetailViewModelDownloadContextTest {
             engineHost = deps.engineHost,
             deps = deps,
         )
+        createdRepos += repo
+        createdVms += vm
         vm.resolveDownloadForTest = { src, vod, _ ->
             resolveStarted.complete(src to vod)
             releaseResolve.await()
