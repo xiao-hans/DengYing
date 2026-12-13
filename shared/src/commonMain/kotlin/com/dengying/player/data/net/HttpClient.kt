@@ -28,6 +28,22 @@ object HttpClient {
         connectMs: Int,
         readMs: Int,
     ) -> HttpResult)? = null
+    /** 仅测试注入：伪造文本 POST，生产恒为 null */
+    internal var postForTest: (suspend (
+        url: String,
+        body: String,
+        headers: Map<String, String>?,
+        connectMs: Int,
+        readMs: Int,
+    ) -> HttpResult)? = null
+    /** 仅测试注入：伪造二进制 POST，生产恒为 null */
+    internal var postBinaryForTest: (suspend (
+        url: String,
+        body: ByteArray,
+        headers: Map<String, String>?,
+        connectMs: Int,
+        readMs: Int,
+    ) -> HttpBinaryResult)? = null
     /** 仅测试注入：伪造流式请求，生产恒为 null */
     internal var streamingForTest: (suspend (
         url: String,
@@ -236,6 +252,7 @@ object HttpClient {
         readMs: Int = 10000,
         accept: String = "application/json, text/plain, */*",
     ): HttpResult {
+        postForTest?.let { return it(url, body, headers, connectMs, readMs) }
         val r = send(
             "POST", url, body.encodeToByteArray(),
             mergeHeaders(headers, accept), connectMs, readMs, false,
@@ -251,6 +268,7 @@ object HttpClient {
         connectMs: Int = 8000,
         readMs: Int = 10000,
     ): HttpBinaryResult {
+        postBinaryForTest?.let { return it(url, body, headers, connectMs, readMs) }
         val r = send("POST", url, body, mergeHeaders(headers), connectMs, readMs, true)
         return (r as? HttpBinaryResult) ?: HttpBinaryResult(0, ByteArray(0), 0)
     }

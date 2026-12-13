@@ -6,6 +6,9 @@ import com.dengying.player.core.PlayResolveResult
 import com.dengying.player.core.VideoItem
 import com.dengying.player.data.net.HttpClient
 import com.dengying.player.platform.Clock
+import com.dengying.player.platform.PlatformLock
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 
 /**
  * 桔子（橘汁 JuZhi）网络适配器，负责 `zone`/搜索/详情/换链端点的 HTTP 收发、6 小时二级公钥缓存与经 [JuzhiRoot.resolve] 获取的动态根域调度。
@@ -17,22 +20,44 @@ object JuzhiAdapter {
     private const val CONNECT_MS = 8000
     private const val READ_MS = 10000
     private const val SECOND_KEY_TTL = 6 * 60 * 60 * 1000L
+    private const val NEGATIVE_TTL_MS = 60_000L
 
     private var cachedSecondKey: String = ""
     private var cachedSecondAt: Long = 0
     private var cachedUuid: String = ""
+    private var secondKeyFailAt: Long = 0L
+    private val lock = PlatformLock()
+
+    /** 仅测试注入：固定当前时刻，生产为 null */
+    internal var nowMsForTest: (() -> Long)? = null
+
+    private fun now(): Long = nowMsForTest?.invoke() ?: Clock.nowMs()
+
+    /** 清空二级公钥、设备标识与负缓存，供单测隔离进程级 object 状态 */
+    internal fun resetForTest() {
+        lock.withLock {
+            cachedSecondKey = ""
+            cachedSecondAt = 0L
+            cachedUuid = ""
+            secondKeyFailAt = 0L
+        }
+        nowMsForTest = null
+    }
 
     private fun deviceUuid(): String {
-        if (cachedUuid.isNotEmpty()) return cachedUuid
-        cachedUuid = JuzhiParser.newUuid()
-        return cachedUuid
+        lock.withLock { cachedUuid }.takeIf { it.isNotEmpty() }?.let { return it }
+        val created = JuzhiParser.newUuid()
+        return lock.withLock {
+            if (cachedUuid.isEmpty()) cachedUuid = created
+            cachedUuid
+        }
     }
 
     /** 构造 v5 请求头 */
     private fun v5Headers(secondLevelPublic: String): Map<String, String> =
         JuzhiParser.v5Headers(
             secondLevelPublic = secondLevelPublic,
-            ts = Clock.nowMs(),
+            ts = now(),
             randomStr = JuzhiParser.rnd(16),
             uuid = deviceUuid(),
         )
@@ -46,14 +71,22 @@ object JuzhiAdapter {
 
     /** 取二级公钥（缓存 6 小时） */
     private suspend fun secondLevelKey(base: String, force: Boolean): String {
-        if (force) {
-            cachedSecondKey = ""
-            cachedSecondAt = 0
+        val now = now()
+        val cached = lock.withLock {
+            if (force) {
+                cachedSecondKey = ""
+                cachedSecondAt = 0
+            }
+            val failedRecently =
+                secondKeyFailAt != 0L && now - secondKeyFailAt < NEGATIVE_TTL_MS
+            when {
+                failedRecently -> ""
+                cachedSecondKey.isNotEmpty() && (now - cachedSecondAt) < SECOND_KEY_TTL -> cachedSecondKey
+                else -> null
+            }
         }
-        val now = Clock.nowMs()
-        if (cachedSecondKey.isNotEmpty() && (now - cachedSecondAt) < SECOND_KEY_TTL) {
-            return cachedSecondKey
-        }
+        if (cached != null) return cached
+        if (!currentCoroutineContext().isActive) return ""
 
         val randomStr = JuzhiParser.rnd(16)
         val body = JuzhiParser.zoneRequestBytes(now, randomStr)
@@ -62,12 +95,21 @@ object JuzhiAdapter {
         val r = HttpClient.postBinary(
             "$base/api/v5/find/app/zone", body, headers, CONNECT_MS, READ_MS,
         )
-        if (r.status != 200) return ""
+        if (r.status != 200) {
+            val droppedAtGate = r.status == 0 && r.elapsedMs == 0L
+            if (!droppedAtGate && currentCoroutineContext().isActive) {
+                lock.withLock { secondKeyFailAt = now() }
+            }
+            return ""
+        }
 
         val second = JuzhiParser.zoneKeyOf(r.bytes)
         if (second.isNotEmpty()) {
-            cachedSecondKey = second
-            cachedSecondAt = now
+            lock.withLock {
+                cachedSecondKey = second
+                cachedSecondAt = now
+                secondKeyFailAt = 0L
+            }
         }
         return second
     }
@@ -89,16 +131,17 @@ object JuzhiAdapter {
         if (r.status == 200) {
             val data = JuzhiParser.apiDataOf(r.bytes)
             if (data != null) return data
-            return null
+            if (!currentCoroutineContext().isActive) return null
+            val refreshed = secondLevelKey(base, true)
+            if (refreshed.isEmpty() || refreshed == second) return null
+            val r2 = HttpClient.postBinary(
+                "$base$path", body, v5Headers(refreshed), CONNECT_MS, READ_MS,
+            )
+            if (r2.status != 200) return null
+            return JuzhiParser.apiDataOf(r2.bytes)
         }
 
-        val refreshed = secondLevelKey(base, true)
-        if (refreshed.isEmpty() || refreshed == second) return null
-        val r2 = HttpClient.postBinary(
-            "$base$path", body, v5Headers(refreshed), CONNECT_MS, READ_MS,
-        )
-        if (r2.status != 200) return null
-        return JuzhiParser.apiDataOf(r2.bytes)
+        return null
     }
 
     /** 搜索 */

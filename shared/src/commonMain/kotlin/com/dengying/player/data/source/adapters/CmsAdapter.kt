@@ -51,18 +51,28 @@ object CmsAdapter {
         return pickSearchResult(pair[0], pair[1], source)
     }
 
-    /** 跨源候选搜索：只发 detail 端点，endpoint 没数据时才回落 videolist */
+    /** 跨源候选搜索：只发 detail 端点，endpoint 没数据时才回落 videolist；非 200 直接失败，不补发第二请求。 */
     suspend fun searchQuick(source: CmsSource, keyword: String): FetchResult {
         val kw = enc(keyword)
         val detailUrl = "${source.api}?ac=detail&wd=$kw"
-        val r1 = CmsParser.fill(
-            HttpClient.getText(detailUrl, SEARCH_CONNECT_MS, SEARCH_READ_MS), source, 1,
-        )
+        val raw = HttpClient.get(detailUrl, null, SEARCH_CONNECT_MS, SEARCH_READ_MS)
+        if (raw.status != 200) {
+            val reason = if (raw.status == 0 && raw.elapsedMs == 0L) "cancelled" else "HTTP ${raw.status}"
+            return CmsParser.failed(source, 1, reason)
+        }
+        val r1 = CmsParser.fill(raw.body, source, 1)
         if (r1.hasData) return r1
         val listUrl = "${source.api}?ac=videolist&wd=$kw"
+        val rawList = HttpClient.get(listUrl, null, SEARCH_CONNECT_MS, SEARCH_READ_MS)
+        if (rawList.status != 200) {
+            val reason =
+                if (rawList.status == 0 && rawList.elapsedMs == 0L) "cancelled"
+                else "HTTP ${rawList.status}"
+            return CmsParser.failed(source, 1, reason)
+        }
         return pickSearchResult(
             detailText = "",
-            listText = HttpClient.getText(listUrl, SEARCH_CONNECT_MS, SEARCH_READ_MS),
+            listText = rawList.body,
             source = source,
             detailFallback = r1,
         )
