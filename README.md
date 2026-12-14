@@ -74,10 +74,9 @@ harmony/  鸿蒙壳工程（DevEco Studio / hvigor），不参与 Gradle 构建
 
 ## 当前状态
 
-当前版本 **1.8.2 / 1000802**（Android / iOS / 鸿蒙三端版本声明一致）。
+当前版本 **1.8.3 / 1000803**（Android / iOS / 鸿蒙三端版本声明一致）。
 
-- **Android**：在 `1.8.1` 基线上，修复网络请求取消不生效与失败重复请求的问题（协程取消时断开连接、Guapi 登录与 Juzhi 二级密钥增加 60 秒失败缓存、出站并发闸门由 6 路提至 12 路并预留 3 路给前台），并将详情页跨源候选改为按片名身份与季数匹配（逐源独立探测，首批快照 6 秒落地、18 秒收口，候选区区分「查找中…」「已找到 N 个 · 继续查找…」「暂无其他源」）；`1.8.2` 的单元测试、`:app:assembleRelease` 与真机核验待构建后补（DLNA/GMS 真实接收端投屏与 6 小时前台服务配额超时亦未在本版复验）。
-  - DLNA 投屏通道：SSDP 发现、设备描述解析、AVTransport 播放控制与状态轮询；与 GMS Cast 由 `CompositeCastController` 合并成一路，协议判定逻辑可离线单测，socket 与 HTTP 留在 `:app`。
-- **iOS**：已同步三端 `1.8.2 / 1000802` 及上述网络取消/失败缓存与详情页跨源匹配修复（21 路明文 HTTP 直播在 iOS 真机受 ATS 策略限制不可播）；`1.8.2` 的 `iosArm64`/`iosSimulatorArm64` klib 编译待构建后补；framework 链接、Xcode 构建、模拟器与真机运行未验证，需 macOS。
-- **鸿蒙**：已同步三端 `1.8.2 / 1000802` 及上述网络取消/失败缓存与详情页跨源匹配修复；`1.8.2 / 1000802` 的 `:ui:linkDebugSharedOhosArm64` / `:ui:linkDebugSharedOhosX64` 链接与 hvigor 未签名 HAP 待重新构建后补（入口为 `pages/ComposePage`，挂载 `ComposeArkUIViewController` 与共享 `DengYingNavHost`）；模拟器/真机上的页面交互、播放与大文件下载行为仍待 HDC 设备实测验证。
+- **Android**：在 `1.8.2` 基线上，修复首页桥接与聚合搜索「先到元信息源（如 `tv189`）占键顶掉后到可播 CMS 源」的通类契约冲突——`SourceRepository` 引入共享 `DedupAccumulator`（按可播等级原位升级、`TitleKey.yearOf` 口径对齐、`revision` 驱动 `onPartial` 唤醒），`IndexViewModel.pickHomeBridgeHit` 追加受能力位与季/年规则约束的 `pickDetailFallback`。已完成 1,410 项全量无缓存单测、`:app:assembleRelease`（`CN=DengYing` 固定证书）、MuMu Android 15（`tv189` 开启对照）及 `vivo V2419A` Release 包原地覆盖与首页海报进详情播放验收（DLNA/GMS 真实接收端投屏与 6 小时前台服务配额超时未在本版复验）。
+- **iOS**：已同步三端 `1.8.3 / 1000803` 与上述首页桥接可播性升级修复（21 路明文 HTTP 直播在 iOS 真机受 ATS 策略限制不可播）；`iosArm64` / `iosSimulatorArm64` klib 编译已于 `2f66fcd` 验证通过；framework 链接、Xcode 构建、模拟器与真机运行未验证，需 macOS。
+- **鸿蒙**：已同步三端 `1.8.3 / 1000803` 与上述修复，已完成 `1.8.3` `:ui:linkDebugSharedOhosX64`（`113,141,136` B）/ `:ui:linkDebugSharedOhosArm64`（`117,614,472` B）串行链接及 DevEco `hvigor` 未签名 `DengYing-1.8.3-unsigned.hap`（`66,657,076` B）打包（入口为 `pages/ComposePage`，挂载 `ComposeArkUIViewController` 与共享 `DengYingNavHost`）；模拟器/真机上的页面交互、播放与大文件下载行为仍待 HDC 设备实测验证。
   - **DLNA 投屏通道**（`app/playback/cast/dlna`）：SSDP 发现 + 设备描述解析 + `SetAVTransportURI` / `Play` / `Seek` 下发 + `GetTransportInfo` 每 2 秒轮询状态；与原有 GMS Cast 由 `CompositeCastController` 合并成一路对上。国内电视/投影/机顶盒普遍没有 Cast 认证也不带 Play 服务，此前只走 GMS 的表现是「投屏按钮能点，一台设备都搜不到」。协议判定逻辑放在 `shared/.../cast/dlna`（`Ssdp` / `DlnaDescription` / `DlnaSoap`），可离线单测；socket 与 HTTP 留在 `:app`。**已完成真机联调：vivo V2505A 与电脑端自建 DLNA 渲染器（只验协议、不出画面），同网 10.15.191.0/24 下拉起设备 → SetAVTransportURI → Play → GetTransportInfo 轮询 → Stop 后回手机续播，全链路通过；真实电视 / 盒子 / 投影尚未验证。**
