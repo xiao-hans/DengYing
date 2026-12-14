@@ -284,17 +284,16 @@ class SourceRepository {
                     .thenBy { it.speed }
             )
 
-        val merged = ArrayList<VideoItem>()
-        val seen = HashSet<String>()
+        val dedup = DedupAccumulator()
         val mergedLock = PlatformLock()
-        var lastNotified = 0
+        var lastNotifiedRev = -1L
         fun publish(force: Boolean = false) {
             val snap = mergedLock.withLock {
-                if (merged.isEmpty() || (!force && merged.size == lastNotified)) {
+                if (dedup.isEmpty || (!force && dedup.revision == lastNotifiedRev)) {
                     null
                 } else {
-                    lastNotified = merged.size
-                    ArrayList(merged)
+                    lastNotifiedRev = dedup.revision
+                    dedup.snapshot()
                 }
             }
             if (snap != null) onPartial?.invoke(SearchRelevance.rank(snap, keyword))
@@ -305,7 +304,7 @@ class SourceRepository {
         val tasks = enabled.map { s ->
             scope.async {
                 val r = try {
-                    search(s, keyword)
+                    searchForTest?.invoke(s, keyword, false) ?: search(s, keyword)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -315,20 +314,8 @@ class SourceRepository {
 
                 if (session != searchSessionSeq) return@async
 
-                val added = mergedLock.withLock {
-                    var n = 0
-                    if (r.hasData) {
-                        for (it in r.items) {
-                            val k = TitleKey.ofRaw(it.vod_name, it.vod_year)
-                            if (seen.contains(k)) continue
-                            seen.add(k)
-                            merged.add(it)
-                            n++
-                        }
-                    }
-                    n
-                }
-                if (added > 0) publish()
+                val changed = r.hasData && mergedLock.withLock { dedup.ingest(r.items, s) }
+                if (changed) publish()
             }
         }
 
@@ -342,7 +329,7 @@ class SourceRepository {
             if (!currentCoroutineContext().isActive) throw e
             false
         }
-        val snapshot = mergedLock.withLock { ArrayList(merged) }
+        val snapshot = mergedLock.withLock { dedup.snapshot() }
         if (!finished) {
             scope.launch {
                 try {
@@ -393,17 +380,16 @@ class SourceRepository {
             .sortedBy { orderIndex[it.key] ?: Int.MAX_VALUE }
         val lateWave = enabled.filter { it.key !in firstWaveKeys }
         val clock = PageClock(nowMsForTest())
-        val merged = ArrayList<VideoItem>()
-        val seen = HashSet<String>()
+        val dedup = DedupAccumulator()
         val mergedLock = PlatformLock()
-        var lastNotified = 0
+        var lastNotifiedRev = -1L
         fun publish(force: Boolean = false) {
             val snap = mergedLock.withLock {
-                if (merged.isEmpty() || (!force && merged.size == lastNotified)) {
+                if (dedup.isEmpty || (!force && dedup.revision == lastNotifiedRev)) {
                     null
                 } else {
-                    lastNotified = merged.size
-                    SearchRelevance.rank(ArrayList(merged), keyword)
+                    lastNotifiedRev = dedup.revision
+                    SearchRelevance.rank(dedup.snapshot(), keyword)
                 }
             }
             if (snap != null) onPartial(snap)
@@ -435,17 +421,8 @@ class SourceRepository {
             noteOutcome(source.key, result.outcome.toHealthSignal())
             if (session != searchSessionSeq || !result.hasData) return
             recordAltSeed(source.key, result.items)
-            val added = mergedLock.withLock {
-                var n = 0
-                for (item in result.items) {
-                    val key = TitleKey.ofRaw(item.vod_name, item.vod_year)
-                    if (!seen.add(key)) continue
-                    merged.add(item)
-                    n++
-                }
-                n
-            }
-            if (added > 0) publish()
+            val changed = mergedLock.withLock { dedup.ingest(result.items, source) }
+            if (changed) publish()
         }
 
         val firstTasks = firstWave.map { source ->
@@ -478,7 +455,7 @@ class SourceRepository {
             if (!currentCoroutineContext().isActive) throw e
             false
         }
-        val snapshot = mergedLock.withLock { ArrayList(merged) }
+        val snapshot = mergedLock.withLock { dedup.snapshot() }
         if (!finished) {
             scope.launch {
                 try {
@@ -1485,3 +1462,59 @@ data class TypeIdMap(
     /** 顶级 + 全部子分类 id，逐个拉取后合并 */
     val subTypeIds: List<Int>,
 )
+
+private class DedupAccumulator {
+    private val items = ArrayList<VideoItem>()
+    private val indexByKey = HashMap<String, Int>()
+    private val ranks = ArrayList<Int>()
+    var revision = 0L
+        private set
+    val isEmpty: Boolean get() = items.isEmpty()
+
+    fun ingest(incoming: List<VideoItem>, source: CmsSource): Boolean {
+        var changed = false
+        for (item in incoming) {
+            val key = TitleKey.of(item.vod_name, TitleKey.yearOf(item))
+            val rank = ingestRank(item, source)
+            val index = indexByKey[key]
+            if (index == null) {
+                indexByKey[key] = items.size
+                items.add(item)
+                ranks.add(rank)
+            } else if (rank < ranks[index]) {
+                items[index] = carryDisplayMetadata(items[index], item)
+                ranks[index] = rank
+            } else {
+                continue
+            }
+            changed = true
+        }
+        if (changed) revision++
+        return changed
+    }
+
+    fun snapshot(): ArrayList<VideoItem> = ArrayList(items)
+
+    private fun ingestRank(item: VideoItem, source: CmsSource): Int = when {
+        source.playGap != null -> 2
+        !item.vod_play_url.isNullOrBlank() -> 0
+        source.caps.detail -> 1
+        else -> 2
+    }
+
+    private fun carryDisplayMetadata(old: VideoItem, winner: VideoItem): VideoItem = winner.copy(
+        vod_pic = winner.vod_pic.ifBlank { old.vod_pic },
+        vod_pic_land = winner.vod_pic_land.ifBlank { old.vod_pic_land },
+        vod_subtitle = winner.vod_subtitle.ifBlank { old.vod_subtitle },
+        vod_rating = winner.vod_rating.ifBlank { old.vod_rating },
+        vod_genre = winner.vod_genre.ifBlank { old.vod_genre },
+        vod_badge = winner.vod_badge.ifBlank { old.vod_badge },
+        vod_remarks = winner.vod_remarks?.takeIf { it.isNotBlank() } ?: old.vod_remarks,
+        vod_area = winner.vod_area?.takeIf { it.isNotBlank() } ?: old.vod_area,
+        vod_lang = winner.vod_lang?.takeIf { it.isNotBlank() } ?: old.vod_lang,
+        vod_actor = winner.vod_actor?.takeIf { it.isNotBlank() } ?: old.vod_actor,
+        vod_director = winner.vod_director?.takeIf { it.isNotBlank() } ?: old.vod_director,
+        vod_content = winner.vod_content?.takeIf { it.isNotBlank() } ?: old.vod_content,
+        type_name = winner.type_name?.takeIf { it.isNotBlank() } ?: old.type_name,
+    )
+}
