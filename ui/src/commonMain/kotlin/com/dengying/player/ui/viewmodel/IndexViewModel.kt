@@ -884,6 +884,25 @@ internal fun pickHomeBridgeHit(
     title: String,
     year: Int? = null,
 ): VideoItem? = pickPlayable(hits, title, year, strict = false)
+    ?: pickDetailFallback(hits, title, year)
+
+private fun pickDetailFallback(hits: List<VideoItem>, title: String, year: Int?): VideoItem? {
+    var best: VideoItem? = null
+    var bestRank = Int.MAX_VALUE
+    for (item in hits) {
+        if (!item.vod_play_url.isNullOrBlank()) continue
+        val source = CmsSources.byKey(item._source) ?: continue
+        if (source.playGap != null || !source.caps.detail) continue
+        if (item.vod_id <= 0 && item.vod_uri.isNullOrBlank()) continue
+        val rank = TitleKey.bridgeHitRank(title, year ?: 0, item.vod_name, TitleKey.yearOf(item)) ?: continue
+        if (rank < bestRank) {
+            best = item
+            bestRank = rank
+            if (rank == 0) break
+        }
+    }
+    return best
+}
 
 internal fun pickHomeBridgeHitStrict(
     hits: List<VideoItem>,
