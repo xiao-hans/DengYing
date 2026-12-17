@@ -15,6 +15,8 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import com.dengying.player.playback.ForegroundResumePlan
 import com.dengying.player.playback.PlaybackEngineHolder
+import com.dengying.player.playback.PlaybackSession
+import com.dengying.player.playback.restrictToSingleEngineResume
 import com.dengying.player.playback.planForegroundResume
 import com.dengying.player.download.DownloadServiceController
 import com.dengying.player.player.PlaybackProbe
@@ -55,17 +57,22 @@ class MainActivity : ComponentActivity() {
                 val engine = PlaybackEngineHolder.peek()
                 val preview = PlaybackEngineHolder.previewEngineIfAny()
                 val previewPlaying = preview != null && preview !== engine && preview.playWhenReady
-                resumeAfterStop = planForegroundResume(
+                val session = PlaybackSession.currentState()
+                val sessionEngine = PlaybackSession.engineOrNull()
+                val sessionOnPreview =
+                    session.hasSession && sessionEngine != null && sessionEngine === preview
+                val basePlan = planForegroundResume(
                     mainWasPlaying = engine?.playWhenReady == true,
                     previewWasPlaying = previewPlaying,
                     surfaceCount = PlaybackEngineHolder.surfaceCount(),
                 )
+                resumeAfterStop = restrictToSingleEngineResume(basePlan, sessionOnPreview)
                 engine?.pause()
                 if (preview !== engine) preview?.pause()
                 PlaybackProbe.note(
                     "foreground-stop",
                     "main=${resumeAfterStop.resumeMain} preview=${resumeAfterStop.resumePreview} " +
-                        "surfaces=${PlaybackEngineHolder.surfaceCount()}",
+                        "chosenPreview=$sessionOnPreview surfaces=${PlaybackEngineHolder.surfaceCount()}",
                 )
             }
 
@@ -73,16 +80,28 @@ class MainActivity : ComponentActivity() {
                 DownloadServiceController.check(this@MainActivity)
                 val wanted = resumeAfterStop
                 resumeAfterStop = ForegroundResumePlan(resumeMain = false, resumePreview = false)
-                val resume = planForegroundResume(
+                val base = planForegroundResume(
                     mainWasPlaying = wanted.resumeMain,
                     previewWasPlaying = wanted.resumePreview,
                     surfaceCount = PlaybackEngineHolder.surfaceCount(),
                 )
+                val session = PlaybackSession.currentState()
+                val sessionOnPreview =
+                    session.hasSession &&
+                        PlaybackSession.engineOrNull() === PlaybackEngineHolder.previewEngineIfAny()
+                val resume = restrictToSingleEngineResume(base, sessionOnPreview)
                 if (!resume.any) return
                 val engine = PlaybackEngineHolder.peek()
                 val preview = PlaybackEngineHolder.previewEngineIfAny()
-                if (resume.resumeMain) engine?.play()
-                if (resume.resumePreview && preview !== null && preview !== engine) preview.play()
+                val chosen =
+                    when {
+                        resume.resumeMain && resume.resumePreview ->
+                            if (sessionOnPreview) preview else engine
+                        resume.resumeMain -> engine
+                        else -> preview
+                    }
+                PlaybackEngineHolder.pauseEnginesExcept(chosen)
+                chosen?.play()
                 PlaybackProbe.note(
                     "foreground-resume",
                     "main=${resume.resumeMain} preview=${resume.resumePreview}",

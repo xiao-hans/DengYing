@@ -74,10 +74,14 @@ fun PlayerScreen(
     }
 
     DisposableEffect(Unit) {
-        com.dengying.player.ui.UiDepsHolder.get().engineHost.surfaceActive()
+        val host = com.dengying.player.ui.UiDepsHolder.get().engineHost
+        host.surfaceActive()
+        host.setHandoffInProgress(false)
+        com.dengying.player.ui.viewmodel.PlayerRouteHandoff.confirm()
         fullscreen.enter(landscape = true)
         onDispose {
-            com.dengying.player.ui.UiDepsHolder.get().engineHost.surfaceInactive()
+            host.surfaceInactive()
+            host.setHandoffInProgress(false)
         }
     }
 

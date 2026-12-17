@@ -1,6 +1,7 @@
 package com.dengying.player.ui.pages
 
 import com.dengying.player.core.VideoItem
+import com.dengying.player.core.capsOf
 import kotlin.random.Random
 
 /** 发现页无限流：每批追加的条数（滚近尾部 +1 批） */
@@ -66,5 +67,5 @@ internal fun playableInDiscover(
 ): Boolean {
     val key = item._source ?: return false
     val src = com.dengying.player.core.CmsSources.byKey(key) ?: return false
-    return repo.isSourceEnabled(src) && src.playGap.isNullOrEmpty()
+    return repo.isSourceEnabled(src) && src.playGap.isNullOrEmpty() && capsOf(src).detail
 }

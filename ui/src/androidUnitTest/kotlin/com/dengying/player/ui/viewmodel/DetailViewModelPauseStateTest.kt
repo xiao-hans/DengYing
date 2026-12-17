@@ -7,6 +7,9 @@ import com.dengying.player.data.store.Store
 import com.dengying.player.playback.PlaybackSession
 import com.dengying.player.playback.cast.NoopCastController
 import com.dengying.player.platform.KeyValueStore
+import com.dengying.player.ui.pages.DiscoverReturnController
+import com.dengying.player.ui.pages.DiscoverReturnHandoff
+import com.dengying.player.ui.pages.DiscoverUrlCache
 import com.dengying.player.player.PlayerEngine
 import com.dengying.player.player.PlayerEngineHost
 import com.dengying.player.player.PlayerListener
@@ -26,6 +29,7 @@ import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
 /** 校验详情页内嵌与全屏共用状态机在暂停、暂停态拖动进度条及再次点击恢复时的 `isPlaying` 一致性。 */
@@ -46,9 +50,14 @@ class DetailViewModelPauseStateTest {
         }
     }
 
-    private class Media3LikeEngine : PlayerEngine {
+    private class Media3LikeEngine(
+        private val events: MutableList<String>? = null,
+        private val tag: String = "",
+    ) : PlayerEngine {
         private val listeners = mutableListOf<PlayerListener>()
         private var ready = false
+        var setMediaCount = 0
+            private set
         override var currentUrl: String? = null
             private set
         override var currentPosition: Long = 0L
@@ -59,6 +68,7 @@ class DetailViewModelPauseStateTest {
             private set
 
         override fun setMedia(url: String, headersJson: String, startPositionMs: Long) {
+            setMediaCount++
             currentUrl = url
             currentPosition = startPositionMs
             ready = false
@@ -66,6 +76,7 @@ class DetailViewModelPauseStateTest {
         }
 
         override fun play() {
+            events?.add("$tag-play")
             playWhenReady = true
             if (ready && !isPlaying) {
                 isPlaying = true
@@ -74,6 +85,7 @@ class DetailViewModelPauseStateTest {
         }
 
         override fun pause() {
+            events?.add("$tag-pause")
             val wasPlaying = isPlaying
             playWhenReady = false
             isPlaying = false
@@ -119,10 +131,36 @@ class DetailViewModelPauseStateTest {
     private class Host(private val eng: Media3LikeEngine) : PlayerEngineHost {
         override fun engine(): PlayerEngine = eng
         override fun peek(): PlayerEngine = eng
-        override fun surfaceActive() = Unit
-        override fun surfaceInactive() = Unit
+        private var surfaces = 0
+        var activeCalls = 0
+            private set
+        var inactiveCalls = 0
+            private set
+        override fun surfaceActive() {
+            surfaces++
+            activeCalls++
+        }
+        override fun surfaceInactive() {
+            if (surfaces > 0) surfaces--
+            inactiveCalls++
+            if (surfaces == 0) eng.pause()
+        }
         override fun forceRelease() = Unit
-        override fun surfaceCount(): Int = 1
+        override fun surfaceCount(): Int = surfaces
+    }
+
+    private class DualHost(
+        private val main: Media3LikeEngine,
+        private val preview: Media3LikeEngine,
+    ) : PlayerEngineHost {
+        override fun engine(): PlayerEngine = main
+        override fun peek(): PlayerEngine = main
+        override fun previewEngine(): PlayerEngine = preview
+        override fun previewEngineIfAny(): PlayerEngine = preview
+        override fun surfaceActive() {}
+        override fun surfaceInactive() {}
+        override fun forceRelease() = Unit
+        override fun surfaceCount(): Int = 0
     }
 
     private val createdVms = mutableListOf<DetailViewModel>()
@@ -182,7 +220,7 @@ class DetailViewModelPauseStateTest {
             pic = "",
             vodUri = "",
             resumeEpisode = -1,
-            autoPlayRequested = false,
+            autoPlayRequested = true,
             repo = repo,
             store = store,
             engineHost = host,
@@ -203,6 +241,75 @@ class DetailViewModelPauseStateTest {
         )
         vm.attachInlineSurface()
         return vm to engine
+    }
+
+    @Test
+    fun playInlineRegistersSurfaceActiveBeforeDiscoverDispose() {
+        val calls = mutableListOf<String>()
+        val kv = MemoryKv()
+        val store = Store(kv).also { kotlinx.coroutines.runBlocking { it.init() } }
+        val repo = SourceRepository()
+        val pageCache = PageCache(kv)
+        val detailCache = LruCache<String, VideoItem>(16)
+        val altCache = LruCache<String, List<AltItem>>(16)
+        val item = VideoItem(
+            vod_id = 47015L,
+            vod_name = "未预加载测试片",
+            vod_play_from = "线路1",
+            vod_play_url = "第1集\$https://jyzy.test/ep1.m3u8",
+            _source = "jyzy",
+        )
+        detailCache.put(UiDeps.detailCacheKey("jyzy", 47015L), item)
+        com.dengying.player.ui.pages.DiscoverUrlCache.put(
+            com.dengying.player.ui.pages.DiscoverUrlCache.key("jyzy", 47015L, 0),
+            "https://jyzy.test/ep1.m3u8",
+            "",
+            false,
+        )
+        val engine = Media3LikeEngine()
+        val host = Host(engine)
+        host.surfaceActive()
+        PlaybackSession.init(host)
+        PlaybackSession.cancelProgressTickerForTest()
+        val deps = object : UiDeps {
+            override val sources = repo
+            override val store = store
+            override val pageCache = pageCache
+            override val engineHost = host
+            override val castController = NoopCastController
+            override val isDebug = false
+            override val altSourceCache = altCache
+            override val detailCache = detailCache
+        }
+        calls += "before-construct"
+        val vm = DetailViewModel(
+            vodId = 47015L,
+            source = "jyzy",
+            name = "未预加载测试片",
+            pic = "",
+            vodUri = "",
+            resumeEpisode = -1,
+            autoPlayRequested = false,
+            repo = repo,
+            store = store,
+            engineHost = host,
+            deps = deps,
+        )
+        createdVms += vm
+        calls += "after-construct stateEps=${vm.currentEps().size} surfaceCalls=${host.activeCalls}"
+
+        vm.playInline(0)
+        calls += "after-play surfaceCalls=${host.activeCalls}"
+
+        assertTrue(host.activeCalls >= 1, "playInline 起播前必须立即登记详情页 surface; calls=$calls")
+        assertTrue(host.surfaceCount() >= 1)
+
+        host.surfaceInactive()
+
+        assertTrue(host.surfaceCount() >= 1, "DiscoverPane.onDispose 抵消 Discover 的 surface 后，详情页登记必须保留")
+        assertTrue(engine.playWhenReady, "Discover 注销后详情页主引擎必须保持起播请求")
+        engine.emitReady(2_400_000L)
+        assertTrue(engine.isPlaying, "Discover 注销不得冻结详情页新起播的 main 引擎")
     }
 
     @Test
@@ -248,5 +355,228 @@ class DetailViewModelPauseStateTest {
         // 缓冲完成后就绪不应把图标翻回暂停图标
         engine.emitReady(2_780_416L)
         assertFalse(vm.inlineState.isPlaying, "缓冲期暂停后 onReady 不得显示正在播放")
+    }
+
+    @Test
+    fun toggleInlinePlayResumePausesActivePreviewEngine() {
+        val events = mutableListOf<String>()
+        val kv = MemoryKv()
+        val store = Store(kv).also { kotlinx.coroutines.runBlocking { it.init() } }
+        val repo = SourceRepository()
+        val pageCache = PageCache(kv)
+        val detailCache = LruCache<String, VideoItem>(16)
+        val altCache = LruCache<String, List<AltItem>>(16)
+        val item = VideoItem(
+            vod_id = 47014L,
+            vod_name = "第二个信号",
+            vod_play_from = "线路1",
+            vod_play_url = "第1集\$https://jyzy.test/ep1.m3u8",
+            _source = "jyzy",
+        )
+        detailCache.put(UiDeps.detailCacheKey("jyzy", 47014L), item)
+
+        val main = Media3LikeEngine(events, "main")
+        val preview = Media3LikeEngine(events, "preview")
+        val host = DualHost(main, preview)
+        PlaybackSession.init(host)
+        PlaybackSession.cancelProgressTickerForTest()
+
+        val deps = object : UiDeps {
+            override val sources = repo
+            override val store = store
+            override val pageCache = pageCache
+            override val engineHost = host
+            override val castController = NoopCastController
+            override val isDebug = false
+            override val altSourceCache = altCache
+            override val detailCache = detailCache
+        }
+
+        val vm = DetailViewModel(
+            vodId = 47014L,
+            source = "jyzy",
+            name = "第二个信号",
+            pic = "",
+            vodUri = "",
+            resumeEpisode = -1,
+            autoPlayRequested = true,
+            repo = repo,
+            store = store,
+            engineHost = host,
+            deps = deps,
+        )
+        createdVms += vm
+        PlaybackSession.play(
+            repo = repo,
+            rawUrl = "https://jyzy.test/ep1.m3u8",
+            title = "第二个信号",
+            vodName = "第二个信号",
+            vodId = 47014L,
+            source = "jyzy",
+            vodUri = "",
+            episodeIndex = 0,
+            episodeName = "第1集",
+            preResolved = "https://jyzy.test/ep1.m3u8",
+        )
+        vm.attachInlineSurface()
+
+        main.emitReady(2_400_000L)
+        assertTrue(main.isPlaying, "主引擎就绪后应在播放")
+        // 详情页内嵌点击暂停，切回 resume 分支
+        vm.toggleInlinePlay()
+        assertFalse(vm.inlineState.isPlaying)
+        assertFalse(main.playWhenReady)
+
+        // 预览引擎处于播放态
+        preview.play()
+        preview.emitReady(2_400_000L)
+        assertTrue(preview.isPlaying)
+        events.clear()
+
+        vm.toggleInlinePlay()
+
+        assertFalse(preview.isPlaying, "恢复内嵌播放前必须暂停仍在播放的预览引擎")
+        assertFalse(preview.playWhenReady)
+        assertTrue(main.playWhenReady || main.isPlaying, "主引擎应恢复播放")
+        val previewPauseIdx = events.indexOf("preview-pause")
+        val mainPlayIdx = events.indexOf("main-play")
+        assertTrue(previewPauseIdx >= 0, "预览引擎必须收到 pause；events=$events")
+        assertTrue(mainPlayIdx > previewPauseIdx, "必须先暂停预览引擎再恢复主引擎；events=$events")
+    }
+
+    private class DiscoverFixture(
+        val vm: DetailViewModel,
+        val main: Media3LikeEngine,
+        val preview: Media3LikeEngine,
+        val episodeUrl: String,
+        val awaiting: Boolean,
+    )
+
+    private fun createDiscoverFixture(
+        vodId: Long = 47014L,
+        source: String = "jyzy",
+        awaiting: Boolean = true,
+        stalePreviewUrl: String = "https://jyzy.test/stale.m3u8",
+    ): DiscoverFixture {
+        val kv = MemoryKv()
+        val store = Store(kv).also { kotlinx.coroutines.runBlocking { it.init() } }
+        val repo = SourceRepository()
+        val pageCache = PageCache(kv)
+        val detailCache = LruCache<String, VideoItem>(16)
+        val altCache = LruCache<String, List<AltItem>>(16)
+        val episodeUrl = "https://jyzy.test/ep1.m3u8"
+        val item = VideoItem(
+            vod_id = vodId,
+            vod_name = "第二个信号",
+            vod_play_from = "线路1",
+            vod_play_url = "第1集\$$episodeUrl#第2集\$https://jyzy.test/ep2.m3u8",
+            _source = source,
+        )
+        detailCache.put(UiDeps.detailCacheKey(source, vodId), item)
+        DiscoverUrlCache.put(DiscoverUrlCache.key(source, vodId, 0), episodeUrl, "", false)
+
+        val main = Media3LikeEngine()
+        val preview = Media3LikeEngine()
+        preview.setMedia(stalePreviewUrl, "", 0L)
+        val host = DualHost(main, preview)
+        PlaybackSession.init(host)
+        PlaybackSession.cancelProgressTickerForTest()
+        if (awaiting) DiscoverReturnController().begin(vodId, source, 0, 1L)
+
+        val deps = object : UiDeps {
+            override val sources = repo
+            override val store = store
+            override val pageCache = pageCache
+            override val engineHost = host
+            override val castController = NoopCastController
+            override val isDebug = false
+            override val altSourceCache = altCache
+            override val detailCache = detailCache
+        }
+        val vm = DetailViewModel(
+            vodId = vodId,
+            source = source,
+            name = "第二个信号",
+            pic = "",
+            vodUri = "",
+            resumeEpisode = -1,
+            autoPlayRequested = true,
+            repo = repo,
+            store = store,
+            engineHost = host,
+            deps = deps,
+        )
+        createdVms += vm
+        return DiscoverFixture(vm, main, preview, episodeUrl, awaiting)
+    }
+
+    private fun DiscoverFixture.emitReady() {
+        preview.emitReady(2_400_000L)
+    }
+
+    @Test
+    fun discoverUnresolvedCardPlaysOnPreviewAndDetaches() {
+        val fixture = createDiscoverFixture()
+        fixture.vm.playInline(0)
+
+        assertTrue(PlaybackSession.engineOrNull() === fixture.preview)
+        assertEquals(0, fixture.main.setMediaCount)
+        assertEquals(fixture.episodeUrl, fixture.preview.currentUrl)
+        assertFalse(PlaybackSession.currentState().adoptedPreview)
+    }
+
+    @Test
+    fun releaseInlineKeepsPreviewPlayingForUnresolvedCard() = runBlocking {
+        val fixture = createDiscoverFixture()
+        fixture.vm.playInline(0)
+        fixture.emitReady()
+        assertTrue(fixture.preview.isPlaying)
+
+        fixture.vm.releaseInline()
+
+        assertTrue(fixture.preview.isPlaying)
+        assertEquals(true, DiscoverReturnHandoff.payload.value?.keptPlaying)
+        assertFalse(PlaybackSession.currentState().hasSession)
+    }
+
+    @Test
+    fun releaseInlinePausedReturnDoesNotKeepPlaying() = runBlocking {
+        val fixture = createDiscoverFixture()
+        fixture.vm.playInline(0)
+        fixture.emitReady()
+        fixture.vm.pauseInline()
+        assertFalse(fixture.preview.isPlaying)
+
+        fixture.vm.releaseInline()
+
+        assertFalse(fixture.preview.isPlaying)
+        assertEquals(false, DiscoverReturnHandoff.payload.value?.keptPlaying)
+        assertEquals(true, DiscoverReturnHandoff.payload.value?.hasMedia)
+        assertEquals(false, DiscoverReturnHandoff.payload.value?.wasPlaying)
+    }
+
+    @Test
+    fun releaseInlineOtherEpisodeDoesNotKeepPlaying() = runBlocking {
+        val fixture = createDiscoverFixture()
+        fixture.vm.playInline(0)
+        fixture.emitReady()
+        fixture.vm.playInline(1)
+        fixture.emitReady()
+
+        fixture.vm.releaseInline()
+
+        assertEquals(false, DiscoverReturnHandoff.payload.value?.keptPlaying)
+        assertEquals(1, DiscoverReturnHandoff.payload.value?.episodeIndex)
+        assertFalse(fixture.preview.isPlaying)
+    }
+
+    @Test
+    fun nonDiscoverEntryNeverUsesPreviewEngine() {
+        val fixture = createDiscoverFixture(awaiting = false)
+        fixture.vm.playInline(0)
+
+        assertTrue(PlaybackSession.engineOrNull() === fixture.main)
+        assertEquals(fixture.episodeUrl, fixture.main.currentUrl)
+        assertNotEquals(fixture.episodeUrl, fixture.preview.currentUrl)
     }
 }

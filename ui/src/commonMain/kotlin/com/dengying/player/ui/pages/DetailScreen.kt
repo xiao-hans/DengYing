@@ -186,6 +186,7 @@ fun DetailScreen(
     val backStackEntry = androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner.current
         as? androidx.navigation.NavBackStackEntry
     androidx.compose.runtime.DisposableEffect(backStackEntry) {
+        val lc = backStackEntry?.lifecycle
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             when (event) {
                 androidx.lifecycle.Lifecycle.Event.ON_STOP -> {
@@ -200,9 +201,16 @@ fun DetailScreen(
                 else -> Unit
             }
         }
-        backStackEntry?.lifecycle?.addObserver(observer)
+        lc?.addObserver(observer)
+        if (vm.pendingPlayerRoute == null &&
+            lc != null &&
+            lc.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) &&
+            vm.canResumeInlineFromPlayer()
+        ) {
+            vm.resumeInlineIfPlaying()
+        }
         onDispose {
-            backStackEntry?.lifecycle?.removeObserver(observer)
+            lc?.removeObserver(observer)
             vm.releaseInline()
         }
     }

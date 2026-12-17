@@ -66,6 +66,38 @@ internal object CastOpenIntent {
     }
 }
 
+/** 详情页 → 独立 Player 路由交接的确认令牌（M8）。 */
+internal object PlayerRouteHandoff {
+    private var nextToken: Long = 0L
+    private var activeToken: Long = 0L
+    private var confirmedToken: Long = 0L
+
+    fun begin(): Long {
+        activeToken = ++nextToken
+        confirmedToken = 0L
+        return activeToken
+    }
+
+    fun confirm() {
+        if (activeToken != 0L) confirmedToken = activeToken
+    }
+
+    fun isConfirmed(token: Long): Boolean = token != 0L && confirmedToken == token
+
+    fun clear(token: Long) {
+        if (activeToken == token) {
+            activeToken = 0L
+            if (confirmedToken == token) confirmedToken = 0L
+        }
+    }
+
+    internal fun resetForTest() {
+        nextToken = 0L
+        activeToken = 0L
+        confirmedToken = 0L
+    }
+}
+
 /**
  * 设备发现多久没有结果就给出终态提示。
  *
@@ -816,6 +848,7 @@ class PlayerViewModel(
             PlaybackProbe.note("startEngine-no-engine")
             return
         }
+        engineHost.pauseEnginesExcept(eng)
 
         if (startedUrl == resolvedUrl) {
             val pending = consumePendingResume()
@@ -997,7 +1030,12 @@ class PlayerViewModel(
             return
         }
         val e = engine ?: return
-        if (state.isPlaying) e.pause() else e.play()
+        if (state.isPlaying) {
+            e.pause()
+        } else {
+            engineHost.pauseEnginesExcept(e)
+            e.play()
+        }
     }
 
     /**
@@ -1585,6 +1623,7 @@ class PlayerViewModel(
                 if (!accepted) {
                     onCastFailure(CastUtil.Stage.Link, hasAddress = resolvedUrl.isNotEmpty())
                 } else {
+                    runCatching { engineHost.pauseEnginesExcept(null) }
                     runCatching { (engine ?: engineHost.peek())?.pause() }
                     state = state.copy(castMsg = "正在投屏…", castHandshaking = true, isPlaying = false)
                 }
@@ -1641,6 +1680,7 @@ class PlayerViewModel(
         castPausedAtMs = -1L
         val activeEngine = engine ?: engineHost.peek()
         runCatching {
+            engineHost.pauseEnginesExcept(activeEngine)
             activeEngine?.seekTo(resumeAt)
             activeEngine?.play()
         }
@@ -1736,6 +1776,7 @@ class PlayerViewModel(
                 )
             }
         }
+        engineHost.setHandoffInProgress(false)
         engineHost.surfaceInactive()
         bindEngine(null)
     }
@@ -1775,6 +1816,7 @@ class PlayerViewModel(
                     if (sessionEngine != null && sessionEngine !== engine) {
                         bindEngine(sessionEngine)
                     }
+                    engineHost.pauseEnginesExcept(engine)
                     val eng = engine
                     val engineMatches = eng != null && eng.currentUrl == s.url
                     val adoptedTotalTime =
