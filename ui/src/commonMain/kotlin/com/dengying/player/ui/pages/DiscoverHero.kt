@@ -1,5 +1,7 @@
 package com.dengying.player.ui.pages
 
+import com.dengying.player.player.PlaybackProbe
+
 /**
  * 发现页卡片画面平移进入详情页内嵌位的一次性几何坐标交接器。
  *
@@ -42,12 +44,18 @@ internal object DiscoverHandoff {
         val positionMs: Long,
         val vodId: Long,
         val source: String,
+        /** 生成该 url 的那张卡自己的直链；必须与 [url] 相同。 */
+        val originResolvedUrl: String,
     )
 
     private var payload: Payload? = null
 
     fun record(payload: Payload) {
         if (payload.url.isBlank()) return
+        if (payload.originResolvedUrl.isBlank() || payload.originResolvedUrl != payload.url) {
+            PlaybackProbe.note("handoff-reject", "origin-mismatch len=${payload.url.length}")
+            return
+        }
         this.payload = payload
     }
 

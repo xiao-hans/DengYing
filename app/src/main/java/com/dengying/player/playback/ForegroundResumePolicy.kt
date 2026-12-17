@@ -19,3 +19,16 @@ fun planForegroundResume(
     resumeMain = shouldResumeAfterStop(mainWasPlaying, surfaceCount),
     resumePreview = shouldResumeAfterStop(previewWasPlaying, surfaceCount),
 )
+
+/**
+ * 前台恢复最多只允许恢复一个引擎：若退后台前主/预览同时被判定为可恢复，
+ * 按会话实际所在引擎（[sessionOnPreview]）选其一，否则默认主引擎。
+ */
+fun restrictToSingleEngineResume(
+    plan: ForegroundResumePlan,
+    sessionOnPreview: Boolean,
+): ForegroundResumePlan {
+    if (!plan.resumeMain || !plan.resumePreview) return plan
+    return if (sessionOnPreview) ForegroundResumePlan(resumeMain = false, resumePreview = true)
+    else ForegroundResumePlan(resumeMain = true, resumePreview = false)
+}

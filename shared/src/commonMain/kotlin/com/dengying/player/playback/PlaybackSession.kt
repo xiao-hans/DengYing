@@ -60,6 +60,10 @@ object PlaybackSession {
         val isPreview: Boolean = false,
         /** 直播会话：不可暂停/seek，播完/出错不换源。 */
         val live: Boolean = false,
+        /** 当前会话是否实际接管了宿主预览引擎（仅真正绑定预览引擎时为 true）。 */
+        val adoptedPreview: Boolean = false,
+        /** 跨源换线/全片升级使用的年份桶；0 = 未知。 */
+        val year: Int = 0,
     ) {
         /** 是否存在可恢复的会话（详情页内嵌位据此决定恢复还是空态） */
         val hasSession: Boolean get() = url.isNotEmpty() && status != Status.Idle
@@ -76,6 +80,15 @@ object PlaybackSession {
         vodName: String,
         episodeIndex: Int,
     ) -> PlayChainResult?)? = null
+
+    /** 仅测试注入：替换试看热升级全片检索，生产恒为 null。 */
+    internal var findFullSourceForTest: (suspend (
+        repo: com.dengying.player.data.source.SourceRepository,
+        source: String,
+        vodName: String,
+        episodeIndex: Int,
+        year: Int,
+    ) -> Pair<String, String>?)? = null
 
     private var playSeq: Long = 0L
     private var playJob: kotlinx.coroutines.Job? = null
@@ -132,7 +145,12 @@ object PlaybackSession {
 
     /** 按用户意图起播或保持暂停：后台链路收尾必须走这里，不能直连 `play()` */
     private fun applyIntent(e: PlayerEngine) {
-        if (playIntent) e.play() else e.pause()
+        if (playIntent) {
+            host?.pauseEnginesExcept(e)
+            e.play()
+        } else {
+            e.pause()
+        }
     }
 
     fun currentState(): State = _state.value
@@ -160,6 +178,9 @@ object PlaybackSession {
         altUrls: List<String> = emptyList(),
         localFile: Boolean = false,
         live: Boolean = false,
+        year: Int = 0,
+        /** 发现页首集入口专用：预览引擎装着别的流时，也优先把本会话绑到预览引擎上（不接管、不跳过 setMedia）。 */
+        preferPreviewEngine: Boolean = false,
     ) {
         val isLocal = localFile || rawUrl.startsWith("file://", ignoreCase = true)
         val directMedia = live || isLocal
@@ -187,6 +208,7 @@ object PlaybackSession {
                         status = Status.Error,
                         errMsg = "该源暂不可播：${gapSrc.playGap}",
                         buffering = false,
+                        adoptedPreview = false,
                     )
                 return
             }
@@ -197,7 +219,14 @@ object PlaybackSession {
                 prev.live != live ||
                 prev.vodId != vodId || prev.source != source || prev.episodeIndex != episodeIndex
         val upfrontUrl = if (directMedia) rawUrl else preResolved ?: ""
-        val handoffPreview = if (live) null else previewHolding(upfrontUrl)
+        val handoffPreview =
+            if (live) {
+                null
+            } else {
+                host
+                    ?.previewEngineIfAny()
+                    ?.takeIf { it.adoptableMedia(upfrontUrl) }
+            }
         val holding = if (live) null else (handoffPreview ?: engineHolding(upfrontUrl))
         _state.value =
             if (holding != null) {
@@ -217,6 +246,8 @@ object PlaybackSession {
                     buffering = false,
                     curTime = holding.currentPosition,
                     totalTime = holding.duration.takeIf { it > 0 } ?: prev.totalTime,
+                    adoptedPreview = false,
+                    year = year,
                 )
             } else {
                 prev.copy(
@@ -235,6 +266,8 @@ object PlaybackSession {
                     buffering = false,
                     curTime = if (switchingEpisode) safeStartAtMs else prev.curTime,
                     totalTime = if (switchingEpisode) 0L else prev.totalTime,
+                    adoptedPreview = false,
+                    year = year,
                 )
             }
 
@@ -253,7 +286,7 @@ object PlaybackSession {
                 /** 本次是否接管了发现页的预览引擎（见下方交接段） */
                 var adoptedPreview: PlayerEngine? = null
                 if (!directMedia && url.isEmpty()) {
-                    val resolved = resolveChain(repo, rawUrl, source, vodId, altUrls)
+                    val resolved = resolveChain(repo, rawUrl, source, vodId, altUrls, year)
                     if (reqSeq != playSeq) return@launch
                     if (resolved == null) {
                         _state.value =
@@ -261,6 +294,7 @@ object PlaybackSession {
                                 status = Status.Error,
                                 errMsg = "该线路地址解析失败，候选线路均不可用",
                                 buffering = false,
+                                adoptedPreview = false,
                             )
                         return@launch
                     }
@@ -276,30 +310,45 @@ object PlaybackSession {
                 }
                 if (reqSeq != playSeq) return@launch
 
-                val preview =
-                    if (live) {
-                        null
+                val adopted = if (live) null else host?.previewEngineIfAny()?.takeIf { it.adoptableMedia(url) }
+                val preferred =
+                    if (adopted == null && preferPreviewEngine && !live && url.isNotEmpty()) {
+                        // 只认「独立于主引擎的预览实例」；单引擎平台 previewEngine() === peek()，此处返回 null，
+                        // 保持 iOS/鸿蒙 现有行为（走 ensureEngine()，不做伪交接）。
+                        host?.previewEngine()?.takeIf { it !== host?.peek() }
                     } else {
-                        host
-                            ?.previewEngineIfAny()
-                            ?.takeIf { it.holdingMedia(url) }
+                        null
                     }
-                if (preview != null && (engine !== preview || lastSetUrl != url)) {
-                    engine?.takeIf { it !== preview }?.pause()
-                    engine = preview
-                    adoptedPreview = preview
-                    bindListener(preview)
-                    lastSetUrl = url
-                    PlaybackProbe.note(
-                        "session-adopt-preview",
-                        "len=${url.length} eng=${preview.hashCode()} sameUrl=true playing=${preview.isPlaying}",
-                    )
+                val bound = adopted ?: preferred
+                if (bound != null) {
+                    if (engine !== bound) {
+                        host?.pauseEnginesExcept(bound)
+                        engine?.takeIf { it !== bound }?.pause()
+                        engine = bound
+                        bindListener(bound)
+                        PlaybackProbe.note(
+                            if (adopted != null) "session-adopt-preview" else "session-prefer-preview",
+                            "len=${url.length} eng=${bound.hashCode()} playing=${bound.isPlaying}",
+                        )
+                    }
+                    if (adopted != null) {
+                        // 预览引擎确实已装着这条流：接管，跳过 setMedia
+                        lastSetUrl = url
+                        adoptedPreview = adopted
+                        _state.value = _state.value.copy(adoptedPreview = true, year = year)
+                    } else {
+                        // 显式换绑：预览引擎装的是别的流，必须清掉 lastSetUrl 逼出 setMedia，
+                        // 且 adoptedPreview 保持 null，避免触发 waitTrialTail 等接管专用逻辑
+                        lastSetUrl = ""
+                        adoptedPreview = null
+                        _state.value = _state.value.copy(adoptedPreview = false, year = year)
+                    }
                 }
                 val eng = ensureEngine()
                 val sameMedia =
                     !live &&
                         url.isNotEmpty() &&
-                        (lastSetUrl == url || eng.holdingMedia(url)) &&
+                        (adoptedPreview != null || lastSetUrl == url || eng.holdingMedia(url)) &&
                         !eng.reachedEnd()
                 val adoptedStatus =
                     adoptedPreview?.let {
@@ -312,7 +361,13 @@ object PlaybackSession {
                             !previousBuffering
                     )
                 if (!preserveSettledState) {
-                    _state.value = _state.value.copy(status = Status.Buffering, buffering = true)
+                    _state.value =
+                        _state.value.copy(
+                            status = Status.Buffering,
+                            buffering = true,
+                            adoptedPreview = adoptedPreview != null,
+                            year = year,
+                        )
                 }
                 if (adoptedPreview == null) {
                     host?.previewEngineIfAny()?.let { previewEng ->
@@ -334,6 +389,8 @@ object PlaybackSession {
                             status = Status.Buffering,
                             buffering = true,
                             isPreview = previewOnly,
+                            adoptedPreview = adoptedPreview != null,
+                            year = year,
                         )
                     lastSetUrl = url
                     failedUrl = ""
@@ -348,7 +405,7 @@ object PlaybackSession {
                     )
                     val drift = kotlin.math.abs(eng.currentPosition - safeStartAtMs)
                     val playingNow = eng.isPlaying
-                    if (safeStartAtMs > 0 && adoptedPreview == null && !playingNow && drift > 1500L) {
+                    if (safeStartAtMs > 0L && drift > 1500L && (adoptedPreview != null || !playingNow)) {
                         eng.seekTo(safeStartAtMs)
                     }
                     _state.value =
@@ -364,8 +421,15 @@ object PlaybackSession {
                                     },
                             buffering = playIntent && !preserveSettledState,
                             isPreview = previewOnly,
+                            adoptedPreview = adoptedPreview != null,
+                            year = year,
                         )
                 }
+                _state.value =
+                    _state.value.copy(
+                        adoptedPreview = adoptedPreview != null,
+                        year = year,
+                    )
                 if (adoptedPreview == null) {
                     applyIntent(eng)
                 } else {
@@ -380,28 +444,32 @@ object PlaybackSession {
                     val previewUrl = url
                     val upgradeSeq = reqSeq
                     val waitTrialTail = adoptedPreview != null
+                    val adoptedNow = adoptedPreview != null
                     previewUpgradeJob = scope.launch {
                         if (waitTrialTail && !awaitTrialTail(previewUrl)) return@launch
                         val alt =
                             runCatching {
                                 kotlinx.coroutines.withTimeoutOrNull(20_000) {
-                                    findFullSource(
-                                        repo = repo,
-                                        source = source,
-                                        vodName = vodName,
-                                        episodeIndex = episodeIndex,
-                                        ioDispatcher = ioDispatcher,
-                                        altLimit = 4,
-                                    )
+                                    findFullSourceForTest?.invoke(repo, source, vodName, episodeIndex, year)
+                                        ?: findFullSource(
+                                            repo = repo,
+                                            source = source,
+                                            vodName = vodName,
+                                            episodeIndex = episodeIndex,
+                                            ioDispatcher = ioDispatcher,
+                                            altLimit = 4,
+                                            year = year,
+                                        )
                                 }
                             }.getOrNull() ?: return@launch
-                        if (upgradeSeq != playSeq || _state.value.url != previewUrl) return@launch
+                        if (upgradeSeq != playSeq || _state.value.url != previewUrl || !_state.value.hasSession) return@launch
                         val pos = engine?.currentPosition ?: 0L
                         PlaybackProbe.note(
                             "session-preview-upgrade",
                             "pos=$pos len=${alt.first.length}",
                         )
-                        val e2 = ensureEngine()
+                        val e2 = engine ?: return@launch
+                        if (playIntent) host?.pauseEnginesExcept(e2)
                         e2.setMedia(alt.first, alt.second, pos, live = false)
                         lastSetUrl = alt.first
                         _state.value =
@@ -409,8 +477,10 @@ object PlaybackSession {
                                 url = alt.first,
                                 headers = alt.second,
                                 isPreview = false,
-                                status = Status.Buffering,
-                                buffering = true,
+                                status = if (playIntent) Status.Buffering else Status.Paused,
+                                buffering = playIntent,
+                                adoptedPreview = adoptedNow,
+                                year = year,
                             )
                         applyIntent(e2)
                     }
@@ -425,6 +495,7 @@ object PlaybackSession {
                         status = Status.Error,
                         errMsg = "播放启动失败：${e::class.simpleName}",
                         buffering = false,
+                        adoptedPreview = false,
                     )
             }
         }
@@ -471,6 +542,8 @@ object PlaybackSession {
                 errMsg = "",
                 curTime = if (switchingEpisode) 0L else cur.curTime,
                 totalTime = if (switchingEpisode) 0L else cur.totalTime,
+                adoptedPreview = cur.adoptedPreview && sameEpisode,
+                year = if (sameEpisode) cur.year else 0,
             )
     }
 
@@ -481,6 +554,7 @@ object PlaybackSession {
         source: String,
         vodId: Long,
         altUrls: List<String>,
+        year: Int,
     ): PlayChainResult? =
         resolvePlayChainForTest?.invoke(repo, raw, source, vodId, _state.value.vodName, _state.value.episodeIndex)
             ?: resolvePlayChain(
@@ -491,6 +565,7 @@ object PlaybackSession {
                 vodName = _state.value.vodName,
                 episodeIndex = _state.value.episodeIndex,
                 ioDispatcher = ioDispatcher,
+                year = year,
             )
 
     fun pause() {
@@ -506,7 +581,9 @@ object PlaybackSession {
     fun resume() {
         PlaybackProbe.note("session-resume", "eng=${engine?.hashCode()}")
         playIntent = true
-        engine?.play()
+        val e = engine ?: return
+        host?.pauseEnginesExcept(e)
+        e.play()
     }
 
     fun togglePlay() {
@@ -546,7 +623,34 @@ object PlaybackSession {
         previewUpgradeJob?.cancel()
         previewUpgradeJob = null
         engine?.pause()
+        host?.pauseEnginesExcept(null)
         lastSetUrl = ""
+        _state.value = State()
+    }
+
+    /**
+     * 结束当前会话但保留已被发现页预览引擎承接的播放，不暂停该引擎。
+     *
+     * 用于详情页返回发现页且会话就绑定在预览引擎上的无缝交接：清掉会话状态、取消在途协程并解绑监听，
+     * 让发现页按反向交接载荷直接续播同一台引擎。
+     */
+    fun detachKeepingEnginePlaying() {
+        PlaybackProbe.note("session-detach-keep", "pos=${currentPosition()} eng=${engine?.hashCode()}")
+        playSeq++
+        playJob?.cancel()
+        playJob = null
+        previewUpgradeJob?.cancel()
+        previewUpgradeJob = null
+        val old = engine
+        val l = engineListener
+        if (old != null && l != null && listenerEngine === old) {
+            runCatching { old.removeListener(l) }
+        }
+        listenerEngine = null
+        engine = null
+        lastSetUrl = ""
+        failedUrl = ""
+        playIntent = true
         _state.value = State()
     }
 
@@ -562,6 +666,7 @@ object PlaybackSession {
         previewUpgradeJob?.cancel()
         previewUpgradeJob = null
         engine?.stop()
+        host?.pauseEnginesExcept(null)
         lastSetUrl = ""
         _state.value = State()
     }
@@ -590,7 +695,21 @@ object PlaybackSession {
     private fun previewHolding(url: String): PlayerEngine? {
         if (url.isEmpty()) return null
         val preview = host?.previewEngineIfAny() ?: return null
-        return preview.takeIf { it.holdingMedia(url) }
+        return preview.takeIf { it.adoptableMedia(url) }
+    }
+
+    /** 判断引擎当前是否可被会话直接接管（不要求已就绪；单实例宿主仅在交接窗口内放宽）。 */
+    private fun PlayerEngine.adoptableMedia(url: String): Boolean {
+        if (url.isEmpty()) return false
+        val isSeparatePreview = this !== host?.peek()
+        return if (isSeparatePreview) {
+            currentUrl == url && failedUrl != url && !reachedEnd()
+        } else {
+            (
+                host?.isHandoffInProgress() == true &&
+                    currentUrl == url && failedUrl != url && !reachedEnd()
+                ) || holdingMedia(url)
+        }
     }
 
     /** 判断当前会话引擎是否已装载且未播完 [url]；命中时保持连续播放而不重置为 `Resolving` 或清除总时长。 */
@@ -715,6 +834,7 @@ object PlaybackSession {
                                     "播放失败（解码错误或地址失效）"
                                 },
                             buffering = false,
+                            adoptedPreview = false,
                         )
                 }
 
@@ -777,12 +897,13 @@ suspend fun findFullSource(
     episodeIndex: Int,
     ioDispatcher: kotlinx.coroutines.CoroutineDispatcher,
     altLimit: Int = Int.MAX_VALUE,
+    year: Int = 0,
 ): Pair<String, String>? {
     PlaybackProbe.note("session-switch-source")
     if (vodName.isEmpty()) return null
     val alts =
         repo
-            .findAltSources(repo.allSources(), source, vodName)
+            .findAltSources(repo.allSources(), source, vodName, year = year)
             .filter { it.sourceKey != source }
             .take(altLimit)
     return kotlinx.coroutines.supervisorScope {
@@ -837,6 +958,7 @@ suspend fun resolvePlayChain(
      * 为 `false`（默认）时立即返回试看链并由 [PlaybackSession.play] 后台热升级；为 `true` 时在超时预算内等待全片直链。
      */
     waitForFullSource: Boolean = false,
+    year: Int = 0,
 ): PlayChainResult? {
     val src =
         com.dengying.player.core.CmsSources
@@ -857,7 +979,8 @@ suspend fun resolvePlayChain(
         }
     }
 
-    suspend fun tryAltSources(): Pair<String, String>? = findFullSource(repo, source, vodName, episodeIndex, ioDispatcher, altLimit)
+    suspend fun tryAltSources(): Pair<String, String>? =
+        findFullSource(repo, source, vodName, episodeIndex, ioDispatcher, altLimit, year)
 
     if (previewUrl.isNotEmpty()) {
         if (waitForFullSource) {

@@ -387,7 +387,11 @@ class DetailViewModelAltSourcesTest {
     fun detailYearPrunesEarlierYearlessCandidates() = runBlocking {
         val detailGate = CompletableDeferred<Unit>()
         installSearch { s, _, _ ->
-            if (s.key == "hhzy") namedSuccess(s, "仙逆", "1984") else noData(s)
+            when (s.key) {
+                "hhzy" -> namedSuccess(s, "仙逆", "1984")
+                "lzi" -> namedSuccess(s, "仙逆", "2026")
+                else -> noData(s)
+            }
         }
         installDetail { s, _, _ ->
             detailGate.await()
@@ -399,6 +403,7 @@ class DetailViewModelAltSourcesTest {
         waitUntil(2_000) { vm.state.altSources.any { it.year == 1984 } }
         detailGate.complete(Unit)
         waitUntil(3_000) { vm.state.altSources.none { it.year == 1984 } }
+        waitUntil(3_000) { vm.state.altComplete && vm.state.altSources.any { it.year == 2026 } }
     }
 
     @Test

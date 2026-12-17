@@ -178,7 +178,9 @@ interface PlayerEngineHost {
     /** 有表面开始显示 */
     fun surfaceActive()
 
-    /** 有表面停止显示；计数归零时暂停（**不释放**） */
+    /**
+     * 有表面停止显示；计数归零时暂停（**不释放**），但交接窗口内保留引擎以便无缝接管。
+     */
     fun surfaceInactive()
 
     /** 强制释放（进程级清理 / 排障用） */
@@ -196,6 +198,16 @@ interface PlayerEngineHost {
 
     /** 标记交接开始/结束，见 [isHandoffInProgress]。 */
     fun setHandoffInProgress(inProgress: Boolean) {}
+
+    /**
+     * 暂停除 [keep] 之外本宿主已知的全部播放引擎，维持「同一时刻只有一个引擎出声」不变量。
+     *
+     * 默认覆盖 [peek]（主引擎）与 [previewEngineIfAny]（预览引擎），仅暂停处于播放/请求播放状态的引擎。
+     */
+    fun pauseEnginesExcept(keep: PlayerEngine?) {
+        peek()?.takeIf { it !== keep && (it.isPlaying || it.playWhenReady) }?.pause()
+        previewEngineIfAny()?.takeIf { it !== keep && (it.isPlaying || it.playWhenReady) }?.pause()
+    }
 }
 
 /**

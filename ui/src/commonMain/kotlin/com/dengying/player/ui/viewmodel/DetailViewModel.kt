@@ -30,11 +30,13 @@ import com.dengying.player.platform.Clock
 import com.dengying.player.platform.Log
 import com.dengying.player.platform.ioDispatcher
 import com.dengying.player.player.PlaybackProbe
+import com.dengying.player.player.PlayerEngine
 import com.dengying.player.player.PlayerEngineHost
 import com.dengying.player.ui.UiDeps
 import com.dengying.player.ui.navigation.Routes
 import com.dengying.player.ui.pages.DiscoverHandoff
 import com.dengying.player.ui.pages.DiscoverPlaybackRules
+import com.dengying.player.ui.pages.DiscoverReturnHandoff
 import com.dengying.player.ui.pages.DiscoverUrlCache
 import com.dengying.player.ui.prefs.PlaybackPrefs
 import kotlinx.coroutines.Deferred
@@ -48,6 +50,8 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+
+private const val PLAYER_HANDOFF_CONFIRM_TIMEOUT_MS = 2_500L
 
 /**
  * 跨源换源的单条候选源条目。
@@ -140,8 +144,12 @@ class DetailViewModel(
      */
     private var handoffUsed = false
 
-    /** 本页是否真的从发现页接手了那台预览引擎；决定返回时是否要交还原位播放。 */
-    private var adoptedFromDiscovery = false
+    /** 会话确实接管了发现页预览引擎且仍属于本页。 */
+    private val adoptedFromDiscovery: Boolean
+        get() =
+            com.dengying.player.playback.PlaybackSession.currentState().let { s ->
+                s.hasSession && s.adoptedPreview && s.vodId == curVodId && s.source == curSource
+            }
 
     /**
      * 标记发现页向详情页的播放交接是否仍在进行中。
@@ -194,8 +202,32 @@ class DetailViewModel(
     /** 已启动候选搜索的身份（不是布尔），同身份重放不再重复起搜。 */
     private var altsLaunchedFor: String? = null
 
+    /** 已启动候选搜索的年份桶；与 altsLaunchedFor 一起判定是否需要按真实年份补搜（M6）。 */
+    private var altsLaunchedYear: Int = -1
+
     /** 当前候选发布链路接受的身份；换身份后旧航班的迟到回调据此丢弃。 */
     private var altExpectedIdentity: String? = null
+
+    /** 当前候选发布链路接受的年份桶键（identity + bucket）；换桶后旧回调丢弃（M6）。 */
+    private var altExpectedBucketKey: String? = null
+
+    /** 页面实际发起过的会话归属（用于判断 PlaybackSession 是否由本页启动/接管）。 */
+    private var detailStartedSession: Boolean = false
+
+    /** 是否正在把播放会话交接给独立全屏 Player 路由（不按普通返回收尾）。 */
+    private var handedOffToPlayer: Boolean = false
+
+    /** 本轮 Player 路由交接的确认令牌（见 PlayerRouteHandoff，M8）。 */
+    private var playerHandoffToken: Long = 0L
+
+    /** Player 路由未挂载看门狗（M8）。 */
+    private var playerHandoffWatchdog: Job? = null
+
+    /** 普通返回交接是否已经发布，防止重复 releaseInline 发布空快照覆盖（O4）。 */
+    private var returnPayloadPublished: Boolean = false
+
+    /** 已为当前会话引擎执行过恢复同步的引擎；重复调用时幂等跳过（O5）。 */
+    private var inlineResumedFor: PlayerEngine? = null
 
     /** 详情请求序号：换源会并发起第二次 [loadDetail] 而旧协程仍在跑，旧结果不得覆盖新状态 */
     private var detailSeq = 0
@@ -309,6 +341,7 @@ class DetailViewModel(
                 val src = CmsSources.byKey(curSource)
                 if (src == null) {
                     state = state.copy(errMsg = "来源已变更，请返回重进", loading = false)
+                    finishHandoffWithoutPlayback("source-missing")
                     return@launch
                 }
                 val gap = src.playGap ?: ""
@@ -321,6 +354,7 @@ class DetailViewModel(
                             loading = false,
                         )
                     launchAltsIfNeeded(refetch = refetchAlts)
+                    finishHandoffWithoutPlayback("detail-unsupported")
                     return@launch
                 }
 
@@ -361,6 +395,7 @@ class DetailViewModel(
                         launchLocalIo()
                         launchAltsIfNeeded(refetch = refetchAlts)
                         tryAutoPlay()
+                        settleHandoffAfterAutoPlay()
                     }
                 }
 
@@ -399,11 +434,13 @@ class DetailViewModel(
                         state.copy(
                             errMsg = "详情加载失败：${src.name} 无数据或请求失败，试试返回重进",
                         )
+                    finishHandoffWithoutPlayback("detail-null")
                 }
 
                 launchLocalIo()
             } catch (e: Exception) {
                 if (seq == detailSeq) state = state.copy(errMsg = "详情加载失败")
+                if (seq == detailSeq) finishHandoffWithoutPlayback("detail-error")
             }
             if (seq != detailSeq) return@launch
 
@@ -412,6 +449,7 @@ class DetailViewModel(
             state = state.copy(loading = false)
             refreshEpState()
             tryAutoPlay()
+            settleHandoffAfterAutoPlay()
         }
     }
 
@@ -490,12 +528,40 @@ class DetailViewModel(
         }
         preResolveSlot.seedHandoff(h.url, h.headers, episodeIdx = 0)
         handoffPending = true
-        adoptedFromDiscovery = true
         PlaybackProbe.note(
             "detail-adopt-handoff",
             "len=${h.url.length} pos=${h.positionMs} idx=${preResolveSlot.idx}",
         )
         return true
+    }
+
+    /** 详情页未建立任何可播会话时收尾发现页交接：暂停预览并清掉交接标记，保证不残留隐形音频。 */
+    private fun finishHandoffWithoutPlayback(reason: String) {
+        val s = com.dengying.player.playback.PlaybackSession.currentState()
+        val ownsSession =
+            s.hasSession &&
+                ((s.vodId == curVodId && s.source == curSource) || detailStartedSession)
+        if (ownsSession) return
+        val hadHandoff = handoffPending || engineHost.isHandoffInProgress()
+        handoffPending = false
+        if (hadHandoff) {
+            engineHost.previewEngineIfAny()
+                ?.takeIf { it !== com.dengying.player.playback.PlaybackSession.engineOrNull() }
+                ?.pause()
+            engineHost.setHandoffInProgress(false)
+            DiscoverHandoff.clear()
+            PlaybackProbe.note("detail-handoff-abandoned", "reason=$reason")
+        }
+    }
+
+    private fun settleHandoffAfterAutoPlay() {
+        if (!handoffPending) return
+        val s = com.dengying.player.playback.PlaybackSession.currentState()
+        val owns =
+            s.hasSession &&
+                ((s.vodId == curVodId && s.source == curSource) || detailStartedSession)
+        if (owns) return
+        finishHandoffWithoutPlayback(if (autoPlay) "autoplay-did-not-start" else "autoplay-skipped")
     }
 
     /** 当前源是否声明了播放链缺口（非空 = 该源当前不可播，见 PlaybackSession 门禁） */
@@ -529,13 +595,16 @@ class DetailViewModel(
                 ?: state.item?.vod_name?.takeIf { it.isNotBlank() }
                 ?: curName.takeIf { it.isNotBlank() }
                 ?: return
-        val id = TitleKey.altIdentity(title, altYear()) ?: return
-        if (altsLaunchedFor == id) {
-            PlaybackProbe.note("detail-sources-refetch", "skip=true identity=$id")
+        val year = altYear()
+        val id = TitleKey.altIdentity(title, year) ?: return
+        if (altsLaunchedFor == id && altsLaunchedYear == year) {
+            PlaybackProbe.note("detail-sources-refetch", "skip=true identity=$id year=$year")
             return
         }
-        // 先占位，避免两个调用在协程真正启动前重复起搜。
+        val yearUpgrade = altsLaunchedFor == id && altsLaunchedYear != year
+        PlaybackProbe.note("detail-sources-refetch", "start identity=$id year=$year upgrade=$yearUpgrade")
         altsLaunchedFor = id
+        altsLaunchedYear = year
         viewModelScope.launch { loadAltSources(title) }
     }
 
@@ -557,12 +626,16 @@ class DetailViewModel(
                     return
                 }
         if (curSource.isEmpty()) return
+        val bucketKey = TitleKey.altFlightKey(expected, year)
 
         val mySeq = ++altSeq
-        val identityChanged = altExpectedIdentity != expected
+        val previousBucket = altExpectedBucketKey
+        val bucketChanged = previousBucket != bucketKey
         altsLaunchedFor = expected
+        altsLaunchedYear = year
         altExpectedIdentity = expected
-        if (identityChanged || state.altSources.isEmpty()) {
+        altExpectedBucketKey = bucketKey
+        if (bucketChanged || state.altSources.isEmpty()) {
             altListFinal = false
             altComplete = false
             altPrefetchSeen.clear()
@@ -570,7 +643,14 @@ class DetailViewModel(
             altPrefetchGapCount = 0
             state =
                 state.copy(
-                    altSources = if (identityChanged) emptyList() else state.altSources,
+                    altSources =
+                        if (bucketChanged) {
+                            state.altSources.filter { c ->
+                                c.year <= 0 || year <= 0 || TitleKey.yearCompatible(year, c.year)
+                            }
+                        } else {
+                            state.altSources
+                        },
                     altLoading = true,
                     altComplete = false,
                 )
@@ -579,7 +659,7 @@ class DetailViewModel(
         if (!altComplete) {
             altFinalWatchdog = viewModelScope.launch {
                 delay(ALT_FINAL_WATCHDOG_MS)
-                if (mySeq == altSeq && !altComplete) {
+                if (mySeq == altSeq && altExpectedBucketKey == bucketKey && !altComplete) {
                     altComplete = true
                     altLoadingUiComplete()
                 }
@@ -595,6 +675,7 @@ class DetailViewModel(
                 if (mySeq != altSeq) return
                 if (altComplete && !final) return
                 if (altExpectedIdentity != expected) return
+                if (altExpectedBucketKey != bucketKey) return
                 val filtered =
                     alts.filter { c ->
                         year <= 0 || c.year <= 0 || TitleKey.yearCompatible(year, c.year)
@@ -647,11 +728,13 @@ class DetailViewModel(
 
             fun onBatch(alts: List<com.dengying.player.data.source.SourceRepository.AltCandidate>) {
                 if (!viewModelScope.isActive) return
+                if (mySeq != altSeq || altExpectedBucketKey != bucketKey) return
                 viewModelScope.launch { applyAlts(alts, final = false) }
             }
 
             fun onFinal(alts: List<com.dengying.player.data.source.SourceRepository.AltCandidate>) {
                 if (!viewModelScope.isActive) return
+                if (mySeq != altSeq || altExpectedBucketKey != bucketKey) return
                 viewModelScope.launch { applyAlts(alts, final = true) }
             }
 
@@ -674,7 +757,7 @@ class DetailViewModel(
             throw e
         } catch (e: Exception) {
             PlaybackProbe.note("alt-sources-error", "title=$title ${e::class.simpleName}")
-            if (mySeq == altSeq && !altComplete) {
+            if (mySeq == altSeq && altExpectedBucketKey == bucketKey && !altComplete) {
                 altComplete = true
                 altLoadingUiComplete()
             }
@@ -1106,11 +1189,12 @@ class DetailViewModel(
      * 发现页交接进入时允许直接连续渲染，普通入口需在 [playInline] 显式建立本片会话后才激活。
      */
     private val canShowSessionEngine: Boolean
-        get() =
-            adoptedFromDiscovery ||
-                com.dengying.player.playback.PlaybackSession.currentState().let { state ->
-                    state.hasSession && state.vodId == curVodId && state.source == curSource
-                }
+        get() {
+            if (handoffPending) return true
+            val s = com.dengying.player.playback.PlaybackSession.currentState()
+            return s.hasSession &&
+                ((s.vodId == curVodId && s.source == curSource) || adoptedFromDiscovery)
+        }
 
     /**
      * 将 `PlaybackSession` 持有的全局引擎绑定到本页内嵌渲染位；会话空闲时为空操作。
@@ -1161,7 +1245,12 @@ class DetailViewModel(
             surfaceRegistered = true
             engineHost.surfaceActive()
         }
-        if (s.hasSession) engineHost.setHandoffInProgress(false)
+        if (s.hasSession) {
+            com.dengying.player.playback.PlaybackSession.engineOrNull()?.let {
+                engineHost.pauseEnginesExcept(it)
+            }
+            engineHost.setHandoffInProgress(false)
+        }
         PlaybackProbe.note("inline-surface-bind", "status=${s.status}")
     }
 
@@ -1269,6 +1358,13 @@ class DetailViewModel(
         if (isLocal) {
             PlaybackProbe.note("inline-local-file", "idx=$realIdx len=${localUrl.length}")
         }
+        // 发现页首集入口：本轮详情来自某张发现卡（含未解析出直链的卡），且本页尚未发生过交接起播。
+        // 用构造原始 vodId/source 判定，兼容详情页自动换源后 curSource 已变的场景。
+        val preferPreviewEngine =
+            realIdx == 0 &&
+                handoffMs < 0L &&
+                !live &&
+                DiscoverReturnHandoff.isAwaiting(vodId, source)
 
         val myPlaySeq = ++pendingPlaySeq
         fun startPlaybackSession(
@@ -1281,6 +1377,11 @@ class DetailViewModel(
             inlineSaveTick = 0
             inlineLastSavedPositionMs = -1L
 
+            detailStartedSession = true
+            if (!surfaceRegistered) {
+                surfaceRegistered = true
+                engineHost.surfaceActive()
+            }
             com.dengying.player.playback.PlaybackSession.play(
                 repo = repo,
                 rawUrl = if (isLocal) localUrl else ep.url,
@@ -1295,6 +1396,8 @@ class DetailViewModel(
                 preHeaders = preHdrs,
                 localFile = isLocal,
                 startAtMs = handoffMs.coerceAtLeast(0L),
+                year = altYear(),
+                preferPreviewEngine = preferPreviewEngine,
             )
         }
 
@@ -1829,9 +1932,13 @@ class DetailViewModel(
             if (sessionEngine !== e) e.pause()
             inlineState = inlineState.copy(isPlaying = false)
         } else {
-            com.dengying.player.playback.PlaybackSession
-                .resume()
-            if (sessionEngine !== e) e.play()
+            engineHost.pauseEnginesExcept(e)
+            if (sessionEngine === e) {
+                com.dengying.player.playback.PlaybackSession
+                    .resume()
+            } else {
+                e.play()
+            }
         }
         PlaybackProbe.note(
             "inline-toggle",
@@ -1989,21 +2096,27 @@ class DetailViewModel(
         }
     }
 
-    /** 在页面回到前台时恢复内嵌播放位显示，无论当前是否存在活跃会话都会无条件清除 `hidden` 隐藏状态，并按需恢复播放会话。 */
+    /**
+     * 在页面回到前台或从独立播放页返回时恢复内嵌播放位显示并同步会话引擎（M4/O2/O5）。
+     *
+     * 冷启动没有本页会话/会话未就绪时为空操作，不触碰 hidden/deferred 全屏退出；
+     * `handedOffToPlayer` 仅在确认从 Player 返回时通过 [onPlayerReturned] 清除。
+     */
     fun resumeInlineIfPlaying() {
-        consumeDeferredFullscreenExit()
-        if (inlineState.hidden) {
-            inlineState = inlineState.copy(hidden = false)
-            PlaybackProbe.note("inline-hidden-cleared")
+        if (pendingPlayerRoute != null) {
+            PlaybackProbe.note("inline-resume-skip", "reason=pending-player-route")
+            return
         }
-
         val s =
             com.dengying.player.playback.PlaybackSession
                 .currentState()
-        if (!s.hasSession) {
+        if (!s.hasSession ||
+            s.status == com.dengying.player.playback.PlaybackSession.Status.Resolving ||
+            s.status == com.dengying.player.playback.PlaybackSession.Status.Error
+        ) {
             PlaybackProbe.note(
                 "inline-resume-skip",
-                "reason=no-session status=${s.status} urlEmpty=${s.url.isEmpty()}",
+                "reason=no-session-or-unready status=${s.status} urlEmpty=${s.url.isEmpty()}",
             )
             return
         }
@@ -2014,16 +2127,33 @@ class DetailViewModel(
             )
             return
         }
-        if (s.vodId == curVodId && s.source == curSource) {
-            inlineEpisodeIndex = s.episodeIndex
-        }
-
-        val e = engineHost.peek()
+        val e = com.dengying.player.playback.PlaybackSession.engineOrNull() ?: engineHost.peek()
         if (e == null) {
             PlaybackProbe.note("inline-resume-skip", "reason=engine-null")
             return
         }
+        if (inlineResumedFor === e &&
+            !inlineState.hidden &&
+            !pendingExitFullscreenOnLeave &&
+            inlineSurfaceAttached &&
+            inlineEngine === e
+        ) {
+            PlaybackProbe.note("inline-resume-skip", "reason=idempotent eng=${e.hashCode()}")
+            return
+        }
+        consumeDeferredFullscreenExit()
+        if (inlineState.hidden) {
+            inlineState = inlineState.copy(hidden = false)
+            PlaybackProbe.note("inline-hidden-cleared")
+        }
+        if (handedOffToPlayer) onPlayerReturned()
+        returnPayloadPublished = false
+        if (s.vodId == curVodId && s.source == curSource) {
+            inlineEpisodeIndex = s.episodeIndex
+        }
+        inlineSurfaceAttached = true
         bindInlineEngine(e)
+        engineHost.pauseEnginesExcept(e)
         if (!surfaceRegistered) {
             surfaceRegistered = true
             engineHost.surfaceActive()
@@ -2042,59 +2172,239 @@ class DetailViewModel(
         if (enginePlaying) {
             runCatching { e.play() }
         }
+        inlineResumedFor = e
         PlaybackProbe.note(
             "inline-resumed",
             "pos=${e.currentPosition} enginePlaying=$enginePlaying sessionStatus=${s.status}",
         )
     }
 
+    /** 独立 Player 路由已确认接管并返回本页：结束交接窗口并恢复普通返回语义。 */
+    private fun onPlayerReturned() {
+        handedOffToPlayer = false
+        playerHandoffWatchdog?.cancel()
+        playerHandoffWatchdog = null
+        PlayerRouteHandoff.clear(playerHandoffToken)
+        playerHandoffToken = 0L
+        PlaybackProbe.note(
+            "detail-player-returned",
+            "hasSession=${com.dengying.player.playback.PlaybackSession.currentState().hasSession}",
+        )
+    }
+
+    /** 初始组合是否处于「从独立播放页返回且没有待处理 Player 路由」状态（M4）。 */
+    fun canResumeInlineFromPlayer(): Boolean {
+        if (pendingPlayerRoute != null) return false
+        val s = com.dengying.player.playback.PlaybackSession.currentState()
+        if (!s.hasSession ||
+            s.status == com.dengying.player.playback.PlaybackSession.Status.Resolving ||
+            s.status == com.dengying.player.playback.PlaybackSession.Status.Error
+        ) {
+            return false
+        }
+        val pageOwned = (s.vodId == curVodId && s.source == curSource) || adoptedFromDiscovery
+        if (!pageOwned) return false
+        return handedOffToPlayer && PlayerRouteHandoff.isConfirmed(playerHandoffToken)
+    }
+
     /** 同步重置内嵌播放器的 UI 显示状态而不立即释放底层引擎，避免页面退出转场期间渲染残留；资源释放由 [releaseInline] 负责。 */
     fun clearInlineUi() {
         consumeDeferredFullscreenExit()
         inlineState = inlineState.copy(hidden = true)
+        inlineResumedFor = null
     }
 
-    /** 在详情页销毁时清理内嵌播放资源：若当前会话已由全屏播放页接管则仅注销本页表面，否则结束播放会话。 */
+    /** 在详情页销毁时清理内嵌播放资源并按归属/去向决定 detach、停止或静音（M1/M9/O4）。 */
     fun releaseInline() {
+        if (returnPayloadPublished) {
+            PlaybackProbe.note("detail-return-handoff", "skip=true reason=already-published")
+            return
+        }
         homeBridgeRequest?.let(HomeBridgeRequests::cancel)
         homeBridgeRequest = null
-        val previewForDiscovery = engineHost.previewEngineIfAny()
-        val handoffToDiscovery =
-            adoptedFromDiscovery &&
-                DiscoverPlaybackRules.shouldResumeDiscoveryAfterDetail(
-                    adoptedFromDiscovery = adoptedFromDiscovery,
-                    previewMediaAvailable = previewForDiscovery?.currentUrl?.isNotBlank() == true,
-                )
+        val handedToPlayer = handedOffToPlayer
+        val session = com.dengying.player.playback.PlaybackSession.currentState()
+        val sessionEngine = com.dengying.player.playback.PlaybackSession.engineOrNull()
+        val preview = engineHost.previewEngineIfAny()
+        val awaitingDiscover = DiscoverReturnHandoff.isAwaiting(vodId, source)
+        val payload = if (!handedToPlayer) buildReturnPayload(session, sessionEngine, preview) else null
+
+        val ownsPageSession =
+            session.hasSession &&
+                (detailStartedSession ||
+                    (session.vodId == curVodId && session.source == curSource) ||
+                    (session.vodId == vodId && session.source == source))
+        val canDetachKeepPlaying =
+            ownsPageSession &&
+                sessionEngine != null &&
+                sessionEngine === preview &&
+                awaitingDiscover &&
+                payload != null &&
+                payload.hasMedia &&
+                payload.episodeIndex == 0 &&
+                payload.wasPlaying &&
+                payload.resolvedUrl.isNotBlank() &&
+                sessionEngine.currentUrl == payload.resolvedUrl
+
         bindInlineEngine(null)
         inlineSurfaceAttached = false
         previewDisplayEngine = null
+        inlineResumedFor = null
         pendingPlaySeq++
         preResolveSlot.invalidate()
 
-        if (surfaceRegistered) {
-            surfaceRegistered = false
-            engineHost.surfaceInactive()
+        if (handedToPlayer) {
+            if (surfaceRegistered) {
+                surfaceRegistered = false
+                engineHost.surfaceInactive()
+                PlaybackProbe.note("inline-surface-inactive", "count=${engineHost.surfaceCount()}")
+            }
+            PlaybackProbe.note("detail-player-release", "hasSession=${session.hasSession}")
+            return
+        }
+
+        if (canDetachKeepPlaying) {
+            com.dengying.player.playback.PlaybackSession.detachKeepingEnginePlaying()
             PlaybackProbe.note(
-                "inline-surface-inactive",
-                "count=${engineHost.surfaceCount()}",
+                "detail-return-keep-preview",
+                "pos=${payload?.positionMs} origin=discover ep=0 kept=true",
             )
-        }
-
-        val s =
-            com.dengying.player.playback.PlaybackSession
-                .currentState()
-        if (s.hasSession && engineHost.surfaceCount() == 0) {
-            com.dengying.player.playback.PlaybackSession
-                .stop()
-        }
-
-        if (handoffToDiscovery && previewForDiscovery != null) {
-            previewForDiscovery.play()
-            PlaybackProbe.note("detail-return-preview-resumed", "")
+            if (surfaceRegistered) {
+                surfaceRegistered = false
+                engineHost.surfaceInactive()
+                PlaybackProbe.note("inline-surface-inactive", "count=${engineHost.surfaceCount()}")
+            }
+            engineHost.setHandoffInProgress(false)
+            DiscoverHandoff.clear()
         } else {
             engineHost.setHandoffInProgress(false)
+            if (surfaceRegistered) {
+                surfaceRegistered = false
+                engineHost.surfaceInactive()
+                PlaybackProbe.note("inline-surface-inactive", "count=${engineHost.surfaceCount()}")
+            }
+            if (ownsPageSession) {
+                com.dengying.player.playback.PlaybackSession.stop()
+                preview?.takeIf { it !== sessionEngine }?.pause()
+                sessionEngine?.pause()
+            } else {
+                engineHost.pauseEnginesExcept(null)
+                preview?.pause()
+            }
+            DiscoverHandoff.clear()
         }
-        adoptedFromDiscovery = false
+        DiscoverReturnHandoff.clearAwaiting()
+
+        if (payload != null && !returnPayloadPublished) {
+            returnPayloadPublished = true
+            DiscoverReturnHandoff.publish(
+                originVodId = vodId,
+                originSource = source,
+                source = payload.source,
+                vodId = payload.vodId,
+                resolvedUrl = payload.resolvedUrl,
+                headers = payload.headers,
+                positionMs = payload.positionMs,
+                episodeIndex = payload.episodeIndex,
+                wasPlaying = payload.wasPlaying,
+                keptPlaying = canDetachKeepPlaying,
+                previewOnly = payload.previewOnly,
+                hasMedia = payload.hasMedia,
+            )
+            PlaybackProbe.note(
+                "detail-return-handoff",
+                "hasMedia=${payload.hasMedia} ep=${payload.episodeIndex} pos=${payload.positionMs} " +
+                    "playing=${payload.wasPlaying} kept=$canDetachKeepPlaying " +
+                    "origin=${if (awaitingDiscover) "discover" else "other"} len=${payload.resolvedUrl.length}",
+            )
+        }
+    }
+
+    private data class ReturnSnapshot(
+        val source: String,
+        val vodId: Long,
+        val resolvedUrl: String,
+        val headers: String,
+        val positionMs: Long,
+        val episodeIndex: Int,
+        val wasPlaying: Boolean,
+        val previewOnly: Boolean,
+        val hasMedia: Boolean,
+    )
+
+    private fun buildReturnPayload(
+        session: com.dengying.player.playback.PlaybackSession.State,
+        sessionEngine: PlayerEngine?,
+        preview: PlayerEngine?,
+    ): ReturnSnapshot {
+        val ownsPageSession =
+            session.hasSession &&
+                (detailStartedSession ||
+                    (session.vodId == curVodId && session.source == curSource) ||
+                    (session.vodId == vodId && session.source == source))
+        if (ownsPageSession) {
+            val status = session.status
+            val usable =
+                status != com.dengying.player.playback.PlaybackSession.Status.Resolving &&
+                    status != com.dengying.player.playback.PlaybackSession.Status.Error
+            val engineUrl = sessionEngine?.currentUrl?.takeIf { it.isNotBlank() } ?: ""
+            if (usable && engineUrl.isNotEmpty()) {
+                return ReturnSnapshot(
+                    source = session.source,
+                    vodId = session.vodId,
+                    resolvedUrl = engineUrl,
+                    headers = session.headers,
+                    positionMs = sessionEngine!!.currentPosition.coerceAtLeast(0L),
+                    episodeIndex = session.episodeIndex,
+                    wasPlaying = sessionEngine.playWhenReady || sessionEngine.isPlaying,
+                    previewOnly = session.isPreview,
+                    hasMedia = true,
+                )
+            }
+            return ReturnSnapshot(
+                source = session.source,
+                vodId = session.vodId,
+                resolvedUrl = "",
+                headers = "",
+                positionMs = sessionEngine?.currentPosition?.coerceAtLeast(0L) ?: 0L,
+                episodeIndex = session.episodeIndex,
+                wasPlaying = false,
+                previewOnly = session.isPreview,
+                hasMedia = false,
+            )
+        }
+        val previewEng = previewDisplayEngine ?: preview ?: inlineEngine
+        val url = previewEng?.currentUrl?.takeIf { it.isNotBlank() }.orEmpty()
+        val previewUsable =
+            handoffPending && url.isNotEmpty() &&
+                session.status != com.dengying.player.playback.PlaybackSession.Status.Resolving &&
+                session.status != com.dengying.player.playback.PlaybackSession.Status.Error
+        if (previewUsable) {
+            val seedHeaders = preResolveSlot.readyFor(0)?.second ?: ""
+            val playing = previewEng!!.playWhenReady || previewEng.isPlaying
+            return ReturnSnapshot(
+                source = curSource,
+                vodId = curVodId,
+                resolvedUrl = url,
+                headers = seedHeaders,
+                positionMs = previewEng.currentPosition.coerceAtLeast(0L),
+                episodeIndex = 0,
+                wasPlaying = playing,
+                previewOnly = url.contains("end=300"),
+                hasMedia = true,
+            )
+        }
+        return ReturnSnapshot(
+            source = curSource,
+            vodId = curVodId,
+            resolvedUrl = "",
+            headers = "",
+            positionMs = 0L,
+            episodeIndex = 0,
+            wasPlaying = false,
+            previewOnly = false,
+            hasMedia = false,
+        )
     }
 
     /** 暂停当前内嵌播放但保留会话状态，用于页面转场时静音并在返回后恢复播放。 */
@@ -2160,6 +2470,7 @@ class DetailViewModel(
             }
         }
 
+        beginPlayerHandoff()
         pendingPlayerRoute =
             Routes.player(
                 url = playUrl,
@@ -2183,6 +2494,44 @@ class DetailViewModel(
 
     fun consumePlayerRoute() {
         pendingPlayerRoute = null
+    }
+
+    private fun beginPlayerHandoff() {
+        handedOffToPlayer = true
+        engineHost.setHandoffInProgress(true)
+        playerHandoffToken = PlayerRouteHandoff.begin()
+        PlaybackProbe.note("detail-player-handoff", "token=$playerHandoffToken")
+        playerHandoffWatchdog?.cancel()
+        playerHandoffWatchdog = viewModelScope.launch {
+            delay(PLAYER_HANDOFF_CONFIRM_TIMEOUT_MS)
+            if (handedOffToPlayer && !PlayerRouteHandoff.isConfirmed(playerHandoffToken)) {
+                PlaybackProbe.note("detail-player-handoff-timeout", "token=$playerHandoffToken")
+                cancelPlayerHandoff("timeout")
+            }
+        }
+    }
+
+    private fun cancelPlayerHandoff(reason: String) {
+        if (!handedOffToPlayer) return
+        handedOffToPlayer = false
+        playerHandoffWatchdog?.cancel()
+        playerHandoffWatchdog = null
+        PlayerRouteHandoff.clear(playerHandoffToken)
+        playerHandoffToken = 0L
+        pendingPlayerRoute = null
+        engineHost.setHandoffInProgress(false)
+        DiscoverHandoff.clear()
+        PlaybackProbe.note("detail-player-handoff-cancelled", "reason=$reason")
+        if (!cleared) {
+            val s = com.dengying.player.playback.PlaybackSession.currentState()
+            if (s.hasSession &&
+                s.status != com.dengying.player.playback.PlaybackSession.Status.Error &&
+                s.status != com.dengying.player.playback.PlaybackSession.Status.Resolving
+            ) {
+                inlineResumedFor = null
+                resumeInlineIfPlaying()
+            }
+        }
     }
 
     /**
@@ -2213,20 +2562,30 @@ class DetailViewModel(
     /** ViewModel 销毁时兜底保存内嵌播放进度并清理资源；遵守 3 秒最小记录门槛，写入失败仅记录日志不弹窗提示。 */
     override fun onCleared() {
         altFinalWatchdog?.cancel()
+        playerHandoffWatchdog?.cancel()
+        playerHandoffWatchdog = null
         homeBridgeRequest?.let(HomeBridgeRequests::cancel)
         homeBridgeRequest = null
         super.onCleared()
         cleared = true
-        if (curVodId == 0L || curSource.isEmpty()) {
-            bindInlineEngine(null)
-            return
-        }
-        val pos = inlineState.curTime
-        if (!HistoryWritePolicy.shouldWrite(pos, inlineLastSavedPositionMs)) {
-            bindInlineEngine(null)
-            return
+        val playerTookOver =
+            handedOffToPlayer && PlayerRouteHandoff.isConfirmed(playerHandoffToken)
+        handedOffToPlayer = false
+        engineHost.setHandoffInProgress(false)
+        DiscoverHandoff.clear()
+        DiscoverReturnHandoff.clearAwaiting()
+        if (!playerTookOver) {
+            val s = com.dengying.player.playback.PlaybackSession.currentState()
+            if (s.hasSession) {
+                com.dengying.player.playback.PlaybackSession.stop()
+                engineHost.pauseEnginesExcept(null)
+                PlaybackProbe.note("detail-cleared-session-stop", "hasSession=true")
+            }
         }
         bindInlineEngine(null)
+        if (curVodId == 0L || curSource.isEmpty()) return
+        val pos = inlineState.curTime
+        if (!HistoryWritePolicy.shouldWrite(pos, inlineLastSavedPositionMs)) return
         val vodId = curVodId
         val source = curSource
         val epIndex = inlineEpisodeIndex
@@ -2252,10 +2611,18 @@ class DetailViewModel(
         }
     }
 
+    /** 仅供单测模拟 ViewModel 销毁（onCleared 为 protected）。 */
+    internal fun clearForTest() { onCleared() }
+
     // 置于全部成员属性声明之后：Android Main.immediate 下 init 会同步触发协程到 maybeAutoPickBestSource 等方法，
     // 防止在类其余字段尚未初始化时访问到 null 引用。
     init {
         if (live) {
+            detailStartedSession = true
+            if (!surfaceRegistered) {
+                surfaceRegistered = true
+                engineHost.surfaceActive()
+            }
             com.dengying.player.playback.PlaybackSession.play(
                 repo = repo,
                 rawUrl = liveUrl,

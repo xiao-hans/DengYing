@@ -1,6 +1,7 @@
 package com.dengying.player.playback
 
 import android.content.Context
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
@@ -39,6 +40,16 @@ object PlayerFactory {
     internal const val LIVE_BUFFER_FOR_PLAYBACK_MS = 1_500
     internal const val LIVE_BUFFER_AFTER_REBUFFER_MS = 3_000
 
+    /** 交给 Media3 的音频焦点开关：开启后系统音频焦点变化可直接暂停其它音频，并与壳层互斥逻辑叠加。 */
+    internal const val HANDLE_AUDIO_FOCUS = true
+
+    /** 构造媒体类音频属性：用途为媒体、内容类型为影视，供 [create] 启用音频焦点管理。 */
+    internal fun buildAudioAttributes(): AudioAttributes =
+        AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
+
     /** 创建并配置 ExoPlayer 实例：启用音频焦点自动管理（`handleAudioFocus = true`），不设置唤醒锁且不挂载 MediaSession。 */
     fun create(
         context: Context,
@@ -50,6 +61,7 @@ object PlayerFactory {
         val bufferForPlaybackMs = if (preview) PREVIEW_BUFFER_FOR_PLAYBACK_MS else 15_000
         val bufferForPlaybackAfterRebufferMs = if (preview) PREVIEW_BUFFER_AFTER_REBUFFER_MS else 30_000
         return ExoPlayer.Builder(context)
+            .setAudioAttributes(buildAudioAttributes(), HANDLE_AUDIO_FOCUS)
             .setLoadControl(
                 LiveAwareLoadControl(
                     isLive = isLive,
@@ -60,6 +72,7 @@ object PlayerFactory {
                 )
             )
             .build()
+            .apply { playWhenReady = false }
     }
 
     /**
@@ -112,7 +125,11 @@ object PlayerFactory {
 
 /** [PlayerEngine] 的 Media3 实现（Android = Media3 ExoPlayer） */
 @UnstableApi
-class Media3Engine(private val context: Context, private val preview: Boolean = false) : PlayerEngine {
+class Media3Engine(
+    private val context: Context,
+    private val preview: Boolean = false,
+    private val onWillPlay: ((Media3Engine) -> Unit)? = null,
+) : PlayerEngine {
 
     /** ExoPlayer 实例构造策略：在引擎初始化时即刻创建而非延迟到 `setMedia`，确保 `viewHandle()` 始终非空以便视图一次完成绑定。 */
     @Volatile
@@ -191,11 +208,13 @@ class Media3Engine(private val context: Context, private val preview: Boolean = 
         currentUrl = url
         player.setMediaSource(PlayerFactory.mediaSource(context, url, headersJson, live = live))
         if (!live && startPositionMs > 0) player.seekTo(startPositionMs)
+        if (player.playWhenReady) onWillPlay?.invoke(this)
         player.prepare()
     }
 
     override fun play() {
-        PlaybackProbe.note("engine-play-call")
+        PlaybackProbe.note("engine-play-call", "preview=$preview eng=${hashCode()}")
+        onWillPlay?.invoke(this)
         player.playWhenReady = true
         player.play()
     }

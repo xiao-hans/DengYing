@@ -341,6 +341,10 @@ object IosPlayerEngineHost : PlayerEngineHost {
         PlaybackProbe.note("host-handoff", "inProgress=$inProgress")
     }
 
+    override fun pauseEnginesExcept(keep: PlayerEngine?) {
+        instance?.takeIf { it !== keep && (it.isPlaying || it.playWhenReady) }?.pause()
+    }
+
     override fun surfaceActive() {
         surfaces += 1
         instance?.onSurfaceAttached()

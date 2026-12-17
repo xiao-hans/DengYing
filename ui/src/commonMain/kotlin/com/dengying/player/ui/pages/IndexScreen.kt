@@ -54,6 +54,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -1043,6 +1044,39 @@ internal class DiscoverResume {
 
     /** 解析结果缓存：下标 → (直链, headers, 是否试看链)。跨重建复用，免二次解析。 */
     val resolved = androidx.compose.runtime.mutableStateMapOf<Int, Triple<String, String, Boolean>>()
+
+    /** 详情页返回要求保持暂停的卡片下标（-1 = 无）。滚离中心/新点击/换批时清除。 */
+    val heldPausedIdx = androidx.compose.runtime.mutableIntStateOf(-1)
+
+    /** 详情页返回因集数不匹配而禁止自动播放的卡片下标（-1 = 无）。 */
+    val suppressPlayIdx = androidx.compose.runtime.mutableIntStateOf(-1)
+
+    /** 详情页返回时确实保留了预览引擎继续播放的卡片下标（M2，-1 = 无）。 */
+    val keptPlayingIdx = androidx.compose.runtime.mutableIntStateOf(-1)
+
+    /** 各下标最近一次真正 setMedia 到引擎的 headers，用于判断同 URL 但 headers 变化必须重载。 */
+    val loadedHeaders = androidx.compose.runtime.mutableStateMapOf<Int, String>()
+
+    /** 每下标解析结果代际：apply/cancelPending 递增；与 resetGeneration 组合成解析快照代际。 */
+    val resolvedGeneration = HashMap<Int, Int>()
+
+    /** 换批重置纪元；旧 resolver 捕获的代际包含旧纪元，重置后自动失配。 */
+    var resetGeneration: Int = 0
+
+    /** 丢弃过期结果且仍然没有 resolved 时递增，用于重新触发解析 effects。 */
+    val resolutionEpoch = androidx.compose.runtime.mutableIntStateOf(0)
+
+    fun generationOf(idx: Int): Int = resetGeneration + (resolvedGeneration[idx] ?: 0)
+
+    fun bumpGeneration(idx: Int) {
+        resolvedGeneration[idx] = (resolvedGeneration[idx] ?: 0) + 1
+    }
+
+    fun resetResolutionGeneration() {
+        resolvedGeneration.clear()
+        resetGeneration++
+        resolutionEpoch.intValue++
+    }
 }
 
 /**
@@ -1052,6 +1086,7 @@ internal class DiscoverResume {
  */
 internal class DiscoverUiState {
     val resume = DiscoverResume()
+    val returnController = DiscoverReturnController()
 
     private var feedKey: Long = Long.MIN_VALUE
     private var feedSource: DiscoverFeedSource? = null
@@ -1068,8 +1103,15 @@ internal class DiscoverUiState {
             feed = null
             resume.resolved.clear()
             resume.paused.clear()
+            resume.heldPausedIdx.intValue = -1
+            resume.suppressPlayIdx.intValue = -1
+            resume.keptPlayingIdx.intValue = -1
+            resume.loadedHeaders.clear()
+            resume.resetResolutionGeneration()
             resume.startedIdx.intValue = -1
             resume.playingIdx.intValue = -1
+            returnController.cancelPending(resume)
+            DiscoverReturnHandoff.clear()
         }
         val src = feedSource ?: DiscoverFeedSource().also { feedSource = it }
         val list =
@@ -1115,6 +1157,8 @@ private fun DiscoverPane(
             }
     }
     val deps = UiDepsHolder.get()
+    val pendingReturn = uiState.returnController.pending
+    val returnPayload by DiscoverReturnHandoff.payload.collectAsState()
     val engine =
         remember {
             runCatching { deps.engineHost.previewEngine() }
@@ -1122,6 +1166,7 @@ private fun DiscoverPane(
         }
     val (feedSource, feed) = remember(feedKey, uiState) { uiState.feedFor(feedKey, pool) }
     val currentPool by androidx.compose.runtime.rememberUpdatedState(pool)
+    val activeLatest by androidx.compose.runtime.rememberUpdatedState(active)
 
     fun appendBatch() {
         val more = feedSource.nextBatch(currentPool)
@@ -1139,8 +1184,15 @@ private fun DiscoverPane(
             seenFeedKey = feedKey
             resume.resolved.clear()
             resume.paused.clear()
+            resume.heldPausedIdx.intValue = -1
+            resume.suppressPlayIdx.intValue = -1
+            resume.keptPlayingIdx.intValue = -1
+            resume.loadedHeaders.clear()
+            resume.resetResolutionGeneration()
             resume.startedIdx.intValue = -1
             resume.playingIdx.intValue = -1
+            uiState.returnController.cancelPending(resume)
+            DiscoverReturnHandoff.clear()
             listState.scrollToItem(0)
         }
     }
@@ -1177,6 +1229,7 @@ private fun DiscoverPane(
                     vodId = vod.vod_id,
                     vodName = vod.vod_name ?: "",
                     episodeIndex = 0,
+                    year = TitleKey.yearOf(vod),
                     ioDispatcher = com.dengying.player.platform.ioDispatcher,
                     altLimit = altLimit,
                     waitForFullSource = waitForFullSource,
@@ -1190,7 +1243,7 @@ private fun DiscoverPane(
         return result
     }
 
-    LaunchedEffect(feedKey, feed.size >= 3, active) {
+    LaunchedEffect(feedKey, feed.size >= 3, active, pendingReturn, resume.resolutionEpoch.intValue) {
         if (!active || feed.size < 3) return@LaunchedEffect
         val center = snapshotFlow { playingIdx }.first { it >= 0 }
         (0 until feed.size)
@@ -1198,22 +1251,43 @@ private fun DiscoverPane(
             .sortedBy { kotlin.math.abs(it - center) }
             .take(3)
             .forEach { idx ->
-                if (resolved[idx] == null && idx !in inFlight) {
+                val vod = feed[idx].vod
+                val vodId = vod.vod_id
+                val vodSrc = vod._source ?: ""
+                if (resolved[idx] == null && idx !in inFlight &&
+                    !uiState.returnController.isAwaiting(vodId, vodSrc)
+                ) {
+                    val gen = resume.generationOf(idx)
                     inFlight.add(idx)
                     launch(com.dengying.player.data.net.NetPriority.Background) {
+                        var retryNeeded = false
                         try {
                             resolveSlots.withPermit {
-                                resolved[idx] = resolveChainOf(idx) ?: Triple("", "", false)
+                                val r = resolveChainOf(idx) ?: Triple("", "", false)
+                                val canWrite = DiscoverPlaybackRules.canWriteResolution(
+                                    currentGeneration = resume.generationOf(idx),
+                                    capturedGeneration = gen,
+                                    resolvedPresent = resolved[idx] != null,
+                                    awaitingReturn = uiState.returnController.isAwaiting(vodId, vodSrc),
+                                )
+                                if (canWrite) {
+                                    resolved[idx] = r
+                                } else if (resolved[idx] == null &&
+                                    !uiState.returnController.isAwaiting(vodId, vodSrc)
+                                ) {
+                                    retryNeeded = true
+                                }
                             }
                         } finally {
                             inFlight.remove(idx)
+                            if (retryNeeded) resume.resolutionEpoch.intValue++
                         }
                     }
                 }
             }
     }
 
-    LaunchedEffect(feedKey, feed.isNotEmpty(), active) {
+    LaunchedEffect(feedKey, feed.isNotEmpty(), active, pendingReturn, resume.resolutionEpoch.intValue) {
         if (!active || feed.isEmpty()) return@LaunchedEffect
         snapshotFlow {
             listState.layoutInfo.visibleItemsInfo
@@ -1233,16 +1307,37 @@ private fun DiscoverPane(
                         )
                 }.sortedBy { it.second }
                 .forEach { (idx, _) ->
-                    if (idx < feed.size && resolved[idx] == null && idx !in inFlight) {
+                    if (idx >= feed.size) return@forEach
+                    val vod = feed[idx].vod
+                    val vodId = vod.vod_id
+                    val vodSrc = vod._source ?: ""
+                    if (resolved[idx] == null && idx !in inFlight &&
+                        !uiState.returnController.isAwaiting(vodId, vodSrc)
+                    ) {
+                        val gen = resume.generationOf(idx)
                         inFlight.add(idx)
                         launch {
+                            var retryNeeded = false
                             try {
                                 resolveSlots.withPermit {
                                     val r = resolveChainOf(idx)
-                                    resolved[idx] = r ?: Triple("", "", false)
+                                    val canWrite = DiscoverPlaybackRules.canWriteResolution(
+                                        currentGeneration = resume.generationOf(idx),
+                                        capturedGeneration = gen,
+                                        resolvedPresent = resolved[idx] != null,
+                                        awaitingReturn = uiState.returnController.isAwaiting(vodId, vodSrc),
+                                    )
+                                    if (canWrite) {
+                                        resolved[idx] = r ?: Triple("", "", false)
+                                    } else if (resolved[idx] == null &&
+                                        !uiState.returnController.isAwaiting(vodId, vodSrc)
+                                    ) {
+                                        retryNeeded = true
+                                    }
                                 }
                             } finally {
                                 inFlight.remove(idx)
+                                if (retryNeeded) resume.resolutionEpoch.intValue++
                             }
                         }
                     }
@@ -1257,44 +1352,124 @@ private fun DiscoverPane(
     val pausedPositions = resume.paused
     var startedIdx by resume.startedIdx
 
-    LaunchedEffect(playingIdx, active, resolved[playingIdx]?.first) {
+    LaunchedEffect(
+        playingIdx,
+        active,
+        resolved[playingIdx]?.first,
+        resolved[playingIdx]?.second,
+        resolved[playingIdx]?.third,
+        pendingReturn,
+        resume.heldPausedIdx.intValue,
+        resume.suppressPlayIdx.intValue,
+        resume.keptPlayingIdx.intValue,
+    ) {
         val idx = playingIdx
         if (startedIdx >= 0 && (startedIdx != idx || !active)) {
-            pausedPositions[startedIdx] = engine.currentPosition
+            // 只有引擎仍装着该卡的媒体，才允许把当前位置记成该卡的断点；
+            // 否则会把「刚被详情页接管的 B 的位置」错写进 A 的断点。
+            val startedUrl = resolved[startedIdx]?.first
+            if (startedUrl != null && engine.currentUrl == startedUrl) {
+                pausedPositions[startedIdx] = engine.currentPosition
+            }
         }
         val willSwap = !active || idx < 0 || startedIdx != idx
-        if (willSwap && !deps.engineHost.isHandoffInProgress()) engine.pause()
+        val engineOwnedBySession = com.dengying.player.playback.PlaybackSession.engineOrNull() === engine
+        if (willSwap && !DiscoverPlaybackRules.shouldKeepPreviewAliveOnLeave(
+                handoffInProgress = deps.engineHost.isHandoffInProgress(),
+                adoptedBySession = engineOwnedBySession,
+                // 只在「返回发现页、等待载荷落地」这个窗口内保活；离开发现页（!active）必须照常静音
+                pendingReturn = active && uiState.returnController.pending != null,
+            )
+        ) {
+            engine.pause()
+        }
         if (!active || idx < 0 || idx >= feed.size) return@LaunchedEffect
+        val vod = feed[idx].vod
+        val vodId = vod.vod_id
+        val vodSrc = vod._source ?: ""
+        if (uiState.returnController.pending != null) return@LaunchedEffect
         val hit = snapshotFlow { resolved[idx] }.filterNotNull().first()
         if (hit.first.isEmpty()) return@LaunchedEffect
-        val resumeSame = startedIdx == idx && engine.currentUrl == hit.first
-        if (!resumeSame) {
-            engine.setMedia(hit.first, hit.second, pausedPositions[idx] ?: 0L)
+        if (resume.suppressPlayIdx.intValue == idx) {
+            engine.pause()
+            return@LaunchedEffect
+        }
+        val target = (pausedPositions[idx] ?: 0L).coerceAtLeast(0L)
+        val sameUrl = startedIdx == idx && engine.currentUrl == hit.first
+        val headersMatch = sameUrl && (resume.loadedHeaders[idx] ?: "") == hit.second
+        val keptPlaying = resume.keptPlayingIdx.intValue == idx
+        val holdPaused = resume.heldPausedIdx.intValue == idx
+        val action = DiscoverPlaybackRules.decideDiscoverResume(
+            sameUrlAndHeaders = sameUrl && headersMatch,
+            keptPlaying = keptPlaying,
+            holdPaused = holdPaused,
+            targetMs = target,
+            currentPosMs = engine.currentPosition,
+            engineReadyForSeek = engine.isPlaying || engine.duration > 0L,
+        )
+        when (action) {
+            DiscoverResumeAction.SET_MEDIA_PLAY,
+            DiscoverResumeAction.SET_MEDIA_PAUSED -> {
+                deps.engineHost.pauseEnginesExcept(engine)
+                engine.setMedia(hit.first, hit.second, target)
+                resume.loadedHeaders[idx] = hit.second
+                startedIdx = idx
+            }
+            DiscoverResumeAction.SEEK_PLAY,
+            DiscoverResumeAction.SEEK_PAUSED -> engine.seekTo(target)
+            DiscoverResumeAction.PLAY_ONLY,
+            DiscoverResumeAction.PAUSE_ONLY -> Unit
+        }
+        if (action.paused) {
+            engine.pause()
+            return@LaunchedEffect
+        }
+        deps.engineHost.pauseEnginesExcept(engine)
+        if (action == DiscoverResumeAction.SET_MEDIA_PLAY) {
             startedIdx = idx
         }
         engine.play()
         if (hit.third && idx < feed.size) {
-            val vod = feed[idx].vod
+            val previewVod = feed[idx].vod
+            val upgradeGen = resume.generationOf(idx)
+            val previewVodId = previewVod.vod_id
+            val previewVodSrc = previewVod._source ?: ""
             launch {
                 val full =
                     withTimeoutOrNull(20_000) {
                         com.dengying.player.playback.findFullSource(
                             repo = deps.sources,
-                            source = vod._source ?: "",
-                            vodName = vod.vod_name ?: "",
+                            source = previewVodSrc,
+                            vodName = previewVod.vod_name ?: "",
                             episodeIndex = 0,
                             ioDispatcher = com.dengying.player.platform.ioDispatcher,
+                            year = TitleKey.yearOf(previewVod),
                         )
                     } ?: return@launch
-                if (playingIdx != idx || engine.currentUrl != hit.first) return@launch
+                val canUpgrade = DiscoverPlaybackRules.canApplyDiscoverTrialUpgrade(
+                    active = activeLatest,
+                    sameCenterIndex = playingIdx == idx,
+                    sameMediaUrl = engine.currentUrl == hit.first,
+                    sameGeneration = resume.generationOf(idx) == upgradeGen,
+                    pendingReturn = uiState.returnController.pending != null,
+                    awaitingReturn = uiState.returnController.isAwaiting(previewVodId, previewVodSrc),
+                    handoffInProgress = deps.engineHost.isHandoffInProgress(),
+                    engineAdoptedBySession =
+                        com.dengying.player.playback.PlaybackSession.engineOrNull() === engine,
+                    heldPaused = resume.heldPausedIdx.intValue == idx,
+                    suppressed = resume.suppressPlayIdx.intValue == idx,
+                )
+                if (!canUpgrade) return@launch
                 val pos = engine.currentPosition
                 DiscoverUrlCache.put(
-                    DiscoverUrlCache.key(vod._source ?: "", vod.vod_id, 0),
+                    DiscoverUrlCache.key(previewVodSrc, previewVodId, 0),
                     full.first,
                     full.second,
                     false,
                 )
+                resume.loadedHeaders[idx] = full.second
                 resolved[idx] = Triple(full.first, full.second, false)
+                deps.engineHost.pauseEnginesExcept(engine)
                 engine.setMedia(full.first, full.second, pos)
                 engine.play()
             }
@@ -1303,10 +1478,16 @@ private fun DiscoverPane(
 
     val retryCount = remember(feedKey) { mutableStateMapOf<Int, Int>() }
     val finalVerdict = remember(feedKey) { mutableStateMapOf<Int, Boolean>() }
-    LaunchedEffect(playingIdx, active, resolved[playingIdx]?.first) {
+    LaunchedEffect(playingIdx, active, resolved[playingIdx]?.first, pendingReturn, resume.resolutionEpoch.intValue) {
         val idx = playingIdx
         if (!active || idx < 0 || idx >= feed.size) return@LaunchedEffect
-        val failed = resolved[idx]?.first?.isEmpty() == true
+        val vod = feed[idx].vod
+        val vodId = vod.vod_id
+        val vodSrc = vod._source ?: ""
+        if (uiState.returnController.isAwaiting(vodId, vodSrc)) return@LaunchedEffect
+        val cur = resolved[idx]
+        if (cur != null && cur.first.isNotEmpty()) return@LaunchedEffect
+        val failed = cur?.first?.isEmpty() == true
         val attempts = retryCount[idx] ?: 0
         if (!DiscoverPlaybackRules.shouldRetry(
                 isCenter = true,
@@ -1316,25 +1497,95 @@ private fun DiscoverPane(
         ) {
             return@LaunchedEffect
         }
+        val gen = resume.generationOf(idx)
         retryCount[idx] = attempts + 1
         if (attempts > 0) kotlinx.coroutines.delay(1200L * attempts)
+        if (resume.generationOf(idx) != gen || uiState.returnController.isAwaiting(vodId, vodSrc)) {
+            return@LaunchedEffect
+        }
         val lastChance = attempts + 1 >= DiscoverPlaybackRules.MAX_CENTER_RETRY
         if (lastChance) {
             withTimeoutOrNull(20_000L) {
-                deps.sources.awaitCompleteAltSources(feed[idx].vod.vod_name ?: "")
+                deps.sources.awaitCompleteAltSources(vod.vod_name ?: "", year = TitleKey.yearOf(vod))
             }
+        }
+        if (resume.generationOf(idx) != gen || uiState.returnController.isAwaiting(vodId, vodSrc)) {
+            return@LaunchedEffect
         }
         val r =
             resolveSlots.withPermit {
                 resolveChainOf(idx, altLimit = Int.MAX_VALUE, forceNet = true)
             }
-        if (r != null && r.first.isNotEmpty()) {
+        val current = resolved[idx]
+        val canWrite =
+            resume.generationOf(idx) == gen &&
+                !uiState.returnController.isAwaiting(vodId, vodSrc) &&
+                (current == null || current.first.isEmpty())
+        if (canWrite && r != null && r.first.isNotEmpty()) {
             finalVerdict[idx] = false
             resolved[idx] = r
-        } else if (lastChance) {
+        } else if (canWrite && lastChance) {
             finalVerdict[idx] = true
             com.dengying.player.player.PlaybackProbe
                 .note("discover-give-up", "idx=$idx")
+        }
+    }
+
+    LaunchedEffect(active, feedKey, uiState, returnPayload) {
+        if (!active) return@LaunchedEffect
+        val payload = returnPayload ?: return@LaunchedEffect
+        val applied = uiState.returnController.apply(
+            payload = payload,
+            feed = feed,
+            feedKey = feedKey,
+            resume = resume,
+            engineHoldsMedia = engine.currentUrl == payload.resolvedUrl,
+        )
+        if (applied != null) {
+            com.dengying.player.player.PlaybackProbe.note(
+                "discover-return-handoff-applied",
+                "idx=${applied.idx} action=${applied.action} kept=${applied.keptPlaying} " +
+                    "len=${payload.resolvedUrl.length} pos=${payload.positionMs} " +
+                    "ep=${payload.episodeIndex} playing=${payload.wasPlaying}",
+            )
+            if (applied.action == DiscoverReturnAction.IGNORE_OTHER_EPISODE) {
+                com.dengying.player.player.PlaybackProbe.note(
+                    "discover-return-handoff-ignored",
+                    "reason=ep idx=${applied.idx}",
+                )
+                engine.pause()
+            }
+        }
+        if (applied == null) {
+            // 载荷无处落地（pending 已超时取消 / 下标定位失败 / 来源不符）：
+            // detach 过的引擎仍在出声，必须在这里收掉，否则形成无主音频。
+            if (payload.keptPlaying) engine.pause()
+            return@LaunchedEffect
+        }
+    }
+
+    LaunchedEffect(pendingReturn, active) {
+        val p = pendingReturn
+        if (!active || p == null) return@LaunchedEffect
+        kotlinx.coroutines.delay(1_500L)
+        if (uiState.returnController.pending?.token == p.token) {
+            com.dengying.player.player.PlaybackProbe.note(
+                "discover-return-handoff-timeout",
+                "idx=${p.idx} token=${p.token}",
+            )
+            uiState.returnController.cancelPending(resume)
+        }
+    }
+
+    LaunchedEffect(playingIdx) {
+        if (resume.heldPausedIdx.intValue != -1 && resume.heldPausedIdx.intValue != playingIdx) {
+            resume.heldPausedIdx.intValue = -1
+        }
+        if (resume.suppressPlayIdx.intValue != -1 && resume.suppressPlayIdx.intValue != playingIdx) {
+            resume.suppressPlayIdx.intValue = -1
+        }
+        if (resume.keptPlayingIdx.intValue != -1 && resume.keptPlayingIdx.intValue != playingIdx) {
+            resume.keptPlayingIdx.intValue = -1
         }
     }
 
@@ -1429,6 +1680,14 @@ private fun DiscoverPane(
     DisposableEffect(feedKey) {
         onDispose {
             if (startedIdx >= 0) pausedPositions[startedIdx] = engine.currentPosition
+            val engineOwnedBySession = com.dengying.player.playback.PlaybackSession.engineOrNull() === engine
+            if (!DiscoverPlaybackRules.shouldKeepPreviewAliveOnLeave(
+                    handoffInProgress = deps.engineHost.isHandoffInProgress(),
+                    adoptedBySession = engineOwnedBySession,
+                )
+            ) {
+                engine.pause()
+            }
             setSurface(false)
         }
     }
@@ -1469,9 +1728,14 @@ private fun DiscoverPane(
             items(count = feed.size, key = { feed[it].key }) { idx ->
                 val item = feed[idx].vod
                 val hit = resolved[idx]
-                val mediaReady =
-                    playingIdx == idx && startedIdx == idx &&
-                        hit != null && hit.first.isNotEmpty()
+                val suppressed = resume.suppressPlayIdx.intValue == idx
+                val mediaReady = DiscoverPlaybackRules.cardMediaReady(
+                    isCenter = playingIdx == idx,
+                    loadedByCard = startedIdx == idx,
+                    hitUrl = hit?.first,
+                    engineUrl = engine.currentUrl,
+                    suppressed = suppressed,
+                )
                 val failedNow =
                     DiscoverPlaybackRules.finalFailure(
                         emptyUrl = playingIdx == idx && hit != null && hit.first.isEmpty(),
@@ -1490,6 +1754,32 @@ private fun DiscoverPane(
                     buffering =
                         playingIdx == idx && mediaReady && engineBuffering ||
                             (playingIdx == idx && hit != null && hit.first.isEmpty() && !failedNow),
+                    suppressed = suppressed,
+                    cardMediaProvider = { resume.resolved[idx]?.let { it.first to it.second } },
+                    onPrepareNavigate = { startAtMs ->
+                        val source = item._source ?: ""
+                        uiState.returnController.begin(
+                            originVodId = item.vod_id,
+                            originSource = source,
+                            idx = idx,
+                            feedKey = feedKey,
+                        )
+                        resume.heldPausedIdx.intValue = -1
+                        resume.suppressPlayIdx.intValue = -1
+                        resume.keptPlayingIdx.intValue = -1
+                        if (startAtMs < 0L) {
+                            if (startedIdx >= 0) {
+                                val startedUrl = resume.resolved[startedIdx]?.first
+                                if (startedUrl != null && engine.currentUrl == startedUrl) {
+                                    pausedPositions[startedIdx] = engine.currentPosition
+                                }
+                                // 引擎即将被详情页会话重新装填（或已停在本卡之外），不再属于任何发现卡
+                                resume.startedIdx.intValue = -1
+                            }
+                            deps.engineHost.pauseEnginesExcept(null)
+                            engine.pause()
+                        }
+                    },
                 )
             }
         }
@@ -1511,6 +1801,12 @@ private fun DiscoverVideoCard(
     mediaReady: Boolean = false,
     /** 引擎正在缓冲（发现页自己订阅 onBuffering）。 */
     buffering: Boolean = false,
+    /** 本卡是否处于返回后禁止自动播放状态。 */
+    suppressed: Boolean = false,
+    /** 点击瞬间本卡自己的直链与请求头（来自该卡的解析结果，不读取引擎地址兜底）。 */
+    cardMediaProvider: () -> Pair<String, String>? = { null },
+    /** 点击导航前回调：登记等待返回来源，并在无预览交接时先暂停引擎（M1）。 */
+    onPrepareNavigate: (Long) -> Unit = {},
 ) {
     var playerBounds by remember { androidx.compose.runtime.mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
     Column(
@@ -1539,17 +1835,19 @@ private fun DiscoverVideoCard(
                                         .detailCacheKey(source, item.vod_id)
                                 val cachedDetail = deps.detailCache.get(cacheKey)
                                 if (cachedDetail == null) deps.detailCache.put(cacheKey, item)
-                                val engineHoldsCard = isCenter && !engine.currentUrl.isNullOrEmpty()
-                                val startAtMs =
-                                    DiscoverPlaybackRules.handoffStartAtMs(
-                                        mediaReady || engineHoldsCard,
-                                        engine.currentPosition,
-                                    )
+                                val media = cardMediaProvider()
+                                val cardUrl = media?.first.orEmpty()
+                                val startAtMs = DiscoverPlaybackRules.cardHandoffStartAtMs(
+                                    isCenter = isCenter,
+                                    cardUrl = cardUrl,
+                                    engineUrl = engine.currentUrl,
+                                    positionMs = engine.currentPosition,
+                                )
+                                onPrepareNavigate(startAtMs)
                                 if (startAtMs < 0L) DiscoverHero.clear()
                                 com.dengying.player.player.PlaybackProbe.note(
                                     "handoff-gate",
-                                    "ready=$mediaReady urlLen=${engine.currentUrl?.length ?: -1} pos=${engine.currentPosition} " +
-                                        "start=$startAtMs sess=${com.dengying.player.playback.PlaybackSession.engineOrNull()?.hashCode()}",
+                                    "center=$isCenter cardLen=${cardUrl.length} urlLen=${engine.currentUrl?.length ?: -1} pos=${engine.currentPosition} start=$startAtMs suppressed=$suppressed",
                                 )
                                 playerBounds?.let { r ->
                                     if (startAtMs >= 0L) {
@@ -1564,15 +1862,16 @@ private fun DiscoverVideoCard(
                                 if (startAtMs >= 0L) {
                                     DiscoverHandoff.record(
                                         DiscoverHandoff.Payload(
-                                            url = engine.currentUrl.orEmpty(),
-                                            headers = "",
-                                            positionMs = engine.currentPosition,
+                                            url = cardUrl,
+                                            headers = media?.second.orEmpty(),
+                                            positionMs = startAtMs,
                                             vodId = item.vod_id,
                                             source = source,
+                                            originResolvedUrl = cardUrl,
                                         ),
                                     )
                                 }
-                                if (startAtMs >= 0L && !engine.currentUrl.isNullOrEmpty()) {
+                                if (startAtMs >= 0L) {
                                     deps.engineHost.setHandoffInProgress(true)
                                 }
                                 onOpenDetail(
@@ -1585,6 +1884,7 @@ private fun DiscoverVideoCard(
                                         resumeEpisode = 0,
                                         autoPlay = true,
                                         startAtMs = startAtMs,
+                                        year = TitleKey.yearOf(item),
                                     ),
                                 )
                             },

@@ -49,6 +49,10 @@ object OhosPlayerEngineHost : PlayerEngineHost {
         Log.w(TAG, "handoff in progress=$inProgress")
     }
 
+    override fun pauseEnginesExcept(keep: PlayerEngine?) {
+        instance?.takeIf { it !== keep && (it.isPlaying || it.playWhenReady) }?.pause()
+    }
+
     override fun surfaceActive() {
         surfaceRefs += 1
     }
