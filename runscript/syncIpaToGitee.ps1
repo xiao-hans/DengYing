@@ -3,7 +3,9 @@ param(
     [string]$Tag,
     [string]$AssetName = "DengYing-unsigned.ipa",
     [string]$GiteeOwner = "han-xiaos-whisper",
-    [string]$GiteeRepo = "DengYing"
+    [string]$GiteeRepo = "DengYing",
+    [bool]$PruneOlder = $true,
+    [bool]$CreateReleaseIfMissing = $true
 )
 
 $ErrorActionPreference = "Stop"
@@ -32,13 +34,38 @@ try {
 
     $fi = Get-Item $localFile
     $sha = (Get-FileHash $localFile -Algorithm SHA256).Hash.ToLower()
-    Write-Output "LOCAL_IPA: size=$($fi.Length) sha256=$sha"
+    Write-Output "LOCAL_ASSET: name=$AssetName size=$($fi.Length) sha256=$sha"
 
     $apiBase = "https://gitee.com/api/v5/repos/$GiteeOwner/$GiteeRepo/releases"
     $releases = Invoke-RestMethod -Method Get -Uri "${apiBase}?access_token=${token}&per_page=100"
     $rel = $releases | Where-Object { $_.tag_name -eq $Tag } | Select-Object -First 1
     if (-not $rel) {
-        throw "Gitee release $Tag not found. Create the Gitee release first."
+        if (-not $CreateReleaseIfMissing) {
+            throw "Gitee release $Tag not found. Create the Gitee release first."
+        }
+        $repoRoot = Split-Path -Parent $PSScriptRoot
+        $notesPath = Join-Path $repoRoot ".github\release-notes\$Tag.md"
+        if (Test-Path $notesPath) {
+            $body = (Get-Content -Path $notesPath -Raw -Encoding UTF8).Trim()
+            $firstLine = ($body -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1)
+            $relName = if ($firstLine) { $firstLine.Trim() } else { "DengYing $Tag" }
+        } else {
+            $relName = "DengYing $Tag"
+            $body = "Release $Tag"
+        }
+        $createPayload = @{
+            access_token     = $token
+            tag_name         = $Tag
+            name             = $relName
+            body             = $body
+            target_commitish = "main"
+        } | ConvertTo-Json -Compress
+        $createBytes = [System.Text.Encoding]::UTF8.GetBytes($createPayload)
+        Write-Output "Creating Gitee Release $Tag ($relName) ..."
+        $rel = Invoke-RestMethod -Method Post -Uri $apiBase -ContentType "application/json; charset=utf-8" -Body $createBytes
+        if (-not $rel -or -not $rel.id) {
+            throw "Failed to create Gitee release $Tag"
+        }
     }
     $relId = $rel.id
 
@@ -52,7 +79,7 @@ try {
     $httpLine = ($resp -split "`n" | Select-Object -Last 1)
     Write-Output "UPLOAD_RESULT: $httpLine"
     if ($httpLine -notmatch "HTTP:20[01]") {
-        Write-Output $resp
+        Write-Output ($resp -replace [regex]::Escape($token), "***")
         throw "Gitee upload failed for $AssetName"
     }
 
@@ -62,6 +89,28 @@ try {
         throw "Gitee asset verification mismatch: expected $($fi.Length), got $($uploaded.size)"
     }
     Write-Output "VERIFIED_GITEE_ASSET: id=$($uploaded.id) name=$($uploaded.name) size=$($uploaded.size)"
+
+    if ($PruneOlder) {
+        $latestReleases = Invoke-RestMethod -Method Get -Uri "${apiBase}?access_token=${token}&per_page=100"
+        $hasKeep = @($latestReleases | Where-Object { $_.tag_name -eq $Tag }).Count -gt 0
+        if ($hasKeep) {
+            $oldReleases = @($latestReleases | Where-Object { $_.tag_name -ne $Tag -and $_.id })
+            $deleted = 0
+            foreach ($old in $oldReleases) {
+                try {
+                    Invoke-RestMethod -Method Delete -Uri "${apiBase}/$($old.id)?access_token=${token}" | Out-Null
+                    $deleted++
+                    Write-Output "PRUNED_OLD_GITEE_RELEASE: tag=$($old.tag_name) id=$($old.id)"
+                } catch {
+                    $safeMsg = ($_.Exception.Message) -replace [regex]::Escape($token), "***"
+                    Write-Warning "Failed to delete old Gitee release tag=$($old.tag_name) id=$($old.id): $safeMsg"
+                }
+            }
+            Write-Output "PRUNED_OLD_GITEE_RELEASES: deleted=$deleted kept=$Tag"
+        } else {
+            Write-Warning "Skip pruning older Gitee releases: keep tag $Tag not found in refreshed list."
+        }
+    }
 }
 finally {
     if (Test-Path $tempDir) {
