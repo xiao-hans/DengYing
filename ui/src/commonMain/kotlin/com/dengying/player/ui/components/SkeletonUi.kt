@@ -64,26 +64,38 @@ fun rememberSkeletonTextColor(): androidx.compose.ui.graphics.Color {
     return Palette.TextSecondary.copy(alpha = alpha)
 }
 
-/** 矩形骨架块，圆角与底色跟随主题。 */
+/** 矩形骨架块，圆角与底色跟随主题；传入 [shimmerProgress] 时叠加零重组斜向微光扫掠。 */
 @Composable
 fun SkeletonBlock(
     color: androidx.compose.ui.graphics.Color,
     modifier: Modifier = Modifier,
     radius: Dp = 8.dp,
+    shimmerProgress: (() -> Float)? = null,
 ) {
-    Box(modifier.clip(RoundedCornerShape(radius)).background(color))
+    val shape = RoundedCornerShape(radius)
+    val baseMod = if (shimmerProgress != null) {
+        modifier
+            .clip(shape)
+            .cinemaShimmer(progressProvider = shimmerProgress, isDark = Palette.IsDark)
+    } else {
+        modifier.clip(shape).background(color)
+    }
+    Box(baseMod)
 }
 
 /** 分类页海报骨架：默认 3 列 / 140dp，与改前的真实 VideoCard 逐像素一致。 */
 @Composable
 fun SkeletonGrid(
-    color: androidx.compose.ui.graphics.Color,
+    color: androidx.compose.ui.graphics.Color = Palette.TextSecondary.copy(alpha = 0.14f),
     topPadding: Dp,
     bottomPadding: Dp,
     columns: Int = 3,
     posterHeight: Dp = 140.dp,
     sidePadding: Dp = 12.dp,
+    animate: Boolean = true,
 ) {
+    val shimmer = rememberCinemaShimmerProgress(enabled = animate)
+    val shimmerProvider = { shimmer.value }
     LazyVerticalGrid(
         columns = GridCells.Fixed(columns),
         modifier = Modifier.fillMaxSize(),
@@ -94,8 +106,8 @@ fun SkeletonGrid(
     ) {
         items(columns * 3) {
             Column(modifier = Modifier.padding(vertical = 2.dp)) {
-                SkeletonBlock(color, Modifier.fillMaxWidth().height(posterHeight), radius = 14.dp)
-                SkeletonBlock(color, Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp).height(12.dp), radius = 3.dp)
+                SkeletonBlock(color, Modifier.fillMaxWidth().height(posterHeight), radius = 14.dp, shimmerProgress = shimmerProvider)
+                SkeletonBlock(color, Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp).height(12.dp), radius = 3.dp, shimmerProgress = shimmerProvider)
             }
         }
     }
@@ -103,10 +115,16 @@ fun SkeletonGrid(
 
 /** 搜索结果骨架：80x110 海报 + 右侧两行文字，与 ResultRow 对齐。 */
 @Composable
-fun SkeletonResultRows(color: androidx.compose.ui.graphics.Color) {
+fun SkeletonResultRows(
+    color: androidx.compose.ui.graphics.Color = Palette.TextSecondary.copy(alpha = 0.14f),
+    topPadding: Dp = 60.dp,
+    animate: Boolean = true,
+) {
+    val shimmer = rememberCinemaShimmerProgress(enabled = animate)
+    val shimmerProvider = { shimmer.value }
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 60.dp, bottom = 12.dp),
+        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = topPadding, bottom = 12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
         userScrollEnabled = false,
     ) {
@@ -117,15 +135,15 @@ fun SkeletonResultRows(color: androidx.compose.ui.graphics.Color) {
                     RoundedCornerShape(14.dp),
                 ).padding(10.dp),
             ) {
-                SkeletonBlock(color, Modifier.width(80.dp).height(110.dp), radius = 6.dp)
+                SkeletonBlock(color, Modifier.width(80.dp).height(110.dp), radius = 6.dp, shimmerProgress = shimmerProvider)
                 Column(
                     modifier = Modifier.weight(1f).height(110.dp).padding(start = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    SkeletonBlock(color, Modifier.fillMaxWidth().height(16.dp), radius = 3.dp)
-                    SkeletonBlock(color, Modifier.fillMaxWidth(0.65f).height(12.dp), radius = 3.dp)
+                    SkeletonBlock(color, Modifier.fillMaxWidth().height(16.dp), radius = 3.dp, shimmerProgress = shimmerProvider)
+                    SkeletonBlock(color, Modifier.fillMaxWidth(0.65f).height(12.dp), radius = 3.dp, shimmerProgress = shimmerProvider)
                     Spacer(Modifier.weight(1f))
-                    SkeletonBlock(color, Modifier.width(60.dp).height(12.dp), radius = 3.dp)
+                    SkeletonBlock(color, Modifier.width(60.dp).height(12.dp), radius = 3.dp, shimmerProgress = shimmerProvider)
                 }
             }
         }
@@ -134,8 +152,15 @@ fun SkeletonResultRows(color: androidx.compose.ui.graphics.Color) {
 
 /** 发现页骨架：与 DiscoverVideoCard 一致的 16:9 播放窗 + 下方文字条。 */
 @Composable
-fun DiscoverSkeleton(topPadding: Dp, bottomPadding: Dp, sidePadding: Dp = 12.dp) {
-    val block = rememberSkeletonColor()
+fun DiscoverSkeleton(
+    topPadding: Dp,
+    bottomPadding: Dp,
+    sidePadding: Dp = 12.dp,
+    animate: Boolean = true,
+) {
+    val block = Palette.TextSecondary.copy(alpha = 0.14f)
+    val shimmer = rememberCinemaShimmerProgress(enabled = animate)
+    val shimmerProvider = { shimmer.value }
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = sidePadding, top = topPadding, end = sidePadding, bottom = bottomPadding),
@@ -144,16 +169,18 @@ fun DiscoverSkeleton(topPadding: Dp, bottomPadding: Dp, sidePadding: Dp = 12.dp)
     ) {
         items(3) {
             Column(modifier = Modifier.fillMaxWidth()) {
-                SkeletonBlock(block, Modifier.fillMaxWidth().aspectRatio(16f / 9f), radius = 22.dp)
+                SkeletonBlock(block, Modifier.fillMaxWidth().aspectRatio(16f / 9f), radius = 22.dp, shimmerProgress = shimmerProvider)
                 SkeletonBlock(
                     block,
                     Modifier.fillMaxWidth(0.62f).padding(start = 6.dp, top = 10.dp).height(16.dp),
                     radius = 4.dp,
+                    shimmerProgress = shimmerProvider,
                 )
                 SkeletonBlock(
                     block,
                     Modifier.fillMaxWidth(0.35f).padding(start = 6.dp, top = 6.dp).height(12.dp),
                     radius = 3.dp,
+                    shimmerProgress = shimmerProvider,
                 )
             }
         }
@@ -171,8 +198,11 @@ fun HomeFeedSkeleton(
     heroMax: Dp = Dp.Infinity,
     railCardWidth: Dp = 112.dp,
     heroWithGrid: Boolean = false,
+    animate: Boolean = true,
 ) {
-    val block = rememberSkeletonColor()
+    val block = Palette.TextSecondary.copy(alpha = 0.14f)
+    val shimmer = rememberCinemaShimmerProgress(enabled = animate)
+    val shimmerProvider = { shimmer.value }
     LazyColumn(
         modifier = Modifier.fillMaxSize().widthIn(max = contentMax),
         contentPadding = PaddingValues(start = sidePadding, end = sidePadding, top = topPadding, bottom = bottomPadding),
@@ -189,24 +219,27 @@ fun HomeFeedSkeleton(
                         block,
                         Modifier.weight(0.58f).aspectRatio(16f / 9f),
                         radius = 22.dp,
+                        shimmerProgress = shimmerProvider,
                     )
                     Column(Modifier.weight(0.42f)) {
-                        SkeletonBlock(block, Modifier.fillMaxWidth(0.55f).height(15.dp), radius = 3.dp)
+                        SkeletonBlock(block, Modifier.fillMaxWidth(0.55f).height(15.dp), radius = 3.dp, shimmerProgress = shimmerProvider)
                         Spacer(Modifier.height(10.dp))
                         repeat(3) {
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 repeat(2) {
                                     Column(Modifier.weight(1f)) {
-                                        SkeletonBlock(block, Modifier.fillMaxWidth().aspectRatio(16f / 9f), radius = 16.dp)
+                                        SkeletonBlock(block, Modifier.fillMaxWidth().aspectRatio(16f / 9f), radius = 16.dp, shimmerProgress = shimmerProvider)
                                         SkeletonBlock(
                                             block,
                                             Modifier.fillMaxWidth(0.8f).padding(top = 6.dp).height(11.dp),
                                             radius = 3.dp,
+                                            shimmerProgress = shimmerProvider,
                                         )
                                         SkeletonBlock(
                                             block,
                                             Modifier.fillMaxWidth(0.45f).padding(top = 4.dp).height(9.dp),
                                             radius = 3.dp,
+                                            shimmerProgress = shimmerProvider,
                                         )
                                     }
                                 }
@@ -227,6 +260,7 @@ fun HomeFeedSkeleton(
                             .fillMaxWidth()
                             .aspectRatio(16f / 9f),
                         radius = 22.dp,
+                        shimmerProgress = shimmerProvider,
                     )
                 }
             }
@@ -236,7 +270,7 @@ fun HomeFeedSkeleton(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     repeat(columns) {
-                        SkeletonBlock(block, Modifier.weight(1f).height(128.dp), radius = 16.dp)
+                        SkeletonBlock(block, Modifier.weight(1f).height(128.dp), radius = 16.dp, shimmerProgress = shimmerProvider)
                     }
                 }
             }
@@ -251,6 +285,7 @@ fun HomeFeedSkeleton(
                         block,
                         Modifier.width(railCardWidth).height(com.dengying.player.ui.layout.AdaptiveSpec.posterHeight(railCardWidth.value).dp),
                         radius = 14.dp,
+                        shimmerProgress = shimmerProvider,
                     )
                 }
             }

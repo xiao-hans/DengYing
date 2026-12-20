@@ -41,6 +41,8 @@ class SearchViewModel(
         val searching: Boolean = false,
         val searched: Boolean = false,
         val tip: String = "",
+        val totalSources: Int = 0,
+        val hitSourceCount: Int = 0,
         val history: List<String> = emptyList(),
         val showClearConfirm: Boolean = false,
         /** 爱奇艺联想词（未搜索时的输入提示）。失败静默，见 [loadSuggest] */
@@ -133,6 +135,8 @@ class SearchViewModel(
             searchId = token,
             searching = true,
             searched = true,
+            totalSources = count,
+            hitSourceCount = 0,
             tip = SearchNotice.searchingText(count),
         )
 
@@ -148,7 +152,10 @@ class SearchViewModel(
                     val onPartial: (List<VideoItem>) -> Unit = { partial ->
                         if (session.shouldAdopt(token, kw)) {
                             resultsKeyword = if (partial.isNotEmpty()) kw else ""
-                            state = state.copy(results = partial)
+                            state = state.copy(
+                                results = partial,
+                                hitSourceCount = partial.mapNotNull { it._source }.distinct().size,
+                            )
                         }
                     }
                     searchExecutor?.invoke(kw, onPartial)
@@ -162,6 +169,7 @@ class SearchViewModel(
                 resultsKeyword = if (r.items.isNotEmpty()) kw else ""
                 state = state.copy(
                     results = r.items,
+                    hitSourceCount = r.items.mapNotNull { it._source }.distinct().size,
                     tip = if (r.items.isEmpty()) SearchNotice.doneText(0, kw, count) else "",
                 )
             } catch (e: Exception) {

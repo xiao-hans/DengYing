@@ -47,6 +47,7 @@ import com.dengying.player.ui.components.ThemeAccentOrb
 import com.dengying.player.ui.components.formatBytesText
 import com.dengying.player.ui.components.tactileClickable
 import com.dengying.player.ui.prefs.PlaybackPrefs
+import com.dengying.player.ui.theme.MotionStyle
 import com.dengying.player.ui.theme.Palette
 import com.dengying.player.ui.theme.ThemeAccent
 import com.dengying.player.ui.theme.ThemeMode
@@ -299,6 +300,33 @@ private fun ThemeAppearanceCard() {
                 items = modes.map { it.label },
                 selectedIndex = modes.indexOf(ThemePrefs.mode).coerceAtLeast(0),
                 onSelect = { idx -> ThemePrefs.set(modes[idx]) },
+                height = 40.dp,
+            )
+
+            HorizontalDivider(
+                modifier = Modifier.padding(vertical = 14.dp),
+                thickness = 0.5.dp,
+                color = Palette.Divider,
+            )
+
+            Text(
+                text = "灵动光影",
+                style = MaterialTheme.typography.bodyLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = Palette.TextPrimary,
+            )
+            Text(
+                text = ThemePrefs.motionStyle.description,
+                style = MaterialTheme.typography.labelMedium,
+                color = Palette.TextSecondary,
+                modifier = Modifier.padding(top = 3.dp),
+            )
+            Spacer(Modifier.height(10.dp))
+            val motionStyles = MotionStyle.entries
+            LiquidSegmentedControl(
+                items = motionStyles.map { it.label },
+                selectedIndex = motionStyles.indexOf(ThemePrefs.motionStyle).coerceAtLeast(0),
+                onSelect = { idx -> ThemePrefs.selectMotionStyle(motionStyles[idx]) },
                 height = 40.dp,
             )
         }

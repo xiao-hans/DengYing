@@ -1,11 +1,14 @@
 package com.kyant.backdrop.shadow
 
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.BlurEffect
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.drawOutline
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
@@ -19,6 +22,9 @@ import androidx.compose.ui.node.invalidateDraw
 import androidx.compose.ui.node.requireGraphicsContext
 import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpOffset
+import androidx.compose.ui.unit.LayoutDirection
 import com.kyant.backdrop.internal.ShapeProvider
 import com.kyant.backdrop.internal.clipOutline
 import com.kyant.backdrop.isRenderEffectSupported
@@ -35,6 +41,7 @@ internal class InnerShadowElement(
     override fun update(node: InnerShadowNode) {
         node.shapeProvider = shapeProvider
         node.shadow = shadow
+        node.invalidateCache()
         node.invalidateDraw()
     }
 
@@ -75,35 +82,47 @@ internal class InnerShadowNode(
 
     private var prevRadius = Float.NaN
 
+    private var cacheValid = false
+    private var cachedSize = Size.Unspecified
+    private var cachedDensity = Float.NaN
+    private var cachedFontScale = Float.NaN
+    private var cachedLayoutDirection: LayoutDirection? = null
+    private var cachedShape: Shape? = null
+    private var cachedRadius: Dp = Dp.Unspecified
+    private var cachedOffset: DpOffset = DpOffset.Unspecified
+    private var cachedColor: Color = Color.Unspecified
+    private var cachedClipPath: Path? = null
+
+    fun invalidateCache() {
+        cacheValid = false
+    }
+
     override fun ContentDrawScope.draw() {
         drawContent()
 
         if (!isRenderEffectSupported()) return
 
-        val shadow = shadow() ?: return
+        val shadow = shadow()
+        if (shadow == null || shadow.alpha <= 0.001f || shadow.radius.value <= 0f) return
 
         val shadowLayer = shadowLayer
         if (shadowLayer != null) {
             val size = size
             val density: Density = this
             val layoutDirection = layoutDirection
+            val shape = shapeProvider.shape
 
             val radius = shadow.radius.toPx()
-            val offsetX = shadow.offset.x.toPx()
-            val offsetY = shadow.offset.y.toPx()
+            val needsRecord = !cacheValid ||
+                cachedSize != size ||
+                cachedDensity != density.density ||
+                cachedFontScale != density.fontScale ||
+                cachedLayoutDirection != layoutDirection ||
+                cachedShape != shape ||
+                cachedRadius != shadow.radius ||
+                cachedOffset != shadow.offset ||
+                cachedColor != shadow.color
 
-            val outline = shapeProvider.shape.createOutline(size, layoutDirection, density)
-            val clipPath =
-                if (outline is Outline.Rounded) {
-                    clipPath ?: Path().also { clipPath = it }
-                } else {
-                    null
-                }
-
-            configurePaint(shadow)
-
-            shadowLayer.alpha = shadow.alpha
-            shadowLayer.blendMode = shadow.blendMode
             if (prevRadius != radius) {
                 shadowLayer.renderEffect =
                     if (radius > 0f) {
@@ -113,20 +132,49 @@ internal class InnerShadowNode(
                     }
                 prevRadius = radius
             }
-            shadowLayer.record {
-                val canvas = drawContext.canvas
-                canvas.save()
-                canvas.clipOutline(outline, clipPath)
-                canvas.drawOutline(outline, paint)
-                canvas.translate(offsetX, offsetY)
-                canvas.drawOutline(outline, ShadowMaskPaint)
-                canvas.translate(-offsetX, -offsetY)
-                canvas.restore()
+
+            val outline = shape.createOutline(size, layoutDirection, density)
+            val activeClipPath =
+                if (outline is Outline.Rounded) {
+                    clipPath ?: Path().also { clipPath = it }
+                } else {
+                    null
+                }
+
+            if (needsRecord) {
+                val offsetX = shadow.offset.x.toPx()
+                val offsetY = shadow.offset.y.toPx()
+
+                configurePaint(shadow)
+
+                shadowLayer.record {
+                    val canvas = drawContext.canvas
+                    canvas.save()
+                    canvas.clipOutline(outline, activeClipPath)
+                    canvas.drawOutline(outline, paint)
+                    canvas.translate(offsetX, offsetY)
+                    canvas.drawOutline(outline, ShadowMaskPaint)
+                    canvas.translate(-offsetX, -offsetY)
+                    canvas.restore()
+                }
+
+                cacheValid = true
+                cachedSize = size
+                cachedDensity = density.density
+                cachedFontScale = density.fontScale
+                cachedLayoutDirection = layoutDirection
+                cachedShape = shape
+                cachedRadius = shadow.radius
+                cachedOffset = shadow.offset
+                cachedColor = shadow.color
+                cachedClipPath = activeClipPath
             }
 
+            shadowLayer.alpha = shadow.alpha
+            shadowLayer.blendMode = shadow.blendMode
             val canvas = drawContext.canvas
             canvas.save()
-            canvas.clipOutline(outline, clipPath)
+            canvas.clipOutline(outline, cachedClipPath ?: activeClipPath)
             drawLayer(shadowLayer)
             canvas.restore()
         }
@@ -146,6 +194,9 @@ internal class InnerShadowNode(
             graphicsContext.releaseGraphicsLayer(layer)
             shadowLayer = null
         }
+        cacheValid = false
+        cachedClipPath = null
+        prevRadius = Float.NaN
     }
 
     private fun DrawScope.configurePaint(shadow: InnerShadow) {

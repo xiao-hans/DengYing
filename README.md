@@ -21,6 +21,8 @@ A local video player with no ads, no account, and no tracking — one Kotlin cod
 
 ## 构建
 
+Android 真机测帧可用 `./gradlew -PdyPerf=true :app:assemblePerf`，产物为 `app/build/outputs/apk/perf/app-perf.apk`。该包关闭调试并使用 release 依赖，沿用 debug 的包名、签名和数据。安装会覆盖调试版，正式版不受影响。需要调试接收器时重新安装 debug 包。
+
 | target | 产物 | 壳 |
 |---|---|---|
 | `androidTarget` | `app-debug.apk` | `app/`（Activity、ExoPlayer 装配、DLNA / GMS 投屏） |

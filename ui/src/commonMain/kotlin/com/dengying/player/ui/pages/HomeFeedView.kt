@@ -1,11 +1,21 @@
 package com.dengying.player.ui.pages
 
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.spring
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.animation.core.Animatable
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import com.dengying.player.ui.components.rememberPosterAnchor
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.lerp as lerpColor
+import androidx.compose.ui.unit.LayoutDirection
+import com.dengying.player.ui.components.LocalShimmerActive
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,7 +33,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -33,13 +43,17 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -53,14 +67,20 @@ import com.dengying.player.ui.components.DyMotion
 import com.dengying.player.ui.components.GlassSurface
 import com.dengying.player.ui.components.HomeFeedSkeleton
 import com.dengying.player.ui.components.Poster
-import com.dengying.player.ui.components.tactileClickable
+import com.dengying.player.ui.components.loadPosterBitmap
+import com.dengying.player.ui.components.tactileCombinedClickable
 import com.dengying.player.ui.layout.AdaptiveSpec
+import com.dengying.player.ui.theme.DyVisual
 import com.dengying.player.ui.theme.Palette
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 
 private const val SPLIT_GRID_COLUMNS = 2
 private const val HERO_LIMIT = 6
+private const val HERO_AUTO_SCROLL_MS = 5_000
 
 /**
  * 首页版块到首屏结构的纯数据映射。
@@ -108,9 +128,14 @@ internal fun HomeFeedView(
     heroMax: Dp = Dp.Infinity,
     railCardWidth: Dp = 112.dp,
     heroWithGrid: Boolean = false,
+    onActiveHeroChanged: (VideoItem?) -> Unit = {},
+    onPreview: ((VideoItem) -> Unit)? = null,
 ) {
     val layout = remember(sections) { buildHomeFeedLayout(sections) }
     val splitHeroGrid = canSplitHeroGrid(heroWithGrid, layout.hero.size, layout.grid.size)
+    LaunchedEffect(layout.hero.isEmpty()) {
+        if (layout.hero.isEmpty()) onActiveHeroChanged(null)
+    }
     LazyColumn(
         state = state,
         modifier = Modifier.fillMaxSize().widthIn(max = contentMax),
@@ -125,8 +150,11 @@ internal fun HomeFeedView(
                 ) {
                     Box(Modifier.weight(0.58f), contentAlignment = Alignment.Center) {
                         HeroCarousel(
+                            feedState = state,
                             items = layout.hero,
                             onOpen = onOpen,
+                            onPreview = onPreview,
+                            onActiveHeroChanged = onActiveHeroChanged,
                             modifier = Modifier.fillMaxWidth().widthIn(max = heroMax),
                             cardPadding = 0.dp,
                         )
@@ -142,6 +170,7 @@ internal fun HomeFeedView(
                             items = layout.grid,
                             columns = SPLIT_GRID_COLUMNS,
                             onOpen = onOpen,
+                            onPreview = onPreview,
                         )
                     }
                 }
@@ -150,18 +179,23 @@ internal fun HomeFeedView(
             item(key = "hero") {
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                     HeroCarousel(
+                        feedState = state,
                         items = layout.hero,
                         onOpen = onOpen,
+                        onPreview = onPreview,
+                        onActiveHeroChanged = onActiveHeroChanged,
                         modifier = Modifier.widthIn(max = heroMax).fillMaxWidth(),
                     )
                 }
             }
         }
         if (!splitHeroGrid && layout.grid.isNotEmpty()) {
-            item(key = "hot-header") {
+            item(key = "hot-header", contentType = "header") {
                 SectionHeader(title = HOME_HOT_TITLE, count = layout.hero.size + layout.grid.size)
             }
-            items(layout.grid.chunked(columns.coerceAtLeast(1)), key = { row -> "hot-${row.first().vod_id}" }) { row ->
+            val safeCols = columns.coerceAtLeast(1)
+            val gridRows = layout.grid.chunked(safeCols)
+            itemsIndexed(gridRows, key = { _, row -> "hot-${row.first().vod_id}" }, contentType = { _, _ -> "grid" }) { _, row ->
                 Row(
                     modifier =
                         Modifier
@@ -169,31 +203,41 @@ internal fun HomeFeedView(
                             .padding(horizontal = 14.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    for (v in row) {
+                    row.forEach { v ->
                         HotGridCard(
                             v = v,
                             modifier = Modifier.weight(1f),
                             onClick = { onOpen(v) },
+                            onLongClick = onPreview?.let { { it(v) } },
                         )
                     }
-                    repeat(columns.coerceAtLeast(1) - row.size) {
+                    repeat(safeCols - row.size) {
                         Spacer(Modifier.weight(1f))
                     }
                 }
             }
         }
         for (rail in layout.rails) {
-            item(key = "rail-header-${rail.title}") {
+            item(key = "rail-header-${rail.title}", contentType = "header") {
                 SectionHeader(title = rail.title)
             }
-            item(key = "rail-${rail.title}") {
+            item(key = "rail-${rail.title}", contentType = "rail") {
                 LazyRow(
                     contentPadding = PaddingValues(horizontal = 14.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    items(count = Int.MAX_VALUE, key = { i -> "loop-${rail.title}-$i" }) { i ->
+                    items(
+                        count = Int.MAX_VALUE,
+                        key = { i -> "loop-${rail.title}-$i" },
+                        contentType = { "rail-card" },
+                    ) { i ->
                         val v = rail.items[i % rail.items.size]
-                        RailCard(v = v, cardWidth = railCardWidth, onClick = { onOpen(v) })
+                        RailCard(
+                            v = v,
+                            cardWidth = railCardWidth,
+                            onClick = { onOpen(v) },
+                            onLongClick = onPreview?.let { { it(v) } },
+                        )
                     }
                 }
             }
@@ -203,17 +247,46 @@ internal fun HomeFeedView(
 
 @Composable
 private fun HeroCarousel(
+    feedState: LazyListState,
     items: List<VideoItem>,
     onOpen: (VideoItem) -> Unit,
+    onPreview: ((VideoItem) -> Unit)? = null,
+    onActiveHeroChanged: (VideoItem?) -> Unit = {},
     modifier: Modifier = Modifier,
     cardPadding: Dp = 18.dp,
 ) {
     val pager = rememberPagerState { items.size }
-    LaunchedEffect(items.size) {
+    val vivid = DyVisual.isVivid
+    val density = LocalDensity.current
+    val userDragging by pager.interactionSource.collectIsDraggedAsState()
+
+    LaunchedEffect(pager.settledPage, items) {
+        onActiveHeroChanged(items.getOrNull(pager.settledPage))
         if (items.size <= 1) return@LaunchedEffect
+        val nextIdx = (pager.settledPage + 1) % items.size
+        val prevIdx = (pager.settledPage - 1 + items.size) % items.size
+        launch { loadPosterBitmap(landPic(items[nextIdx])) }
+        if (prevIdx != nextIdx) launch { loadPosterBitmap(landPic(items[prevIdx])) }
+    }
+
+    val pageActive = LocalShimmerActive.current
+    LaunchedEffect(items.size, pageActive) {
+        if (items.size <= 1 || !pageActive) return@LaunchedEffect
         while (true) {
-            delay(5_000)
-            if (!pager.isScrollInProgress) {
+            snapshotFlow { !userDragging && !pager.isScrollInProgress && !feedState.isScrollInProgress }.first { it }
+            val startPage = pager.currentPage
+            var interrupted = false
+            coroutineScope {
+                val waitJob = launch { delay(HERO_AUTO_SCROLL_MS.toLong()) }
+                val watchJob = launch {
+                    snapshotFlow { userDragging || feedState.isScrollInProgress || pager.currentPage != startPage }.first { it }
+                    interrupted = true
+                    waitJob.cancel()
+                }
+                waitJob.join()
+                watchJob.cancel()
+            }
+            if (!interrupted && !userDragging && !pager.isScrollInProgress && !feedState.isScrollInProgress) {
                 pager.animateScrollToPage(
                     page = (pager.currentPage + 1) % items.size,
                     animationSpec = tween(durationMillis = 560, easing = DyMotion.FluidEase),
@@ -221,56 +294,93 @@ private fun HeroCarousel(
             }
         }
     }
+
+    var opened by rememberSaveable { mutableStateOf(false) }
+    var curtainDone by rememberSaveable { mutableStateOf(!vivid) }
+    val curtain = remember { Animatable(if (opened || !vivid) 1f else 0f) }
+    LaunchedEffect(pageActive, vivid) {
+        if (!opened && vivid && pageActive) {
+            opened = true
+            curtain.animateTo(1f, tween(620, easing = DyMotion.FluidEase))
+            curtainDone = true
+        } else if (opened || !vivid) {
+            curtain.snapTo(1f)
+            curtainDone = true
+        }
+    }
     Column(modifier = modifier.fillMaxWidth()) {
         HorizontalPager(
+            modifier = if (curtainDone) {
+                Modifier
+            } else {
+                Modifier.drawWithContent {
+                    val p = if (curtain.value < 1f && (feedState.isScrollInProgress || pager.isScrollInProgress)) 1f else curtain.value
+                    if (p >= 1f) drawContent() else {
+                        val inset = size.height * 0.48f * (1f - p)
+                        clipRect(top = inset, bottom = size.height - inset) { this@drawWithContent.drawContent() }
+                    }
+                }
+            },
             state = pager,
             contentPadding = PaddingValues(0.dp),
             pageSpacing = 0.dp,
-            beyondViewportPageCount = 1,
+            beyondViewportPageCount = 0,
         ) { page ->
+            val offsetProvider = {
+                ((pager.currentPage - page) + pager.currentPageOffsetFraction).coerceIn(-1f, 1f)
+            }
             HeroCard(
                 v = items[page],
+                pageOffsetProvider = offsetProvider,
                 modifier = Modifier
                     .padding(horizontal = cardPadding)
                     .graphicsLayer {
-                        val pageOffset = ((pager.currentPage - page) + pager.currentPageOffsetFraction).let { abs(it) }
-                        val clamped = pageOffset.coerceIn(0f, 1f)
-                        val s = lerp(1f, 0.945f, clamped)
-                        scaleX = s
-                        scaleY = s
-                        alpha = lerp(1f, 0.82f, clamped)
+                        val signedOffset = offsetProvider()
+                        val absOffset = abs(signedOffset).coerceIn(0f, 1f)
+                        if (absOffset > 0.002f) {
+                            val s = lerp(1f, 0.91f, absOffset)
+                            scaleX = s
+                            scaleY = s
+                            if (vivid) {
+                                cameraDistance = 14f * density.density
+                                rotationY = (signedOffset * -15f).coerceIn(-22f, 22f)
+                            } else {
+                                rotationY = 0f
+                            }
+                        } else {
+                            scaleX = 1f
+                            scaleY = 1f
+                            rotationY = 0f
+                        }
                     },
                 onClick = { onOpen(items[page]) },
+                onLongClick = onPreview?.let { { it(items[page]) } },
             )
         }
         if (items.size > 1) {
-            Row(
-                modifier =
-                    Modifier
-                        .align(Alignment.CenterHorizontally)
-                        .padding(top = 10.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
+            // 整行宽度固定，滑动时只把 16dp 的额外宽度在相邻两个点之间转移。
+            val active = Palette.Brand
+            val inactive = Palette.TextSecondary.copy(alpha = 0.28f)
+            Canvas(
+                Modifier.align(Alignment.CenterHorizontally)
+                    .padding(top = 10.dp)
+                    .size(width = (22 + 12 * (items.size - 1)).dp, height = 6.dp),
             ) {
+                val position = pager.currentPage + pager.currentPageOffsetFraction
+                val unit = size.width / (22 + 12 * (items.size - 1))
+                val radius = CornerRadius(size.height / 2f)
+                var x = 0f
                 for (i in items.indices) {
-                    val active = i == pager.currentPage
-                    val dotW by animateDpAsState(
-                        targetValue = if (active) 18.dp else 6.dp,
-                        animationSpec = spring(dampingRatio = 0.8f, stiffness = 420f),
-                        label = "heroDotW",
+                    val weight = (1f - abs(position - i)).coerceIn(0f, 1f)
+                    val width = (6 + 16 * weight) * unit
+                    val left = if (layoutDirection == LayoutDirection.Rtl) size.width - x - width else x
+                    drawRoundRect(
+                        color = if (weight == 0f) inactive else lerpColor(inactive, active, weight),
+                        topLeft = Offset(left, 0f),
+                        size = Size(width, size.height),
+                        cornerRadius = radius,
                     )
-                    val dotColor by animateColorAsState(
-                        targetValue = if (active) Palette.Brand else Palette.TextSecondary.copy(alpha = 0.28f),
-                        animationSpec = DyMotion.ColorTween,
-                        label = "heroDotC",
-                    )
-                    Box(
-                        modifier =
-                            Modifier
-                                .size(width = dotW, height = 6.dp)
-                                .clip(CapsuleShape)
-                                .background(dotColor),
-                    )
+                    x += width + 6 * unit
                 }
             }
         }
@@ -280,21 +390,31 @@ private fun HeroCarousel(
 @Composable
 private fun HeroCard(
     v: VideoItem,
+    pageOffsetProvider: () -> Float,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
 ) {
+    val anchor = rememberPosterAnchor(landPic(v))
     val isDark = Palette.IsDark
+    val vivid = DyVisual.isVivid
     val heroShape = RoundedCornerShape(24.dp)
     Box(
         modifier =
             modifier
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
-                .shadow(
-                    elevation = if (isDark) 14.dp else 10.dp,
-                    shape = heroShape,
-                    ambientColor = Palette.CardShadow,
-                    spotColor = Palette.CardShadow,
+                .then(
+                    if (!isDark) {
+                        Modifier.shadow(
+                            elevation = 6.dp,
+                            shape = heroShape,
+                            ambientColor = Palette.CardShadow,
+                            spotColor = Palette.CardShadow,
+                        )
+                    } else {
+                        Modifier
+                    },
                 )
                 .clip(heroShape)
                 .border(
@@ -302,12 +422,38 @@ private fun HeroCard(
                     color = Color.White.copy(alpha = if (isDark) 0.16f else 0.45f),
                     shape = heroShape,
                 )
-                .tactileClickable(pressedScale = 0.975f, pressedAlpha = 0.95f, onClick = onClick),
+                .tactileCombinedClickable(
+                    pressedScale = 0.975f,
+                    hapticOnLongClick = true,
+                    onLongClick = onLongClick,
+                    onClick = { anchor.open(onClick) },
+                ),
     ) {
         Poster(
             url = landPic(v),
             title = v.vod_name,
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.then(anchor.modifier)
+                .fillMaxSize()
+                .graphicsLayer {
+                    if (vivid) {
+                        val pageOffset = pageOffsetProvider()
+                        val absOff = abs(pageOffset).coerceIn(0f, 1f)
+                        if (absOff > 0.002f) {
+                            val s = lerp(1f, 1.06f, absOff)
+                            scaleX = s
+                            scaleY = s
+                            translationX = pageOffset * 26.dp.toPx()
+                        } else {
+                            scaleX = 1f
+                            scaleY = 1f
+                            translationX = 0f
+                        }
+                    } else {
+                        scaleX = 1f
+                        scaleY = 1f
+                        translationX = 0f
+                    }
+                },
             cornerRadius = 24,
         )
         Box(
@@ -321,7 +467,28 @@ private fun HeroCard(
                             0.72f to Color.Black.copy(alpha = 0.42f),
                             1f to Color.Black.copy(alpha = 0.88f),
                         ),
-                    ),
+                    )
+                    .drawWithContent {
+                        drawContent()
+                        if (vivid) {
+                            val pageOffset = pageOffsetProvider()
+                            val absOff = abs(pageOffset).coerceIn(0f, 1f)
+                            if (absOff > 0.01f) {
+                                val glareAlpha = (absOff * 0.28f).coerceIn(0f, 0.24f)
+                                drawRect(
+                                    brush = Brush.linearGradient(
+                                        colors = listOf(
+                                            Color.Transparent,
+                                            Color.White.copy(alpha = glareAlpha),
+                                            Color.Transparent,
+                                        ),
+                                        start = Offset(x = (0.5f - pageOffset * 0.65f) * size.width, y = 0f),
+                                        end = Offset(x = (0.85f - pageOffset * 0.65f) * size.width, y = size.height),
+                                    ),
+                                )
+                            }
+                        }
+                    },
         )
         val genre = posterTypeBadge(v)
         if (genre.isNotEmpty()) {
@@ -329,8 +496,8 @@ private fun HeroCard(
                 text = genre,
                 modifier =
                     Modifier
-                    .align(Alignment.TopStart)
-                    .padding(12.dp),
+                        .align(Alignment.TopStart)
+                        .padding(12.dp),
             )
         }
         PosterStatusBadges(
@@ -343,7 +510,15 @@ private fun HeroCard(
             modifier =
                 Modifier
                     .align(Alignment.BottomStart)
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                    .padding(horizontal = 16.dp, vertical = 14.dp)
+                    .graphicsLayer {
+                        if (vivid) {
+                            val pageOffset = pageOffsetProvider()
+                            translationX = if (abs(pageOffset) > 0.002f) -pageOffset * 32.dp.toPx() else 0f
+                        } else {
+                            translationX = 0f
+                        }
+                    },
         ) {
             Text(
                 text = v.vod_name,
@@ -374,9 +549,16 @@ private fun HotGridCard(
     v: VideoItem,
     modifier: Modifier,
     onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
 ) {
+    val anchor = rememberPosterAnchor(landPic(v))
     GlassSurface(
-        modifier = modifier.tactileClickable(pressedScale = 0.965f, onClick = onClick),
+        modifier = modifier.tactileCombinedClickable(
+            pressedScale = 0.965f,
+            hapticOnLongClick = true,
+            onLongClick = onLongClick,
+            onClick = { anchor.open(onClick) },
+        ),
         shape = RoundedCornerShape(16.dp),
         elevation = 6.dp,
         liquid = false,
@@ -387,7 +569,7 @@ private fun HotGridCard(
                     url = landPic(v),
                     title = v.vod_name,
                     modifier =
-                        Modifier
+                        Modifier.then(anchor.modifier)
                             .fillMaxWidth()
                             .aspectRatio(16f / 9f),
                     cornerRadius = 16,
@@ -436,16 +618,22 @@ private fun HotGridRows(
     items: List<VideoItem>,
     columns: Int,
     onOpen: (VideoItem) -> Unit,
+    onPreview: ((VideoItem) -> Unit)? = null,
 ) {
     val cols = columns.coerceAtLeast(1)
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        for (row in items.chunked(cols)) {
+        items.chunked(cols).forEach { row ->
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                for (v in row) {
-                    HotGridCard(v = v, modifier = Modifier.weight(1f), onClick = { onOpen(v) })
+                row.forEach { v ->
+                    HotGridCard(
+                        v = v,
+                        modifier = Modifier.weight(1f),
+                        onClick = { onOpen(v) },
+                        onLongClick = onPreview?.let { { it(v) } },
+                    )
                 }
                 repeat(cols - row.size) { Spacer(Modifier.weight(1f)) }
             }
@@ -458,20 +646,28 @@ private fun HotGridRows(
 private fun RailCard(
     v: VideoItem,
     cardWidth: Dp,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
 ) {
+    val anchor = rememberPosterAnchor(v.vod_pic)
     Column(
         modifier =
-            Modifier
+            modifier
                 .width(cardWidth)
-                .tactileClickable(pressedScale = 0.96f, onClick = onClick),
+                .tactileCombinedClickable(
+                    pressedScale = 0.96f,
+                    hapticOnLongClick = true,
+                    onLongClick = onLongClick,
+                    onClick = { anchor.open(onClick) },
+                ),
     ) {
         Box(modifier = Modifier.fillMaxWidth()) {
             Poster(
                 url = v.vod_pic,
                 title = v.vod_name,
                 modifier =
-                    Modifier
+                    Modifier.then(anchor.modifier)
                         .fillMaxWidth()
                         .height(AdaptiveSpec.posterHeight(cardWidth.value).dp),
                 cornerRadius = 14,

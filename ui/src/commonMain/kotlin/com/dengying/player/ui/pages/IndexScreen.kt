@@ -1,7 +1,10 @@
 package com.dengying.player.ui.pages
+import com.dengying.player.ui.components.rememberPosterAnchor
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.ui.layout.layout
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -52,6 +55,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -103,11 +107,17 @@ import com.dengying.player.ui.components.HomeFeedSkeleton
 import com.dengying.player.ui.components.LanternEasterEggOverlay
 import com.dengying.player.ui.components.LiquidGlassButton
 import com.dengying.player.ui.components.LiquidSegmentedControl
+import com.dengying.player.ui.components.LocalShimmerActive
+import com.dengying.player.ui.components.AmbientPair
 import com.dengying.player.ui.components.Poster
+import com.dengying.player.ui.components.PosterSpotlightOverlay
 import com.dengying.player.ui.components.ScrollEdgeScrim
 import com.dengying.player.ui.components.SkeletonGrid
-import com.dengying.player.ui.components.rememberSkeletonColor
+import com.dengying.player.ui.components.rememberPosterAmbient
+import com.dengying.player.ui.components.shouldAnimatePagerPage
+import com.dengying.player.ui.components.staggeredCascadeEnter
 import com.dengying.player.ui.components.tactileClickable
+import com.dengying.player.ui.components.tactileCombinedClickable
 import com.dengying.player.ui.layout.AdaptiveSpec
 import com.dengying.player.ui.layout.LocalAdaptiveSpec
 import com.dengying.player.ui.navigation.Routes
@@ -198,6 +208,10 @@ fun IndexScreen(
     }
     var easterEggOpen by remember { mutableStateOf(false) }
     var logoOriginPx by remember { mutableStateOf(Offset.Zero) }
+    val heroItemState = remember { mutableStateOf<VideoItem?>(null) }
+    val heroAmbientState = remember { mutableStateOf<AmbientPair?>(null) }
+    var spotlightItem by remember { mutableStateOf<VideoItem?>(null) }
+    HeroAmbientResolver(heroItemState = heroItemState, target = heroAmbientState)
     var discoSeed by androidx.compose.runtime.saveable.rememberSaveable {
         androidx.compose.runtime.mutableStateOf(Random.Default.nextLong())
     }
@@ -295,27 +309,35 @@ fun IndexScreen(
         }
     GlassPage(
         modifier = Modifier.fillMaxSize(),
+        ambientState = heroAmbientState,
+        ambientActive = pagerState.targetPage == 0,
         content = {
             androidx.compose.foundation.pager.HorizontalPager(
                 state = pagerState,
                 modifier = Modifier.fillMaxSize(),
                 beyondViewportPageCount = 1,
             ) { page ->
+                val pageVisible = shouldAnimatePagerPage(
+                    page = page,
+                    currentPage = pagerState.currentPage,
+                    targetPage = pagerState.targetPage,
+                    isScrollInProgress = pagerState.isScrollInProgress,
+                )
+                CompositionLocalProvider(LocalShimmerActive provides pageVisible) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .graphicsLayer {
                             val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction)
                             val absOffset = abs(pageOffset).coerceIn(0f, 1f)
-                            val s = lerp(1f, 0.96f, absOffset)
+                            val s = if (absOffset > 0.002f) lerp(1f, 0.975f, absOffset) else 1f
                             scaleX = s
                             scaleY = s
-                            alpha = lerp(1f, 0.74f, absOffset)
                         },
                 ) {
                 val topPad =
                     WindowInsets.statusBars.asPaddingValues().calculateTopPadding() +
-                        (if (page == 3) 8.dp else 56.dp)
+                        (if (page == 3) 2.dp else 56.dp)
                 when (page) {
                     0 -> {
                         val cs = s.cat(0)
@@ -358,6 +380,8 @@ fun IndexScreen(
                                 heroMax = heroMax,
                                 railCardWidth = spec.railCardDp.dp,
                                 heroWithGrid = spec.homeSplitPanes,
+                                onActiveHeroChanged = { heroItemState.value = it },
+                                onPreview = { spotlightItem = it },
                             )
                         }
                     }
@@ -385,13 +409,15 @@ fun IndexScreen(
                             onRetry = { vm.loadData(catIdx) },
                             onNearEnd = { vm.loadMore(catIdx) },
                             onRefresh = { vm.refresh(catIdx) },
-                            chipsVisible = chromeVisible,
+                            // 首页滚动时，预加载的分类页不订阅顶栏状态，也不重建玻璃分类条。
+                            chipsVisible = !pageVisible || chromeVisible,
                             onScrollDir = { down -> chromeVisible = !down },
                             columns = spec.gridColumns,
                             posterHeight = posterDp,
                             sidePadding = sideDp,
                             chipHeight = 48.dp,
                             chipsSidePadding = sideDp,
+                            onPreview = { spotlightItem = it },
                         )
                     }
 
@@ -440,19 +466,25 @@ fun IndexScreen(
                     }
                 }
                 }
+                }
             }
         },
         overlay = {
-            if (chromeVisible && pagerState.targetPage != 3) {
-                ScrollEdgeScrim(top = true, height = 84.dp)
+            androidx.compose.animation.AnimatedVisibility(
+                visible = chromeVisible && pagerState.targetPage == 0,
+                enter = fadeIn(tween(200, easing = DyMotion.FluidEase)),
+                exit = fadeOut(tween(150, easing = DyMotion.ExitEase)),
+                modifier = Modifier.align(Alignment.TopCenter),
+            ) {
+                Box(Modifier.fillMaxWidth()) {
+                    ScrollEdgeScrim(top = true, height = 84.dp)
+                }
             }
             if (chromeVisible) {
                 ScrollEdgeScrim(top = false, height = 98.dp)
             }
-            androidx.compose.animation.AnimatedVisibility(
+            RetainedChrome(
                 visible = chromeVisible && pagerState.targetPage != 3,
-                enter = fadeIn(tween(220, easing = DyMotion.FluidEase)),
-                exit = fadeOut(tween(170, easing = DyMotion.ExitEase)),
                 modifier =
                     Modifier
                         .widthIn(max = AdaptiveSpec.MAX_FULLSCREEN_DP.dp)
@@ -533,10 +565,8 @@ fun IndexScreen(
                     }
                 }
             }
-            androidx.compose.animation.AnimatedVisibility(
+            RetainedChrome(
                 visible = chromeVisible,
-                enter = fadeIn(tween(220, easing = DyMotion.FluidEase)),
-                exit = fadeOut(tween(170, easing = DyMotion.ExitEase)),
                 modifier = Modifier.align(Alignment.BottomCenter),
             ) {
                 BottomDock(
@@ -549,15 +579,14 @@ fun IndexScreen(
                         scope.launch {
                             val targetPage = DOCK_KEYS.indexOf(item.key).coerceAtLeast(0)
                             val distance = abs(targetPage - pagerState.currentPage)
-                            val pageSpring = if (distance > 1) {
-                                spring<Float>(dampingRatio = 0.90f, stiffness = 310f)
+                            if (distance > 1) {
+                                pagerState.scrollToPage(targetPage)
                             } else {
-                                DyMotion.SnappySpring
+                                pagerState.animateScrollToPage(
+                                    page = targetPage,
+                                    animationSpec = DyMotion.SnappySpring,
+                                )
                             }
-                            pagerState.animateScrollToPage(
-                                page = targetPage,
-                                animationSpec = pageSpring,
-                            )
                         }
                     },
                 )
@@ -578,8 +607,54 @@ fun IndexScreen(
                 logoOriginPx = logoOriginPx,
                 onDismiss = { easterEggOpen = false },
             )
+            if (spotlightItem != null) {
+                PosterSpotlightOverlay(
+                    item = spotlightItem,
+                    onDismiss = { spotlightItem = null },
+                    onWatch = { v -> onOpenDetail(detailRoute(v)) },
+                    onSearch = { kw -> onOpenSearch(kw) },
+                )
+            }
         },
     )
+}
+
+@Composable
+private fun RetainedChrome(
+    visible: Boolean,
+    modifier: Modifier,
+    content: @Composable () -> Unit,
+) {
+    // 反向滚动时复用玻璃控件。淡出后不放置子树，避免透明控件拦截点击。
+    val opacity = animateFloatAsState(
+        targetValue = if (visible) 1f else 0f,
+        animationSpec = if (visible) tween(220, easing = DyMotion.FluidEase)
+            else tween(170, easing = DyMotion.ExitEase),
+        label = "chromeOpacity",
+    )
+    val placed = remember(opacity) { derivedStateOf { opacity.value > 0f } }
+    Box(modifier.layout { measurable, constraints ->
+        val child = measurable.measure(constraints)
+        layout(child.width, child.height) {
+            if (placed.value) child.placeWithLayer(0, 0) { alpha = opacity.value }
+        }
+    }) { content() }
+}
+
+/** 独立叶子节点：仅订阅当前 Hero 项并异步解析主色写入 [target]，避免触发 [IndexScreen] 整页重组。 */
+@Composable
+private fun HeroAmbientResolver(
+    heroItemState: androidx.compose.runtime.State<VideoItem?>,
+    target: androidx.compose.runtime.MutableState<AmbientPair?>,
+) {
+    val item = heroItemState.value
+    val pair = rememberPosterAmbient(
+        url = item?.let { it.vod_pic_land.ifBlank { it.vod_pic } } ?: "",
+        title = item?.vod_name ?: "",
+    )
+    androidx.compose.runtime.SideEffect {
+        if (target.value != pair) target.value = pair
+    }
 }
 
 /** BottomDock 的四个入口；顺序与 [DOCK_KEYS] 一一对应。 */
@@ -616,6 +691,8 @@ private fun RecommendPage(
     heroMax: Dp,
     railCardWidth: Dp,
     heroWithGrid: Boolean,
+    onActiveHeroChanged: (VideoItem?) -> Unit = {},
+    onPreview: ((VideoItem) -> Unit)? = null,
 ) {
     when {
         cs.loading && cs.sections.isEmpty() -> {
@@ -667,6 +744,8 @@ private fun RecommendPage(
                 railCardWidth = railCardWidth,
                 heroWithGrid = heroWithGrid,
                 onOpen = onOpen,
+                onActiveHeroChanged = onActiveHeroChanged,
+                onPreview = onPreview,
             )
         }
     }
@@ -684,6 +763,7 @@ private fun RecommendPage(
 @Composable
 private fun PageContent(
     cs: IndexViewModel.CatState,
+    category: String,
     topPadding: Dp,
     bottomPadding: Dp,
     onOpenDetail: (String) -> Unit,
@@ -693,6 +773,7 @@ private fun PageContent(
     columns: Int,
     posterHeight: Dp,
     sidePadding: Dp,
+    onPreview: ((VideoItem) -> Unit)? = null,
 ) {
     val pageMode = when {
         cs.loading && cs.items.isEmpty() -> 0
@@ -700,15 +781,9 @@ private fun PageContent(
         cs.items.isEmpty() -> 2
         else -> 3
     }
-    Crossfade(
-        targetState = pageMode,
-        animationSpec = tween(220, easing = DyMotion.FluidEase),
-        label = "catPageContent",
-    ) { mode ->
-        when (mode) {
+    when (pageMode) {
             0 -> {
                 SkeletonGrid(
-                    color = rememberSkeletonColor(),
                     topPadding = topPadding,
                     bottomPadding = bottomPadding,
                     columns = columns,
@@ -759,23 +834,33 @@ private fun PageContent(
                 ) {
                     items(
                         count = cs.items.size,
-                        key = { cs.items[it].vod_id },
+                        key = { "$category-${cs.items[it].vod_id}" },
+                        contentType = { "video-card" },
                     ) { i ->
-                        VideoCard(v = cs.items[i], posterHeight = posterHeight, onClick = {
-                            onOpenDetail(
-                                Routes.detail(
-                                    vodId = cs.items[i].vod_id,
-                                    source = cs.items[i]._source ?: "",
-                                    name = cs.items[i].vod_name ?: "",
-                                    pic = cs.items[i].vod_pic ?: "",
-                                    vodUri = cs.items[i].vod_uri ?: "",
-                                    year = TitleKey.yearOf(cs.items[i]),
-                                ),
-                            )
-                        })
+                        val item = cs.items[i]
+                        VideoCard(
+                            v = item,
+                            posterHeight = posterHeight,
+                            modifier = if (i < 6) Modifier.staggeredCascadeEnter(
+                                i, columns = columns, scrolling = { state.isScrollInProgress },
+                            ) else Modifier,
+                            onClick = {
+                                onOpenDetail(
+                                    Routes.detail(
+                                        vodId = item.vod_id,
+                                        source = item._source ?: "",
+                                        name = item.vod_name ?: "",
+                                        pic = item.vod_pic ?: "",
+                                        vodUri = item.vod_uri ?: "",
+                                        year = TitleKey.yearOf(item),
+                                    ),
+                                )
+                            },
+                            onLongClick = onPreview?.let { { it(item) } },
+                        )
                     }
                     if (cs.hasMore) {
-                        item(key = "load-more", span = { GridItemSpan(maxLineSpan) }) {
+                        item(key = "load-more", span = { GridItemSpan(maxLineSpan) }, contentType = "load-more") {
                             Box(
                                 modifier =
                                     Modifier
@@ -806,7 +891,6 @@ private fun PageContent(
                 }
             }
         }
-    }
 }
 
 /** 首页海报卡：玻璃底、圆角海报、集数/评分角标、单行标题。 */
@@ -814,14 +898,22 @@ private fun PageContent(
 private fun VideoCard(
     v: VideoItem,
     posterHeight: Dp,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
 ) {
+    val anchor = rememberPosterAnchor(v.vod_pic)
     GlassSurface(
         modifier =
-            Modifier
+            modifier
                 .fillMaxWidth()
                 .padding(vertical = 2.dp)
-                .tactileClickable(pressedScale = 0.96f, onClick = onClick),
+                .tactileCombinedClickable(
+                    pressedScale = 0.96f,
+                    hapticOnLongClick = true,
+                    onLongClick = onLongClick,
+                    onClick = { anchor.open(onClick) },
+                ),
         shape = RoundedCornerShape(16.dp),
         elevation = 4.dp,
         liquid = false,
@@ -832,7 +924,7 @@ private fun VideoCard(
                     url = v.vod_pic,
                     title = v.vod_name,
                     modifier =
-                        Modifier
+                        Modifier.then(anchor.modifier)
                             .fillMaxWidth()
                             .height(posterHeight),
                     cornerRadius = 16,
@@ -893,6 +985,7 @@ private fun CategoryPane(
     sidePadding: Dp = 12.dp,
     chipHeight: Dp = 44.dp,
     chipsSidePadding: Dp = 12.dp,
+    onPreview: ((VideoItem) -> Unit)? = null,
 ) {
     ScrollDirWatcher(
         pos = { gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset },
@@ -918,18 +1011,24 @@ private fun CategoryPane(
                 )
             },
         ) {
-            Column(Modifier.fillMaxSize()) {
-                val gridTopPadding by animateDpAsState(
-                    targetValue = if (chipsVisible) 8.dp else topPadding,
-                    animationSpec = spring(dampingRatio = 0.88f, stiffness = 420f),
-                    label = "catGridTopPad",
+            Box(Modifier.fillMaxSize()) {
+                PageContent(
+                    cs = cs,
+                    category = category,
+                    topPadding = topPadding + chipHeight + 12.dp,
+                    bottomPadding = bottomPadding,
+                    onOpenDetail = onOpenDetail,
+                    onRetry = onRetry,
+                    onNearEnd = onNearEnd,
+                    state = gridState,
+                    columns = columns,
+                    posterHeight = posterHeight,
+                    sidePadding = sidePadding,
+                    onPreview = onPreview,
                 )
-                androidx.compose.animation.AnimatedVisibility(
+                RetainedChrome(
                     visible = chipsVisible,
-                    enter = fadeIn(tween(200, easing = DyMotion.FluidEase)) +
-                        expandVertically(spring(dampingRatio = 0.88f, stiffness = 420f)),
-                    exit = fadeOut(tween(160, easing = DyMotion.ExitEase)) +
-                        shrinkVertically(spring(dampingRatio = 0.88f, stiffness = 420f)),
+                    modifier = Modifier.align(Alignment.TopCenter),
                 ) {
                     val catLabels = remember(categories) { categories.drop(1) }
                     Box(
@@ -947,18 +1046,6 @@ private fun CategoryPane(
                         )
                     }
                 }
-                PageContent(
-                    cs = cs,
-                    topPadding = gridTopPadding,
-                    bottomPadding = bottomPadding,
-                    onOpenDetail = onOpenDetail,
-                    onRetry = onRetry,
-                    onNearEnd = onNearEnd,
-                    state = gridState,
-                    columns = columns,
-                    posterHeight = posterHeight,
-                    sidePadding = sidePadding,
-                )
             }
         }
     }

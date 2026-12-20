@@ -1,7 +1,13 @@
 package com.dengying.player.ui.components
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -26,9 +32,12 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -53,8 +62,10 @@ import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastCoerceAtMost
 import androidx.compose.ui.util.lerp
+import com.dengying.player.ui.theme.DyVisual
 import com.dengying.player.ui.theme.Glass
 import com.dengying.player.ui.theme.Palette
+import kotlinx.coroutines.delay
 import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.drawBackdrop
 import com.kyant.backdrop.effects.blur
@@ -341,6 +352,7 @@ fun GlassTextField(
     onTrailingClick: (() -> Unit)? = null,
     trailingIcon: DyIcon? = null,
     leadingIcon: DyIcon? = null,
+    animatedPlaceholders: List<String> = emptyList(),
 ) {
     val inSampled = LocalGlassInSampledContent.current
     val interactionSource = remember { MutableInteractionSource() }
@@ -384,12 +396,43 @@ fun GlassTextField(
                 contentAlignment = Alignment.CenterStart,
             ) {
                 if (value.isEmpty()) {
-                    Text(
-                        text = placeholder,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = Palette.TextSecondary,
-                        maxLines = 1,
-                    )
+                    val vivid = DyVisual.isVivid
+                    if (animatedPlaceholders.size > 1 && vivid) {
+                        var phIdx by remember(animatedPlaceholders) { mutableIntStateOf(0) }
+                        LaunchedEffect(animatedPlaceholders) {
+                            while (true) {
+                                delay(3_200L)
+                                phIdx = (phIdx + 1) % animatedPlaceholders.size
+                            }
+                        }
+                        AnimatedContent(
+                            targetState = animatedPlaceholders[phIdx],
+                            transitionSpec = {
+                                (slideInVertically(
+                                    animationSpec = tween(280, easing = DyMotion.FluidEase),
+                                    initialOffsetY = { (it * 0.55f).toInt() },
+                                ) + fadeIn(tween(240))) togetherWith (slideOutVertically(
+                                    animationSpec = tween(200, easing = DyMotion.ExitEase),
+                                    targetOffsetY = { (-it * 0.55f).toInt() },
+                                ) + fadeOut(tween(180)))
+                            },
+                            label = "rotatingPlaceholder",
+                        ) { phText ->
+                            Text(
+                                text = phText,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Palette.TextSecondary,
+                                maxLines = 1,
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = animatedPlaceholders.firstOrNull() ?: placeholder,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Palette.TextSecondary,
+                            maxLines = 1,
+                        )
+                    }
                 }
                 BasicTextField(
                     value = value,

@@ -29,6 +29,7 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import com.kyant.backdrop.backdrops.LayerBackdrop
+import com.kyant.backdrop.backdrops.emptyBackdrop
 import com.kyant.backdrop.highlight.Highlight
 import com.kyant.backdrop.highlight.HighlightElement
 import com.kyant.backdrop.internal.ShapeProvider
@@ -320,7 +321,10 @@ private class DrawBackdropNode(
         }
 
         onDrawBehind?.invoke(this)
-        drawBackdropLayer()
+        val skipBackdrop = backdrop === emptyBackdrop() && onDrawBackdrop === DefaultOnDrawBackdrop
+        if (!skipBackdrop) {
+            drawBackdropLayer()
+        }
         onDrawSurface?.invoke(this)
         drawContent()
         onDrawFront?.invoke(this)
@@ -328,7 +332,9 @@ private class DrawBackdropNode(
         exportedBackdrop?.graphicsLayer?.let { layer ->
             recordLayer(this@DrawBackdropNode, layer) {
                 onDrawBehind?.invoke(this)
-                drawBackdropLayer()
+                if (!skipBackdrop) {
+                    drawBackdropLayer()
+                }
                 onDrawSurface?.invoke(this)
                 onDrawFront?.invoke(this)
             }

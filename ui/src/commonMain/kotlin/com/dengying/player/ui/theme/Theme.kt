@@ -16,6 +16,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.node.DelegatableNode
@@ -49,9 +50,30 @@ enum class ThemeMode(val label: String) {
     DARK("深色"),
 }
 
+/** 动效与光影风格偏好（支持灵动光影 / 简约省电并持久化）。 */
+enum class MotionStyle(val key: String, val label: String, val description: String) {
+    VIVID("vivid", "灵动光影", "动态环境光、3D 视差、全息光泽与物理微动效"),
+    SIMPLE("simple", "简约省电", "保留液态玻璃与基础触感，减少持续光影动画"),
+    ;
+
+    companion object {
+        fun fromKey(key: String?): MotionStyle =
+            entries.firstOrNull { it.key == key } ?: VIVID
+    }
+}
+
+/** 当前是否开启灵动光影动效模式。 */
+val LocalMotionVivid = staticCompositionLocalOf { true }
+
+/** 视觉与动效偏好访问入口。 */
+object DyVisual {
+    val isVivid: Boolean @Composable get() = LocalMotionVivid.current
+}
+
 object ThemePrefs {
     private const val KEY = "ui_theme_mode"
     private const val ACCENT_KEY = "ui_theme_accent"
+    private const val MOTION_KEY = "ui_motion_style"
     private var kv: KeyValueStore? = null
 
     /** 当前风格；默认跟随系统。写它即触发根主题重组。 */
@@ -62,6 +84,10 @@ object ThemePrefs {
     var accent by mutableStateOf(ThemeAccent.BLUE)
         private set
 
+    /** 当前动效与光影风格；默认灵动光影。写它即触发全局视觉强度重组。 */
+    var motionStyle by mutableStateOf(MotionStyle.VIVID)
+        private set
+
     fun init(store: KeyValueStore?) {
         kv = store
         mode = when (store?.getString(KEY, "system")) {
@@ -70,6 +96,7 @@ object ThemePrefs {
             else -> ThemeMode.SYSTEM
         }
         accent = ThemeAccent.fromKey(store?.getString(ACCENT_KEY, ThemeAccent.BLUE.key))
+        motionStyle = MotionStyle.fromKey(store?.getString(MOTION_KEY, MotionStyle.VIVID.key))
     }
 
     fun set(m: ThemeMode) {
@@ -88,6 +115,11 @@ object ThemePrefs {
     fun selectAccent(a: ThemeAccent) {
         accent = a
         kv?.putString(ACCENT_KEY, a.key, sync = false)
+    }
+
+    fun selectMotionStyle(style: MotionStyle) {
+        motionStyle = style
+        kv?.putString(MOTION_KEY, style.key, sync = false)
     }
 }
 
@@ -220,6 +252,7 @@ fun DengYingTheme(
     CompositionLocalProvider(
         LocalPalette provides palette,
         LocalGlassScheme provides glass,
+        LocalMotionVivid provides (ThemePrefs.motionStyle == MotionStyle.VIVID),
         LocalIndication provides NoIndication,
         LocalRippleConfiguration provides null,
     ) {

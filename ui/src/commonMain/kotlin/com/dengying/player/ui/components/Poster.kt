@@ -22,6 +22,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -93,6 +94,10 @@ private val loader = PosterLoader<ImageBitmap>(
  *
  * @return 解码结果；失败返回 null（由调用方显示占位）
  */
+internal fun peekPosterBitmap(url: String): ImageBitmap? = PosterCache.get(url)
+
+internal suspend fun loadPosterBitmap(url: String): ImageBitmap? = loadPoster(url)
+
 private suspend fun loadPoster(url: String): ImageBitmap? {
     PosterCache.get(url)?.let { return it }
     return loader.load(url)
@@ -128,30 +133,37 @@ fun Poster(
     val initialBitmap = remember(url) { PosterCache.get(url) }
     var bitmap by remember(url) { mutableStateOf(initialBitmap) }
     var failed by remember(url) { mutableStateOf(false) }
-    val reveal = remember(url) { Animatable(if (initialBitmap != null) 1f else 0f) }
+    var revealed by remember(url) { mutableStateOf(initialBitmap != null) }
+    val reveal = remember(url) { if (initialBitmap != null) null else Animatable(0f) }
 
     LaunchedEffect(url) {
         failed = false
         if (url.isEmpty()) return@LaunchedEffect
         if (bitmap != null) {
-            if (reveal.value < 1f) reveal.snapTo(1f)
+            if (!revealed) {
+                reveal?.snapTo(1f)
+                revealed = true
+            }
             return@LaunchedEffect
         }
         PosterCache.get(url)?.let {
             bitmap = it
-            reveal.snapTo(1f)
+            reveal?.snapTo(1f)
+            revealed = true
             return@LaunchedEffect
         }
         val first = loadPoster(url)
         if (first != null) {
             bitmap = first
-            reveal.animateTo(1f, tween(durationMillis = 220, easing = DyMotion.FluidEase))
+            reveal?.animateTo(1f, tween(durationMillis = 220, easing = DyMotion.FluidEase))
+            revealed = true
         } else {
             val retry = loadPosterAfterFailure(url)
             bitmap = retry
             failed = retry == null
             if (retry != null) {
-                reveal.animateTo(1f, tween(durationMillis = 220, easing = DyMotion.FluidEase))
+                reveal?.animateTo(1f, tween(durationMillis = 220, easing = DyMotion.FluidEase))
+                revealed = true
             }
         }
     }
@@ -163,22 +175,25 @@ fun Poster(
     ) {
         val b = bitmap
         when {
+            b != null && revealed -> {
+                Image(
+                    bitmap = b,
+                    contentDescription = null,
+                    contentScale = contentScale,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
             b != null -> {
-                if (reveal.value < 0.99f) {
-                    Box(
-                        Modifier
-                            .fillMaxSize()
-                            .background(Palette.SearchBg.copy(alpha = 0.65f)),
-                    )
-                }
+                val placeholderBg = Palette.SearchBg.copy(alpha = 0.65f)
                 Image(
                     bitmap = b,
                     contentDescription = null,
                     contentScale = contentScale,
                     modifier = Modifier
                         .fillMaxSize()
+                        .drawBehind { drawRect(placeholderBg) }
                         .graphicsLayer {
-                            val r = reveal.value
+                            val r = reveal?.value ?: 1f
                             alpha = r
                             val s = 1f + (1f - r) * 0.032f
                             scaleX = s
@@ -192,20 +207,15 @@ fun Poster(
     }
 }
 
-/** 仅在海报下载期间运行呼吸动画，图片就绪后不再空转每帧重组。 */
+/** 仅在海报下载期间运行基于自身尺寸的斜向流光扫掠占位，零重组且图片就绪后立即卸载。 */
 @Composable
 private fun PosterLoadingPlaceholder() {
-    val breathing by rememberInfiniteTransition(label = "poster-loading").animateFloat(
-        initialValue = 0.35f,
-        targetValue = 0.75f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(900),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "poster-loading-alpha",
-    )
+    val progress = rememberCinemaShimmerProgress()
     Box(
-        Modifier.fillMaxSize().background(Palette.TextSecondary.copy(alpha = breathing * 0.32f)),
+        Modifier.fillMaxSize().cinemaShimmer(
+            progressProvider = { progress.value },
+            isDark = Palette.IsDark,
+        ),
     )
 }
 

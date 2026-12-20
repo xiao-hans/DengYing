@@ -92,6 +92,14 @@ android {
         debug {
             applicationIdSuffix = ".debug"
         }
+        // 真机帧率对比沿用调试包的签名和数据，使用正式版依赖，不带调试接收器。
+        if (providers.gradleProperty("dyPerf").orNull == "true") {
+            create("perf") {
+                initWith(getByName("debug"))
+                isDebuggable = false
+                matchingFallbacks += "release"
+            }
+        }
     }
 
     compileOptions {

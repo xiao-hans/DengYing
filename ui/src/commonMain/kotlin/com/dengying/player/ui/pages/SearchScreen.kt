@@ -1,9 +1,24 @@
 package com.dengying.player.ui.pages
 
+import com.dengying.player.ui.components.rememberPosterAnchor
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -13,23 +28,30 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -44,6 +66,7 @@ import com.dengying.player.ui.components.CapsuleShape
 import com.dengying.player.ui.components.ConfirmDialog
 import com.dengying.player.ui.components.DyIcon
 import com.dengying.player.ui.components.DyIcons
+import com.dengying.player.ui.components.DyMotion
 import com.dengying.player.ui.components.GlassActionButton
 import com.dengying.player.ui.components.GlassBackButton
 import com.dengying.player.ui.components.GlassClearButton
@@ -53,12 +76,22 @@ import com.dengying.player.ui.components.GlassTextField
 import com.dengying.player.ui.components.Poster
 import com.dengying.player.ui.components.ScrollEdgeScrim
 import com.dengying.player.ui.components.SkeletonResultRows
-import com.dengying.player.ui.components.rememberSkeletonColor
+import com.dengying.player.ui.components.SlidingNumber
+import com.dengying.player.ui.components.staggeredCascadeEnter
 import com.dengying.player.ui.components.tactileClickable
 import com.dengying.player.ui.layout.LocalAdaptiveSpec
 import com.dengying.player.ui.navigation.Routes
+import com.dengying.player.ui.theme.DyVisual
 import com.dengying.player.ui.theme.Palette
 import com.dengying.player.ui.viewmodel.SearchViewModel
+
+private val DEFAULT_SEARCH_HINTS = listOf(
+    "输入片名搜索",
+    "试试搜：星际穿越",
+    "试试搜：漫长的季节",
+    "试试搜：三体",
+    "输入演员、导演或片名",
+)
 
 @Composable
 fun SearchScreen(
@@ -121,6 +154,17 @@ fun SearchScreen(
         }
     }
 
+    val showRadar = s.searching || (s.searched && s.results.isNotEmpty())
+    val contentTopPad by animateDpAsState(
+        targetValue = if (showRadar) 108.dp else 60.dp,
+        animationSpec = androidx.compose.animation.core.spring(dampingRatio = 0.86f, stiffness = 440f),
+        label = "searchListTopPad",
+    )
+    val animatedPlaceholders = remember(s.history) {
+        val recent = s.history.take(3).map { "试试搜：$it" }
+        (DEFAULT_SEARCH_HINTS.take(1) + recent + DEFAULT_SEARCH_HINTS.drop(1)).distinct()
+    }
+
     GlassPage(
         modifier = Modifier.fillMaxSize(),
         content = {
@@ -130,7 +174,7 @@ fun SearchScreen(
             .windowInsetsPadding(WindowInsets.statusBars),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        if (s.results.isEmpty()) Spacer(Modifier.height(60.dp))
+        if (s.results.isEmpty()) Spacer(Modifier.height(contentTopPad))
 
         if (!s.searching && !s.searched && s.suggest.isNotEmpty()) {
             SuggestBlock(
@@ -163,7 +207,9 @@ fun SearchScreen(
         }
 
         when {
-            s.searching && s.results.isEmpty() -> SkeletonResultRows(rememberSkeletonColor())
+            s.searching && s.results.isEmpty() -> SkeletonResultRows(
+                topPadding = contentTopPad,
+            )
 
             s.results.isNotEmpty() -> {
                 LazyColumn(
@@ -172,13 +218,22 @@ fun SearchScreen(
                     contentPadding = PaddingValues(
                         start = 12.dp,
                         end = 12.dp,
-                        top = 60.dp,
+                        top = contentTopPad,
                         bottom = 12.dp,
                     ),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    items(s.results, key = { "${it._source}_${it.vod_id}_${it.vod_name}" }) { item ->
-                        ResultRow(item) {
+                    itemsIndexed(s.results, key = { _, it -> "${it._source}_${it.vod_id}_${it.vod_name}" }) { idx, item ->
+                        ResultRow(
+                            item = item,
+                            modifier = if (idx in 0..5 && DyVisual.isVivid) {
+                                Modifier.animateItem(fadeInSpec = null).staggeredCascadeEnter(
+                                    idx, soften = idx < 3, scrolling = { listState.isScrollInProgress },
+                                )
+                            } else {
+                                Modifier.animateItem()
+                            },
+                        ) {
                             onOpenDetail(
                                 Routes.detail(
                                     vodId = item.vod_id,
@@ -196,41 +251,62 @@ fun SearchScreen(
     }
         },
         overlay = {
-            ScrollEdgeScrim(top = true, height = 84.dp)
-            Row(
+            ScrollEdgeScrim(top = true, height = if (showRadar) 118.dp else 84.dp)
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .widthIn(max = contentWidth)
                     .align(Alignment.TopCenter)
-                    .windowInsetsPadding(WindowInsets.statusBars)
-                    .height(60.dp)
-                    .padding(horizontal = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                    .windowInsetsPadding(WindowInsets.statusBars),
+                horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                GlassBackButton(onClick = onBack, modifier = Modifier.padding(end = 10.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(60.dp)
+                        .padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    GlassBackButton(onClick = onBack, modifier = Modifier.padding(end = 10.dp))
 
-                GlassTextField(
-                    value = s.keyword,
-                    onValueChange = {
-                        vm.onKeywordChange(it)
-                        vm.loadSuggest(it)
-                    },
-                    placeholder = "输入片名搜索",
-                    modifier = Modifier.weight(1f),
-                    focusRequester = focusRequester,
-                    imeAction = ImeAction.Search,
-                    onSearch = { vm.doSearch() },
-                    leadingIcon = DyIcons.Search,
-                    trailingIcon = if (s.keyword.isNotEmpty()) DyIcons.Close else null,
-                    onTrailingClick = if (s.keyword.isNotEmpty()) ({ vm.onKeywordChange("") }) else null,
-                )
-                Spacer(Modifier.width(8.dp))
-                GlassActionButton(
-                    text = if (s.searching) "取消" else "搜索",
-                    onClick = { if (s.searching) vm.cancelSearch() else vm.doSearch() },
-                    prominent = !s.searching,
-                    modifier = Modifier.width(76.dp),
-                )
+                    GlassTextField(
+                        value = s.keyword,
+                        onValueChange = {
+                            vm.onKeywordChange(it)
+                            vm.loadSuggest(it)
+                        },
+                        placeholder = "输入片名搜索",
+                        animatedPlaceholders = animatedPlaceholders,
+                        modifier = Modifier.weight(1f),
+                        focusRequester = focusRequester,
+                        imeAction = ImeAction.Search,
+                        onSearch = { vm.doSearch() },
+                        leadingIcon = DyIcons.Search,
+                        trailingIcon = if (s.keyword.isNotEmpty()) DyIcons.Close else null,
+                        onTrailingClick = if (s.keyword.isNotEmpty()) ({ vm.onKeywordChange("") }) else null,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    GlassActionButton(
+                        text = if (s.searching) "取消" else "搜索",
+                        onClick = { if (s.searching) vm.cancelSearch() else vm.doSearch() },
+                        prominent = !s.searching,
+                        modifier = Modifier.width(76.dp),
+                    )
+                }
+
+                AnimatedVisibility(
+                    visible = showRadar,
+                    enter = fadeIn(tween(200)) + scaleIn(initialScale = 0.88f, animationSpec = DyMotion.BloomSpring),
+                    exit = fadeOut(tween(150)) + scaleOut(targetScale = 0.90f),
+                ) {
+                    SearchRadarIsland(
+                        searching = s.searching,
+                        totalSources = s.totalSources,
+                        hitSources = s.hitSourceCount,
+                        resultCount = s.results.size,
+                        modifier = Modifier.padding(top = 4.dp, bottom = 6.dp),
+                    )
+                }
             }
 
             if (s.showClearConfirm) {
@@ -371,12 +447,106 @@ private fun HistoryBlock(
 }
 
 @Composable
-private fun ResultRow(item: VideoItem, onClick: () -> Unit) {
+private fun SearchRadarIsland(
+    searching: Boolean,
+    totalSources: Int,
+    hitSources: Int,
+    resultCount: Int,
+    modifier: Modifier = Modifier,
+) {
+    val vivid = DyVisual.isVivid
+    val shape = RoundedCornerShape(percent = 50)
+    val pulseState = if (searching && vivid) {
+        val t = rememberInfiniteTransition(label = "radarPulse")
+        t.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1_100, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "radarPulseVal",
+        )
+    } else {
+        null
+    }
+
+    Box(modifier = modifier) {
+        GlassSurface(
+            shape = shape,
+            elevation = 8.dp,
+            liquid = true,
+        ) {
+            Row(
+                modifier = Modifier
+                    .animateContentSize(animationSpec = springCompat())
+                    .padding(horizontal = 14.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Box(
+                    modifier = Modifier.size(14.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (pulseState != null) {
+                        Box(
+                            modifier = Modifier
+                                .size(14.dp)
+                                .graphicsLayer {
+                                    val pulse = pulseState.value
+                                    val s = 0.55f + pulse * 0.9f
+                                    scaleX = s
+                                    scaleY = s
+                                    alpha = (1f - pulse).coerceIn(0f, 1f) * 0.7f
+                                }
+                                .clip(CircleShape)
+                                .background(Palette.Brand),
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(if (searching) Palette.Brand else Color(0xFF3DDC97)),
+                    )
+                }
+
+                val labelStyle = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium)
+                if (searching) {
+                    Text("探查", style = labelStyle, color = Palette.TextSecondary)
+                    SlidingNumber(value = totalSources, style = labelStyle, color = Palette.TextPrimary)
+                    Text("源 · 已命中", style = labelStyle, color = Palette.TextSecondary)
+                    SlidingNumber(value = resultCount, style = labelStyle, color = Palette.Brand)
+                    Text("条", style = labelStyle, color = Palette.TextSecondary)
+                } else {
+                    Text("命中", style = labelStyle, color = Palette.TextSecondary)
+                    SlidingNumber(value = hitSources, style = labelStyle, color = Palette.TextPrimary)
+                    Text("源 · 共", style = labelStyle, color = Palette.TextSecondary)
+                    SlidingNumber(value = resultCount, style = labelStyle, color = Palette.Brand)
+                    Text("条", style = labelStyle, color = Palette.TextSecondary)
+                }
+            }
+        }
+    }
+}
+
+private fun springCompat() = androidx.compose.animation.core.spring<androidx.compose.ui.unit.IntSize>(
+    dampingRatio = 0.80f,
+    stiffness = 420f,
+)
+
+@Composable
+private fun ResultRow(
+    item: VideoItem,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val anchor = rememberPosterAnchor(item.vod_pic)
     GlassSurface(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .padding(vertical = 2.dp)
-            .tactileClickable(pressedScale = 0.975f, onClick = onClick),
+            .tactileClickable(pressedScale = 0.975f, onClick = { anchor.open(onClick) }),
         shape = RoundedCornerShape(16.dp),
         elevation = 4.dp,
         liquid = false,
@@ -389,7 +559,7 @@ private fun ResultRow(item: VideoItem, onClick: () -> Unit) {
         Poster(
             url = item.vod_pic,
             title = item.vod_name,
-            modifier = Modifier
+            modifier = Modifier.then(anchor.modifier)
                 .width(82.dp)
                 .height(112.dp),
             cornerRadius = 10,

@@ -2,6 +2,7 @@ package com.dengying.player.ui.components
 
 import androidx.compose.animation.AnimatedVisibilityScope
 import androidx.compose.animation.EnterExitState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.VisibilityThreshold
@@ -13,11 +14,12 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
@@ -34,6 +36,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
 
 /**
  * 全局流体动效与触感标准，统一提供五次缓出曲线与物理弹簧参数。
@@ -237,23 +240,34 @@ fun Modifier.tactileClickable(
     onClick: () -> Unit,
 ): Modifier = composed {
     val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (enabled && pressed) pressedScale else 1f,
-        animationSpec = DyMotion.TactileSpring,
-        label = "tactileScale",
-    )
-    val alpha by animateFloatAsState(
-        targetValue = if (enabled && pressed) pressedAlpha else 1f,
-        animationSpec = tween(durationMillis = 90),
-        label = "tactileAlpha",
-    )
+    val scaleAnim = remember { Animatable(1f) }
+    val alphaAnim = remember { Animatable(1f) }
+    LaunchedEffect(interactionSource, enabled, pressedScale, pressedAlpha) {
+        if (!enabled) {
+            scaleAnim.snapTo(1f)
+            alphaAnim.snapTo(1f)
+            return@LaunchedEffect
+        }
+        interactionSource.interactions.collect { interaction ->
+            when (interaction) {
+                is PressInteraction.Press -> {
+                    launch { scaleAnim.animateTo(pressedScale, DyMotion.TactileSpring) }
+                    launch { alphaAnim.animateTo(pressedAlpha, tween(durationMillis = 90)) }
+                }
+                is PressInteraction.Release, is PressInteraction.Cancel -> {
+                    launch { scaleAnim.animateTo(1f, DyMotion.TactileSpring) }
+                    launch { alphaAnim.animateTo(1f, tween(durationMillis = 90)) }
+                }
+            }
+        }
+    }
     val haptics = LocalHapticFeedback.current
     this
         .graphicsLayer {
-            scaleX = scale
-            scaleY = scale
-            this.alpha = alpha
+            val s = scaleAnim.value
+            scaleX = s
+            scaleY = s
+            alpha = alphaAnim.value
         }
         .clickable(
             enabled = enabled,
@@ -280,17 +294,29 @@ fun Modifier.tactileCombinedClickable(
     onClick: () -> Unit,
 ): Modifier = composed {
     val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (enabled && pressed) pressedScale else 1f,
-        animationSpec = DyMotion.TactileSpring,
-        label = "tactileCombScale",
-    )
+    val scaleAnim = remember { Animatable(1f) }
+    LaunchedEffect(interactionSource, enabled, pressedScale) {
+        if (!enabled) {
+            scaleAnim.snapTo(1f)
+            return@LaunchedEffect
+        }
+        interactionSource.interactions.collect { interaction ->
+            when (interaction) {
+                is PressInteraction.Press -> {
+                    launch { scaleAnim.animateTo(pressedScale, DyMotion.TactileSpring) }
+                }
+                is PressInteraction.Release, is PressInteraction.Cancel -> {
+                    launch { scaleAnim.animateTo(1f, DyMotion.TactileSpring) }
+                }
+            }
+        }
+    }
     val haptics = LocalHapticFeedback.current
     this
         .graphicsLayer {
-            scaleX = scale
-            scaleY = scale
+            val s = scaleAnim.value
+            scaleX = s
+            scaleY = s
         }
         .combinedClickable(
             enabled = enabled,

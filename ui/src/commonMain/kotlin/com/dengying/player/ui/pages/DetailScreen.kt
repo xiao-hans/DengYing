@@ -1,8 +1,11 @@
 package com.dengying.player.ui.pages
 
+import com.dengying.player.ui.components.flightDestination
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -38,8 +41,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -54,6 +59,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
@@ -73,6 +79,12 @@ import com.dengying.player.ui.components.CapsuleShape
 import com.dengying.player.ui.components.DyIcon
 import com.dengying.player.ui.components.DyIcons
 import com.dengying.player.ui.components.DyMotion
+import com.dengying.player.ui.components.PlayingEqualizerBars
+import com.dengying.player.ui.components.SlidingNumber
+import com.dengying.player.ui.components.StarBurstOverlay
+import com.dengying.player.ui.components.confirm
+import com.dengying.player.ui.components.rememberPosterAmbient
+import com.dengying.player.ui.components.tactileClickable
 import com.dengying.player.ui.components.tactileCombinedClickable
 import com.dengying.player.ui.components.EpisodeDrawer
 import com.dengying.player.ui.components.GlassAtmospherePage
@@ -239,7 +251,16 @@ fun DetailScreen(
         null
     }
 
-    GlassAtmospherePage(modifier = Modifier.fillMaxSize()) {
+    val detailAmbient = rememberPosterAmbient(
+        url = s.item?.vod_pic ?: pic,
+        title = s.item?.vod_name ?: name,
+    )
+    GlassAtmospherePage(
+        modifier = Modifier.fillMaxSize(),
+        ambientPrimary = detailAmbient?.primary,
+        ambientSecondary = detailAmbient?.secondary,
+        ambientActive = pageActive && !vm.screenOnlyFullscreen,
+    ) {
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
@@ -278,28 +299,55 @@ fun DetailScreen(
                         modifier = Modifier.weight(1f),
                     )
                     Spacer(Modifier.width(8.dp))
-                    LiquidGlassButton(
-                        onClick = { vm.onToggleFav() },
-                        shape = CapsuleShape,
-                        modifier = Modifier.height(40.dp),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 12.dp),
-                        ) {
-                            DyIcon(
-                                icon = if (s.faved) DyIcons.Star else DyIcons.StarOutline,
-                                tint = if (s.faved) Palette.Brand else Palette.TextPrimary,
-                                size = 17.dp,
-                                contentDescription = if (s.faved) "取消收藏" else "收藏",
-                            )
-                            Spacer(Modifier.width(5.dp))
-                            Text(
-                                text = if (s.faved) "已收藏" else "收藏",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = if (s.faved) Palette.Brand else Palette.TextPrimary,
-                            )
+                    val haptics = LocalHapticFeedback.current
+                    var prevFaved by remember { mutableStateOf<Boolean?>(null) }
+                    var favBurstKey by remember { mutableIntStateOf(0) }
+                    val starScale = remember { Animatable(1f) }
+                    LaunchedEffect(s.faved) {
+                        val before = prevFaved
+                        prevFaved = s.faved
+                        if (before == false && s.faved) {
+                            favBurstKey++
+                            haptics.confirm()
+                            starScale.snapTo(1.34f)
+                            starScale.animateTo(1f, spring(dampingRatio = 0.48f, stiffness = 420f))
                         }
+                    }
+                    Box {
+                        LiquidGlassButton(
+                            onClick = { vm.onToggleFav() },
+                            shape = CapsuleShape,
+                            modifier = Modifier.height(40.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 12.dp),
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    DyIcon(
+                                        icon = if (s.faved) DyIcons.Star else DyIcons.StarOutline,
+                                        tint = if (s.faved) Palette.Brand else Palette.TextPrimary,
+                                        size = 17.dp,
+                                        contentDescription = if (s.faved) "取消收藏" else "收藏",
+                                        modifier = Modifier.graphicsLayer {
+                                            scaleX = starScale.value
+                                            scaleY = starScale.value
+                                        },
+                                    )
+                                }
+                                Spacer(Modifier.width(5.dp))
+                                Text(
+                                    text = if (s.faved) "已收藏" else "收藏",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (s.faved) Palette.Brand else Palette.TextPrimary,
+                                )
+                            }
+                        }
+                        StarBurstOverlay(
+                            burstKey = favBurstKey,
+                            color = Palette.Brand,
+                            modifier = Modifier.align(Alignment.CenterStart).padding(start = 4.dp).size(34.dp),
+                        )
                     }
                 }
 
@@ -474,7 +522,7 @@ private fun SkeletonInfoBlock(name: String, pic: String) {
                 title = name,
                 modifier = Modifier
                     .width(110.dp)
-                    .height(150.dp),
+                    .height(150.dp).flightDestination(),
                 cornerRadius = 8,
             )
             Column(
@@ -528,7 +576,7 @@ private fun InfoBlock(item: VideoItem) {
                 title = item.vod_name,
                 modifier = Modifier
                     .width(posterWidth)
-                    .height(posterHeight),
+                    .height(posterHeight).flightDestination(),
                 cornerRadius = 8,
             )
             Column(
@@ -862,63 +910,105 @@ private fun EpisodeBlock(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(Modifier.weight(1f)) {
-                    Text(
-                        text = "选集（共 ${displayEps.size} 集）",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = Palette.TextPrimary,
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "选集（共 ",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Palette.TextPrimary,
+                        )
+                        SlidingNumber(
+                            value = displayEps.size,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Palette.TextPrimary,
+                        )
+                        Text(
+                            text = " 集）",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Palette.TextPrimary,
+                        )
+                    }
                     Text(
                         text = if (downloadMode) "点击剧集下载到本机" else "点「下载」后选集即可离线保存",
                         style = MaterialTheme.typography.labelSmall,
                         color = if (downloadMode) Palette.Brand else Palette.TextSecondary,
                     )
                 }
+                val downloadBg by animateColorAsState(
+                    targetValue = if (downloadMode) Palette.Brand else Palette.SearchBg,
+                    animationSpec = DyMotion.ColorTween,
+                    label = "dlModeBg",
+                )
+                val downloadFg by animateColorAsState(
+                    targetValue = if (downloadMode) Palette.OnBrand else Palette.TextSecondary,
+                    animationSpec = DyMotion.ColorTween,
+                    label = "dlModeFg",
+                )
                 Box(
                     modifier = Modifier
                         .width(76.dp)
                         .height(36.dp)
-                        .background(
-                            if (downloadMode) Palette.Brand else Palette.SearchBg,
-                            RoundedCornerShape(18.dp),
-                        )
-                        .clickable {
+                        .tactileClickable(pressedScale = 0.92f, haptic = true) {
                             downloadMode = !downloadMode
                             PlaybackProbe.note(
                                 "ui-download-mode", "on=$downloadMode",
                             )
-                        },
+                        }
+                        .background(downloadBg, RoundedCornerShape(18.dp)),
                     contentAlignment = Alignment.Center,
                 ) {
                     val downloadLabel = if (downloadMode) "完成" else "下载"
                     Text(
                         text = downloadLabel,
                         style = fittedLabelStyle(downloadLabel, 74.dp),
-                        color = if (downloadMode) Palette.OnBrand else Palette.TextSecondary,
+                        color = downloadFg,
                         maxLines = 1,
                         softWrap = false,
                     )
                 }
                 Spacer(Modifier.width(8.dp))
                 if (displayEps.size > 1) {
+                    val orderBg by animateColorAsState(
+                        targetValue = if (s.descOrder) Palette.Brand else Palette.SearchBg,
+                        animationSpec = DyMotion.ColorTween,
+                        label = "orderBg",
+                    )
+                    val orderFg by animateColorAsState(
+                        targetValue = if (s.descOrder) Palette.OnBrand else Palette.TextSecondary,
+                        animationSpec = DyMotion.ColorTween,
+                        label = "orderFg",
+                    )
+                    val arrowRot by animateFloatAsState(
+                        targetValue = if (s.descOrder) 180f else 0f,
+                        animationSpec = tween(durationMillis = 260, easing = DyMotion.FluidEase),
+                        label = "orderArrowRot",
+                    )
                     Box(
                         modifier = Modifier
                             .width(76.dp)
                             .height(36.dp)
-                            .background(
-                                if (s.descOrder) Palette.Brand else Palette.SearchBg,
-                                RoundedCornerShape(18.dp),
-                            )
-                            .clickable(onClick = onToggleOrder),
+                            .tactileClickable(pressedScale = 0.92f, haptic = true, onClick = onToggleOrder)
+                            .background(orderBg, RoundedCornerShape(18.dp)),
                         contentAlignment = Alignment.Center,
                     ) {
-                        val orderLabel = if (s.descOrder) "倒序 ↓" else "正序 ↑"
-                        Text(
-                            text = orderLabel,
-                            style = fittedLabelStyle(orderLabel, 74.dp),
-                            color = if (s.descOrder) Palette.OnBrand else Palette.TextSecondary,
-                            maxLines = 1,
-                            softWrap = false,
-                        )
+                        val orderLabel = if (s.descOrder) "倒序" else "正序"
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Text(
+                                text = orderLabel,
+                                style = fittedLabelStyle(orderLabel, 52.dp),
+                                color = orderFg,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                            Text(
+                                text = "↑",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = orderFg,
+                                modifier = Modifier.graphicsLayer { rotationZ = arrowRot },
+                            )
+                        }
                     }
                 }
             }
@@ -1006,12 +1096,23 @@ private fun EpisodeBlock(
                                                 RoundedCornerShape(topEnd = 11.dp, bottomStart = 7.dp),
                                             ),
                                     ) {
-                                        Text(
-                                            text = if (current) "播" else "续",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = Palette.OnBrand,
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(2.dp),
                                             modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
-                                        )
+                                        ) {
+                                            if (current) {
+                                                PlayingEqualizerBars(
+                                                    color = Palette.OnBrand,
+                                                    active = true,
+                                                )
+                                            }
+                                            Text(
+                                                text = if (current) "播" else "续",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = Palette.OnBrand,
+                                            )
+                                        }
                                     }
                                 }
                                 if (download != null) {

@@ -36,6 +36,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -50,12 +51,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawOutline
+import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
@@ -348,10 +352,14 @@ fun LiquidSegmentedControl(
             }
         }
 
+        val lensActive by remember(dragAnim) {
+            derivedStateOf { dragAnim.pressProgress > 0.001f }
+        }
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .layerBackdrop(trackBackdrop)
+                .then(if (lensActive) Modifier.layerBackdrop(trackBackdrop) else Modifier)
                 .then(
                     if (hasOuterBackdrop) {
                         Modifier.drawBackdrop(
@@ -396,53 +404,82 @@ fun LiquidSegmentedControl(
                         else size.width - (dragAnim.value + 1f) * cellWidthPx
                 }
                 .then(dragAnim.modifier)
-                .drawBackdrop(
-                    backdrop = rememberCombinedBackdrop(outerBackdrop, trackBackdrop),
-                    shape = { CapsuleShape },
-                    effects = {
-                        val p = dragAnim.pressProgress
-                        lens(
-                            refractionHeight = 7.dp.toPx() * p,
-                            refractionAmount = 12.dp.toPx() * p,
-                            chromaticAberration = true,
-                        )
-                    },
-                    highlight = {
-                        val p = dragAnim.pressProgress
-                        Highlight(
-                            width = 0.6.dp,
-                            blurRadius = 0.3.dp,
-                            alpha = lerp(if (isDark) 0.5f else 0.85f, 1f, p),
-                            style = HighlightStyle.Default(color = highlightColor),
-                        )
-                    },
-                    shadow = {
-                        Shadow(
-                            radius = 8.dp,
-                            offset = DpOffset(0.dp, 2.dp),
-                            color = shadowColor,
-                            alpha = if (isDark) 0.55f else 0.65f,
-                        )
-                    },
-                    innerShadow = {
-                        val p = dragAnim.pressProgress
-                        InnerShadow(radius = 5.dp * p, alpha = p * 0.7f)
-                    },
-                    layerBlock = {
-                        scaleX = dragAnim.scaleX
-                        scaleY = dragAnim.scaleY
-                        val stretch = (abs(dragAnim.velocity) / 12f).fastCoerceIn(0f, 0.18f)
-                        scaleX /= 1f - stretch
-                        scaleY *= 1f - stretch * 0.34f
-                    },
-                    onDrawSurface = {
-                        val p = dragAnim.pressProgress
-                        drawRect(pillFill.copy(alpha = lerp(0.94f, 0.28f, p)))
-                    },
-                )
                 .height(height - 6.dp)
                 .fillMaxWidth(1f / count),
-        )
+        ) {
+            if (lensActive) {
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                        .drawBackdrop(
+                            backdrop = rememberCombinedBackdrop(outerBackdrop, trackBackdrop),
+                            shape = { CapsuleShape },
+                            effects = {
+                                val p = dragAnim.pressProgress
+                                lens(
+                                    refractionHeight = 7.dp.toPx() * p,
+                                    refractionAmount = 12.dp.toPx() * p,
+                                    chromaticAberration = true,
+                                )
+                            },
+                            highlight = {
+                                val p = dragAnim.pressProgress
+                                Highlight(
+                                    width = 0.6.dp,
+                                    blurRadius = 0.3.dp,
+                                    alpha = lerp(if (isDark) 0.5f else 0.85f, 1f, p),
+                                    style = HighlightStyle.Default(color = highlightColor),
+                                )
+                            },
+                            shadow = {
+                                Shadow(
+                                    radius = 8.dp,
+                                    offset = DpOffset(0.dp, 2.dp),
+                                    color = shadowColor,
+                                    alpha = if (isDark) 0.55f else 0.65f,
+                                )
+                            },
+                            innerShadow = {
+                                val p = dragAnim.pressProgress
+                                InnerShadow(radius = 5.dp * p, alpha = p * 0.7f)
+                            },
+                            layerBlock = {
+                                scaleX = dragAnim.scaleX
+                                scaleY = dragAnim.scaleY
+                                val stretch = (abs(dragAnim.velocity) / 12f).fastCoerceIn(0f, 0.18f)
+                                scaleX /= 1f - stretch
+                                scaleY *= 1f - stretch * 0.34f
+                            },
+                            onDrawSurface = {
+                                val p = dragAnim.pressProgress
+                                drawRect(pillFill.copy(alpha = lerp(0.94f, 0.28f, p)))
+                            },
+                        ),
+                )
+            } else {
+                val restFill = pillFill.copy(alpha = 0.94f)
+                val restRim = highlightColor.copy(alpha = if (isDark) 0.28f else 0.62f)
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                        .graphicsLayer {
+                            scaleX = dragAnim.scaleX
+                            scaleY = dragAnim.scaleY
+                            val stretch = (abs(dragAnim.velocity) / 12f).fastCoerceIn(0f, 0.18f)
+                            scaleX /= 1f - stretch
+                            scaleY *= 1f - stretch * 0.34f
+                        }
+                        .drawWithCache {
+                            val outline = CapsuleShape.createOutline(size, layoutDirection, this)
+                            val stroke = Stroke(width = 0.6.dp.toPx())
+                            onDrawBehind {
+                                drawOutline(outline, color = restFill, style = Fill)
+                                drawOutline(outline, color = restRim, style = stroke)
+                            }
+                        },
+                )
+            }
+        }
 
         Row(
             modifier = Modifier

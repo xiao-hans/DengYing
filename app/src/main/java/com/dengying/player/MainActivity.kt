@@ -50,6 +50,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        preferHighRefreshRate()
         consumeDebugIntent(intent)
         consumeOpenRouteIntent(intent)
         lifecycle.addObserver(object : DefaultLifecycleObserver {
@@ -151,6 +152,23 @@ class MainActivity : ComponentActivity() {
     private fun consumeOpenRouteIntent(intent: Intent?) {
         if (intent?.action == ACTION_OPEN_ROUTE) {
             pendingOpenRoute.value = intent.getStringExtra(EXTRA_OPEN_ROUTE)
+        }
+    }
+
+    private fun preferHighRefreshRate() {
+        val activeDisplay = display ?: return
+        val current = activeDisplay.mode ?: return
+        val best = activeDisplay.supportedModes
+            .filter {
+                it.physicalWidth == current.physicalWidth &&
+                    it.physicalHeight == current.physicalHeight
+            }
+            .maxByOrNull { it.refreshRate }
+            ?: return
+        if (window.attributes.preferredDisplayModeId != best.modeId) {
+            val attrs = window.attributes
+            attrs.preferredDisplayModeId = best.modeId
+            window.attributes = attrs
         }
     }
 }

@@ -1,5 +1,8 @@
 package com.dengying.player.ui.navigation
 
+import com.dengying.player.ui.components.PosterFlightOverlay
+import com.dengying.player.ui.components.LocalPosterFlight
+import com.dengying.player.ui.components.PosterFlight
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -144,6 +147,7 @@ fun DengYingNavHost(
     val keepTransparentForOhosPlayer =
         videoSurfaceIsBelowCompose && currentRoute?.startsWith(Routes.PLAYER) == true
 
+    val posterFlight = remember { PosterFlight() }
     AdaptiveRoot {
         Box(
             modifier = Modifier
@@ -151,6 +155,7 @@ fun DengYingNavHost(
                 .background(if (keepTransparentForOhosPlayer) Color.Transparent else appBg)
                 .then(if (updateDialogInfo != null) Modifier.layerBackdrop(rootDialogBackdrop) else Modifier),
         ) {
+        androidx.compose.runtime.CompositionLocalProvider(LocalPosterFlight provides posterFlight) {
         NavHost(
             navController = nav,
             startDestination = Routes.INDEX,
@@ -165,7 +170,9 @@ fun DengYingNavHost(
                     target.startsWith(Routes.PLAYER) ||
                     target.startsWith(Routes.LIVE_PLAYER) ||
                     (target.startsWith(Routes.DETAIL) && DiscoverHero.isPending())
-                if (verticalOrBloom) {
+                if (target.startsWith(Routes.DETAIL) && posterFlight.frame != null) {
+                    fadeOut(tween(110, easing = DyMotion.ExitEase))
+                } else if (verticalOrBloom) {
                     scaleOut(animationSpec = DyMotion.NavDepthSpring, targetScale = 0.95f)
                 } else {
                     slideOutHorizontally(animationSpec = DyMotion.NavSlideSpring) { -(it * 0.28f).toInt() } +
@@ -310,7 +317,7 @@ fun DengYingNavHost(
                 navArgument("year") { type = NavType.IntType; defaultValue = 0 },
             ),
             enterTransition = {
-                if (DiscoverHero.isPending()) {
+                if (DiscoverHero.isPending() || posterFlight.frame != null) {
                     fadeIn(tween(170, easing = DyMotion.FluidEase))
                 } else {
                     slideInHorizontally(animationSpec = DyMotion.NavSlideSpring) { it }
@@ -553,6 +560,8 @@ fun DengYingNavHost(
             }
         }
         }
+        }
+        PosterFlightOverlay(posterFlight, currentRoute?.startsWith(Routes.DETAIL) == true)
         }
 
         updateDialogInfo?.let { info ->

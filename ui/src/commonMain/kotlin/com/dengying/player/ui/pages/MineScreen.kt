@@ -1,9 +1,13 @@
 package com.dengying.player.ui.pages
 
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -33,25 +37,37 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.dengying.player.data.download.DownloadCenter
 import com.dengying.player.data.download.groupDownloads
 import com.dengying.player.ui.UiDepsHolder
 import com.dengying.player.ui.account.AhAuth
 import com.dengying.player.ui.components.DyIcon
 import com.dengying.player.ui.components.DyIcons
+import com.dengying.player.ui.components.DyMotion
 import com.dengying.player.ui.components.GlassChip
 import com.dengying.player.ui.components.GlassCircleButton
 import com.dengying.player.ui.components.GlassSurface
+import com.dengying.player.ui.components.HolographicFoilOverlay
 import com.dengying.player.ui.components.LiquidSegmentedControl
 import com.dengying.player.ui.components.PosterDecoder
 import com.dengying.player.ui.components.PosterFetch
+import com.dengying.player.ui.components.SlidingNumber
 import com.dengying.player.ui.components.formatBytesText
+import com.dengying.player.ui.components.inspectDragGestures
+import com.dengying.player.ui.components.spotlightTouchBorder
 import com.dengying.player.ui.components.tactileClickable
+import com.dengying.player.ui.theme.DyVisual
 import com.dengying.player.ui.theme.Palette
 import com.dengying.player.ui.theme.ThemeMode
 import com.dengying.player.ui.theme.ThemePrefs
@@ -139,7 +155,7 @@ fun MineScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 18.dp, vertical = 6.dp),
+                .padding(horizontal = 18.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
@@ -155,12 +171,71 @@ fun MineScreen(
                 iconSize = 20.dp,
             )
         }
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(4.dp))
+
+        val passShape = RoundedCornerShape(20.dp)
+        val passPress = remember { Animatable(0f) }
+        var passPointerNorm by remember { mutableStateOf(Offset(0.32f, 0.28f)) }
+        var passCardSize by remember { mutableStateOf(IntSize.Zero) }
+        val vivid = DyVisual.isVivid
 
         GlassSurface(
             modifier = Modifier
                 .padding(horizontal = 16.dp)
                 .fillMaxWidth()
+                .onSizeChanged { passCardSize = it }
+                .then(
+                    if (vivid) Modifier.graphicsLayer {
+                        val press = passPress.value
+                        cameraDistance = 12f * density
+                        rotationY = (passPointerNorm.x - 0.5f) * 13f * press
+                        rotationX = (0.5f - passPointerNorm.y) * 7f * press
+                        scaleX = 1f - press * 0.024f
+                        scaleY = scaleX
+                    }.pointerInput(Unit) {
+                        // 仅在越过水平方向触摸阈值后消费，点击和竖向滚动仍由原控件处理。
+                        detectHorizontalDragGestures { change, _ -> change.consume() }
+                    } else Modifier,
+                )
+                .then(
+                    if (vivid) {
+                        Modifier.pointerInput(scope) {
+                            inspectDragGestures(
+                                onDragStart = { down ->
+                                    val w = passCardSize.width.coerceAtLeast(1)
+                                    val h = passCardSize.height.coerceAtLeast(1)
+                                    passPointerNorm = Offset(
+                                        (down.position.x / w).coerceIn(0f, 1f),
+                                        (down.position.y / h).coerceIn(0f, 1f),
+                                    )
+                                    scope.launch {
+                                        passPress.animateTo(1f, spring(dampingRatio = 0.65f, stiffness = 360f))
+                                    }
+                                },
+                                onDragEnd = {
+                                    scope.launch {
+                                        passPress.animateTo(0f, tween(380, easing = DyMotion.FluidEase))
+                                    }
+                                },
+                                onDragCancel = {
+                                    scope.launch {
+                                        passPress.animateTo(0f, tween(380, easing = DyMotion.FluidEase))
+                                    }
+                                },
+                            ) { change, _ ->
+                                val w = passCardSize.width.coerceAtLeast(1)
+                                val h = passCardSize.height.coerceAtLeast(1)
+                                passPointerNorm = Offset(
+                                    (change.position.x / w).coerceIn(0f, 1f),
+                                    (change.position.y / h).coerceIn(0f, 1f),
+                                )
+                            }
+                        }
+                    } else {
+                        Modifier
+                    },
+                )
+                .spotlightTouchBorder(shape = passShape, accent = Palette.Brand, enabled = vivid)
                 .then(
                     if (!loggedIn) {
                         Modifier.tactileClickable(pressedScale = 0.975f, onClick = onOpenLogin)
@@ -168,65 +243,102 @@ fun MineScreen(
                         Modifier
                     },
                 ),
-            shape = RoundedCornerShape(24.dp),
+            shape = passShape,
             liquid = false,
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Box(
+            Box(modifier = Modifier.fillMaxWidth()) {
+                HolographicFoilOverlay(
+                    pointerProvider = { passPointerNorm },
+                    pressProvider = { passPress.value },
+                    isDark = Palette.IsDark,
+                    accent = Palette.Brand,
+                    modifier = Modifier.matchParentSize(),
+                )
+                Column(
                     modifier = Modifier
-                        .size(54.dp)
-                        .clip(CircleShape)
-                        .background(if (loggedIn) Palette.Brand else Palette.AccentSoft)
-                        .border(1.5.dp, Palette.Brand.copy(alpha = 0.45f), CircleShape),
-                    contentAlignment = Alignment.Center,
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
                 ) {
-                    if (avatarUrl.isNotBlank()) {
-                        RemoteAvatar(url = avatarUrl, modifier = Modifier.fillMaxSize())
-                    }
-                    if (avatarUrl.isBlank() && loggedIn && userName.isNotBlank()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Text(
-                            text = userName.trim().firstOrNull()?.uppercase() ?: "",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = Palette.OnBrand,
+                            text = "35MM · SCREENING PASS",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 10.sp,
+                                letterSpacing = 1.3.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                            color = Palette.TextSecondary.copy(alpha = 0.78f),
+                            modifier = Modifier.weight(1f),
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (loggedIn) Color(0xFF3DDC97) else Palette.Brand.copy(alpha = 0.7f),
+                                ),
                         )
                     }
-                    if (avatarUrl.isBlank() && !(loggedIn && userName.isNotBlank())) {
-                        DyIcon(icon = DyIcons.Person, tint = Palette.Brand, size = 26.dp)
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(if (loggedIn) Palette.Brand else Palette.AccentSoft)
+                                .border(1.5.dp, Palette.Brand.copy(alpha = 0.45f), CircleShape),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (avatarUrl.isNotBlank()) {
+                                RemoteAvatar(url = avatarUrl, modifier = Modifier.fillMaxSize())
+                            }
+                            if (avatarUrl.isBlank() && loggedIn && userName.isNotBlank()) {
+                                Text(
+                                    text = userName.trim().firstOrNull()?.uppercase() ?: "",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Palette.OnBrand,
+                                )
+                            }
+                            if (avatarUrl.isBlank() && !(loggedIn && userName.isNotBlank())) {
+                                DyIcon(icon = DyIcons.Person, tint = Palette.Brand, size = 22.dp)
+                            }
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                text = if (loggedIn) userName else "灯影观众",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = Palette.TextPrimary,
+                            )
+                            Text(
+                                text = if (loggedIn) "已登录" else "无广告 · 本地观影（可选登录同步）",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Palette.TextSecondary,
+                                modifier = Modifier.padding(top = 2.dp),
+                            )
+                        }
+                        if (loggedIn) {
+                            GlassChip(
+                                text = "退出",
+                                quiet = true,
+                                onClick = {
+                                    AhAuth.logout()
+                                    loggedIn = false
+                                    userName = ""
+                                    avatarUrl = ""
+                                },
+                            )
+                        } else {
+                            GlassChip(text = "登录", selected = true, accentSelected = true, onClick = onOpenLogin)
+                        }
                     }
-                }
-                Spacer(Modifier.width(14.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        text = if (loggedIn) userName else "灯影观众",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = Palette.TextPrimary,
-                    )
-                    Text(
-                        text = if (loggedIn) "已登录" else "无广告 · 本地观影（可选登录同步）",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = Palette.TextSecondary,
-                        modifier = Modifier.padding(top = 2.dp),
-                    )
-                }
-                if (loggedIn) {
-                    GlassChip(
-                        text = "退出",
-                        quiet = true,
-                        onClick = {
-                            AhAuth.logout()
-                            loggedIn = false
-                            userName = ""
-                            avatarUrl = ""
-                        },
-                    )
-                } else {
-                    GlassChip(text = "登录", selected = true, accentSelected = true, onClick = onOpenLogin)
                 }
             }
         }
@@ -235,8 +347,8 @@ fun MineScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp)
-                .padding(top = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                .padding(top = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             MineMetricCard(
                 count = favCount,
@@ -256,24 +368,31 @@ fun MineScreen(
 
         GlassSurface(
             modifier = Modifier
-                .padding(start = 16.dp, end = 16.dp, top = 12.dp)
+                .padding(start = 16.dp, end = 16.dp, top = 8.dp)
                 .fillMaxWidth(),
-            shape = RoundedCornerShape(22.dp),
+            shape = RoundedCornerShape(20.dp),
             liquid = false,
         ) {
-            Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Text(
-                    text = "外观主题",
-                    style = MaterialTheme.typography.bodyLarge,
+                    text = "外观",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
                     color = Palette.TextPrimary,
                 )
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.width(12.dp))
                 val modes = ThemeMode.entries
                 LiquidSegmentedControl(
                     items = modes.map { it.label },
                     selectedIndex = modes.indexOf(ThemePrefs.mode).coerceAtLeast(0),
                     onSelect = { idx -> ThemePrefs.set(modes[idx]) },
-                    height = 40.dp,
+                    height = 36.dp,
+                    modifier = Modifier.weight(1f),
                 )
             }
         }
@@ -290,9 +409,9 @@ fun MineScreen(
         }
         GlassSurface(
             modifier = Modifier
-                .padding(start = 16.dp, end = 16.dp, top = 12.dp)
+                .padding(start = 16.dp, end = 16.dp, top = 8.dp)
                 .fillMaxWidth(),
-            shape = RoundedCornerShape(22.dp),
+            shape = RoundedCornerShape(20.dp),
             liquid = false,
         ) {
             Column(Modifier.fillMaxWidth()) {
@@ -327,7 +446,7 @@ fun MineScreen(
             }
         }
 
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(10.dp))
     }
 }
 
@@ -339,38 +458,40 @@ private fun MineMetricCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val cardShape = RoundedCornerShape(18.dp)
     GlassSurface(
         modifier = modifier
-            .height(82.dp)
+            .height(64.dp)
+            .spotlightTouchBorder(shape = cardShape, accent = Palette.Brand, enabled = DyVisual.isVivid)
             .tactileClickable(pressedScale = 0.96f, haptic = true, onClick = onClick),
-        shape = RoundedCornerShape(20.dp),
+        shape = cardShape,
         liquid = false,
     ) {
         Row(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 16.dp),
+                .padding(horizontal = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
                 modifier = Modifier
-                    .size(38.dp)
-                    .clip(RoundedCornerShape(12.dp))
+                    .size(34.dp)
+                    .clip(RoundedCornerShape(10.dp))
                     .background(Palette.AccentSoft),
                 contentAlignment = Alignment.Center,
             ) {
-                DyIcon(icon = icon, tint = Palette.Brand, size = 19.dp)
+                DyIcon(icon = icon, tint = Palette.Brand, size = 17.dp)
             }
-            Spacer(Modifier.width(12.dp))
+            Spacer(Modifier.width(10.dp))
             Column {
-                Text(
-                    text = "$count",
-                    style = MaterialTheme.typography.titleLarge,
+                SlidingNumber(
+                    value = count,
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                     color = Palette.TextPrimary,
                 )
                 Text(
                     text = label,
-                    style = MaterialTheme.typography.labelMedium,
+                    style = MaterialTheme.typography.labelSmall,
                     color = Palette.TextSecondary,
                 )
             }
@@ -390,17 +511,17 @@ private fun MineGroupRow(
         modifier = Modifier
             .fillMaxWidth()
             .tactileClickable(enabled = enabled, pressedScale = 0.98f, haptic = true, onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 14.dp),
+            .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
             modifier = Modifier
-                .size(36.dp)
-                .clip(RoundedCornerShape(11.dp))
+                .size(34.dp)
+                .clip(RoundedCornerShape(10.dp))
                 .background(Palette.AccentSoft),
             contentAlignment = Alignment.Center,
         ) {
-            DyIcon(icon = icon, tint = Palette.Brand, size = 18.dp, contentDescription = title)
+            DyIcon(icon = icon, tint = Palette.Brand, size = 17.dp, contentDescription = title)
         }
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
@@ -427,7 +548,7 @@ private fun MineGroupRow(
 @Composable
 private fun MineGroupDivider() {
     HorizontalDivider(
-        modifier = Modifier.padding(start = 64.dp, end = 16.dp),
+        modifier = Modifier.padding(start = 60.dp, end = 14.dp),
         thickness = 0.5.dp,
         color = Palette.Divider,
     )
