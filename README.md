@@ -1,14 +1,22 @@
-# 灯影 DengYing
+<h1 align="center">灯影 · DengYing</h1>
 
-无广告、无账号、无埋点的本地影视播放器。一套 Kotlin 代码，同时覆盖 Android、iOS 与鸿蒙三端。
+<p align="center">专注观影本身的跨平台影视播放器。</p>
 
-A local video player with no ads, no account, and no tracking — one Kotlin codebase across Android, iOS and HarmonyOS.
+<p align="center">无广告 · 无账号 · 无埋点<br/>Android · iOS · HarmonyOS</p>
 
-## 功能
+---
 
-- 无广告、无账号、无埋点，本地播放
-- 搜索、详情、播放、收藏、历史、投屏（Android：DLNA + Google Cast）
-- 一套代码三端共用：Android 出 APK，iOS 出 framework，鸿蒙出 native 库
+## 项目介绍
+
+灯影是一款以本地播放体验为核心的影视播放器。简洁的操作、统一的播放与收藏体验，以及细腻的界面动效，让用户把注意力放在内容上。项目使用 Kotlin Multiplatform 与 Compose Multiplatform 构建。
+
+## 核心功能
+
+- 本地播放：无广告、无账号、无埋点。
+- 影视浏览：搜索、详情、收藏、播放历史。
+- 投屏：Android 支持 DLNA 与 Google Cast；设备兼容性以实际测试为准。
+- 界面：液态玻璃组件、动效与简约省电模式。
+- 共享核心：Android、iOS、鸿蒙复用业务与 UI，平台能力独立适配。
 
 ## 快速开始
 
@@ -76,9 +84,16 @@ harmony/  鸿蒙壳工程（DevEco Studio / hvigor），不参与 Gradle 构建
 
 ## 当前状态
 
-当前版本 **1.9.0 / 1000900**（Android / iOS / 鸿蒙三端版本声明一致）。
+当前 README 基线为 1.9.0 / 1000900。
 
-- **Android**：在 `1.8.4` 基线上新增「灵动光影」动效体系与设置内「灵动光影 / 简约省电」开关（`MotionStyle`），涵盖首页银幕揭幕 / 3D 轮播透视与伸缩胶囊 / 海报环境光融色 / 加载流光扫掠 / 长按预览浮卡（无霓虹环绕）、分类与发现顶部控件外透明与错峰展开、搜索实时源雷达岛与模糊渐清、详情共享元素海报飞入与收藏星屑爆发、在播剧集三柱频谱、「我的」35mm 全息折射门票与顶部紧凑布局；同步完成 120 Hz 渲染优化（`backdrop` 离屏层缓存与单次录制、`BottomDock` / `LiquidSegmentedControl` 静息零冗余模糊、停止离屏空转、窗口优选最高刷新率、新增 `-PdyPerf=true :app:assemblePerf` 测帧变体、跨多页直跳 `scrollToPage` 及移除分类 `Crossfade` 整层合成）。2026-12-23 完成 `:shared:jvmTest` 899 项、`:ui:testDebugUnitTest` 301 项、`:app:testDebugUnitTest` 66 项、`:app:assembleDebug` 与 `:app:assembleRelease`（`BUILD SUCCESSFUL in 1m 17s`）；`app-release.apk` 为 `35,492,777` B，固定 `CN=DengYing` 证书签名，SHA-256 `501DD2697BA036D8BDD09430F3F2DDB81B6E1B302B9667C50E5C2B109073C5C6`；`emulator-5554` 冷启冒烟 `569 ms` 零崩溃（`v1.9.0` Release APK 尚未在 vivo V2419A 物理真机覆装验收）。
-- **iOS**：已同步三端 `1.9.0 / 1000900` 与上述跨平台 UI / `backdrop` 优化（21 路明文 HTTP 直播在 iOS 真机受 ATS 策略限制不可播）；`iosArm64` / `iosSimulatorArm64` klib 编译已验证通过；`DengYing-unsigned.ipa` 待 tag 触发 macOS CI 构建上传并经本机脚本同步至 Gitee；framework 链接、Xcode 构建、模拟器与真机运行未验证，需 macOS。
-- **鸿蒙**：已同步三端 `1.9.0 / 1000900` 与上述改动；HAP 与 `libdengyui.so` 尚未按 `1.9.0` 重链重打包，现存产物仍是 `1.8.3` 的 `:ui:linkDebugSharedOhosX64`（`113,141,136` B）/ `:ui:linkDebugSharedOhosArm64`（`117,614,472` B）与 `DengYing-1.8.3-unsigned.hap`（`66,657,076` B）（入口为 `pages/ComposePage`，挂载 `ComposeArkUIViewController` 与共享 `DengYingNavHost`）；模拟器/真机上的页面交互、播放与大文件下载行为仍待 HDC 设备实测验证。
-  - **DLNA 投屏通道**（`app/playback/cast/dlna`）：SSDP 发现 + 设备描述解析 + `SetAVTransportURI` / `Play` / `Seek` 下发 + `GetTransportInfo` 每 2 秒轮询状态；与原有 GMS Cast 由 `CompositeCastController` 合并成一路对上。国内电视/投影/机顶盒普遍没有 Cast 认证也不带 Play 服务，此前只走 GMS 的表现是「投屏按钮能点，一台设备都搜不到」。协议判定逻辑放在 `shared/.../cast/dlna`（`Ssdp` / `DlnaDescription` / `DlnaSoap`），可离线单测；socket 与 HTTP 留在 `:app`。**已完成真机联调：vivo V2505A 与电脑端自建 DLNA 渲染器（只验协议、不出画面），同网 10.15.191.0/24 下拉起设备 → SetAVTransportURI → Play → GetTransportInfo 轮询 → Stop 后回手机续播，全链路通过；真实电视 / 盒子 / 投影尚未验证。**
+| 平台 | 实现与验证状态 |
+|---|---|
+| Android | 支持本地播放器与三端共享 UI，已有 1.9.0 构建和单元测试记录；正式版真机覆装仍需验收。DLNA 协议已进行设备联调，真实电视及投影兼容性待验证。 |
+| iOS | 共享代码已完成设备与模拟器 KLIB 编译验证；framework 链接、Xcode 构建和真机运行需 macOS 环境继续验证。 |
+| HarmonyOS | 存在可编译的平台壳及共享 UI；当前 1.9.0 的 HAP 和 native 库仍需重新打包、签名及真机验收。 |
+
+发布文件与版本说明以 [Releases](https://github.com/xiao-hans/DengYing/releases) 为准。请注意系统、设备及媒体来源的兼容性。
+
+## 第三方许可
+
+`backdrop/` 源自 Kyant0/AndroidLiquidGlass 2.0.2，采用 Apache-2.0，见 [backdrop/LICENSE](backdrop/LICENSE)。
